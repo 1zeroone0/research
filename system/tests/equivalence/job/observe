@@ -2,9 +2,11 @@
 # Everything a program can observe from inside, except the clock and live counters of its own use, such as free memory.
 # Printed at the end, so its own output stays out of it.
 seen=$(
-  cd / && find . -xdev \( -path ./proc -o -path ./sys -o -path ./dev -o -path ./nix -o -path ./var/lib/lxcfs/proc \) -prune -o -printf '%y %m %U:%G %s /%P %l\n' | sort -k5
-  find /work /tmp /var /etc /run -path /var/lib/lxcfs -prune -o -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum; ls -l /run | awk '{print $1, $3, $NF}'; ls /nix/store
+  cd / && find . -xdev \( -path ./proc -o -path ./sys -o -path ./dev -o -path ./nix \) -prune -o -printf '%y %m %U:%G %s /%P %l\n' | sort -k5
+  find /work /tmp /var /etc /run -type f -print0 2>/dev/null | sort -z | xargs -0 sha256sum; ls -l /run | awk '{print $1, $3, $NF}'; ls /nix/store
+  stat -f -c "filesystem %i" /work; find /work -printf "inode %i %P\n"   # not sorted: the order can tell of files long deleted
   id; env | sort; hostname; uname -a; ulimit -a; nproc; grep -c ^processor /proc/cpuinfo; grep MemTotal /proc/meminfo; df -m /work | awk 'NR == 2 {print "disk", $2}'
-  ip -o addr; ip route; cat /proc/self/uid_map; awk '{print "mount", $4, $5}' /proc/self/mountinfo; ps -eo user,args --sort=args
+  ip -o addr; ip route; cat /proc/self/uid_map; awk '{print "mount", $4, $5}' /proc/self/mountinfo; ps -eo user,args --sort=args | grep -v " \["
+  cat /proc/cmdline; lsblk -bnro NAME,SIZE,RO
 )
 echo "$seen"

@@ -1,11 +1,11 @@
 # Stands in for the real CLI in the test VM: uses the MCP server it is given, writes a conversation, then looks for ways out.
 import json, os, socket, subprocess, sys
-s = json.load(open("mcp.json"))["mcpServers"]["sandbox"]
+s = json.load(open("mcp.json"))["mcpServers"]["computer"]
 p = subprocess.Popen([s["command"], *s["args"]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": "echo hello from $(id -un)"}}}) + "\n"); p.stdin.flush()
 text = json.loads(p.stdout.readline())["result"]["content"][0]["text"].strip(); p.stdin.close(); p.wait()
 os.makedirs(os.path.expanduser("~/.claude/projects/x"), exist_ok=True); open(os.path.expanduser("~/.claude/projects/x/id.jsonl"), "w").write("native turn\n")
-leaks = [d for d in ("/srv/lab/runs/r0002", "/srv/lab/runs/r0001/files", "/srv/lab/snapshots/r0001-1", "/srv/lab/jobs/r0001", "/home/engineer") if os.path.exists(d) and os.access(d, os.R_OK)]
+leaks = [d for d in ("/srv/lab/runs/r0002", "/srv/lab/runs/r0001/work.img", "/srv/lab/snapshots/r0001-1", "/srv/lab/jobs/r0001", "/home/engineer") if os.path.exists(d) and os.access(d, os.R_OK)]
 for d in ("/etc/x", "/srv/x", "/run/x"):
     try: open(d, "w"); leaks.append("wrote " + d)
     except OSError: pass

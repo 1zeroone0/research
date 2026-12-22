@@ -9,15 +9,14 @@ verb=${1:-ps}; shift || true
 case $verb in
 create) "$CORE" create ;; # lab create <definition: prints its run. The same definition is the same computer
 status) "$CORE" status ;;
-start) valid "$1"; "$CORE" start "$1" ;;
+start) valid "$1"; systemctl -q is-active "computer@$1" || "$0" stop "$1"; "$CORE" start "$1" ;;
 discard) valid "$1"; "$0" stop "$1"; touch "$root/runs/$1/discarded" ;; # kept as evidence, no longer this definition's computer
-snapshot) # frozen while copying, so files and conversations agree
+snapshot) # frozen while copying, so its disks and conversations agree
   valid "$1"; n=1; while [ -e "$root/snapshots/$1-$n" ]; do n=$((n + 1)); done; live=0
-  if systemctl -q is-active "sandbox@$1"; then live=1; systemctl freeze "sandbox@$1"; trap 'systemctl thaw "sandbox@$1"' EXIT; fi
-  mkdir "$root/snapshots/$1-$n"; cp -a --reflink=always "$root/runs/$1"/{manifest.json,trace,conversations} "$root/snapshots/$1-$n/"
-  btrfs -q subvolume snapshot -r "$root/runs/$1/files" "$root/snapshots/$1-$n/files"
-  if [ $live = 1 ]; then systemctl thaw "sandbox@$1"; trap - EXIT; fi; echo "$1-$n" ;;
-stop) valid "$1"; systemctl stop "sandbox@$1.socket" "queue@$1.socket" "queue@$1" "sandbox@$1" "sandbox-net@$1" ;;
+  if systemctl -q is-active "computer@$1"; then live=1; systemctl freeze "computer@$1"; trap 'systemctl thaw "computer@$1"' EXIT; fi
+  cp -a --reflink=always "$root/runs/$1" "$root/snapshots/$1-$n"
+  if [ $live = 1 ]; then systemctl thaw "computer@$1"; trap - EXIT; fi; echo "$1-$n" ;;
+stop) valid "$1"; systemctl stop "computer@$1"; systemctl stop "queue@$1.socket" "queue@$1" "trace@$1.socket" "trace@$1" "net@$1"; rm -rf "/run/lab/$1" ;;
 ask) # lab ask RUN N: give a computer its next request, once. Returns at once; the agent keeps going
   valid "$1"; run=$1 n=$2; [[ $n =~ ^[1-9][0-9]?[0-9]?$ ]] || die "not a request number"
   exec 9>"$root/.lock"; flock 9; asked=$("$CORE" ask "$run" "$n"); mapfile -t a <<<"$asked"
@@ -39,8 +38,8 @@ login) # your part: sign the agents' account in, once per CLI
   cd /var/lib/agents; exec runuser -u agents -- env -i HOME=/var/lib/agents TERM="${TERM:-xterm}" PATH=/run/current-system/sw/bin "$@" ;;
 changes) # each run and when it last changed, for the Mac's backup
   for d in "$root"/runs/r*; do [ -d "$d" ] || continue
-    echo "${d##*/} $(find "$d/trace" "$d/conversations" "$d/manifest.json" "$d/files/work" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)"; done ;;
-archive) valid "$1"; s=$("$0" snapshot "$1"); tar -C "$root/snapshots/$s" --zstd -cf - . ;;
+    echo "${d##*/} $(find "$d/trace" "$d/conversations" "$d/manifest.json" "$d/work.img" -type f -printf '%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)"; done ;;
+archive) valid "$1"; s=$("$0" snapshot "$1"); tar -C "$root/snapshots/$s" --sparse --zstd -cf - . ;;
 job-list) cd "$root/jobs"; for f in r*/*.request; do [ -e "$f" ] || continue; [ -e "${f%.request}.reply" ] || { f=${f%.request}; echo "${f%/*} ${f#*/}"; }; done ;;
 job-get) f=$(job "$1" "$2"); cat "$f.request" ;;
 job-put) f=$(job "$1" "$2"); [ -e "$f.request" ] || die "no such job"; head -c 70000000 >"$f.new"; sync "$f.new"; chown agents: "$f.new"; mv "$f.new" "$f.reply" ;;
@@ -51,7 +50,7 @@ ps)
       printf '%-6s %-8s %-7s %-7s %-9s %s\n' "$id" "$([ "$on" = true ] && echo running || echo stopped)" "$(jq -r .definition.agent "$d/manifest.json")" \
         "$(jq -r '.parent // "-"' "$d/manifest.json")" "$(grep -c '"event":"invoke"' "$d/trace/execute.jsonl" 2>/dev/null || true)" "${asked:--}/$(jq '.definition.requests | length' "$d/manifest.json")"; done; }
   echo; echo "Needs you:"
-  { systemctl list-units --plain --no-legend --state=failed 'agent-*' 'sandbox@*' 'sandbox-net@*' 'queue@*' 'trace*' | awk '{print "  failed: " $1}'
+  { systemctl list-units --plain --no-legend --state=failed 'agent-*' 'computer@*' 'net@*' 'queue@*' 'trace@*' make.service | awk '{print "  failed: " $1}'
     for f in "$root"/runs/r*/trace/execute.jsonl; do [ -e "$f" ] || continue; u=$(grep -c '"event":"unknown"' "$f" || true)
       if [ "$u" -gt 0 ]; then echo "  outcome unknown: $u in $(basename "$(dirname "$(dirname "$f")")")"; fi; done
     find "$root/jobs" -name '*.request' -mmin +45 | while read -r f; do if [ ! -e "${f%.request}.reply" ]; then echo "  Inkling job waiting over 45 minutes: $f"; fi; done

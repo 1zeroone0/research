@@ -9,7 +9,7 @@ Two levels, studied side by side:
 
 Both come down to one comparison: the same computation in a plain environment and in one shaped by earlier work, before and after training on it.
 
-The computer the work runs on is part of the question, so it lives here too, as code. **A computer is the boundary:** agents in one computer share all of its state, and two computers being compared share nothing observable.
+The computer the work runs on is part of the question, so it lives here too, as code. **A computer is the boundary,** a virtual machine with its own kernel: agents in one computer share all of its state, and two computers being compared share nothing observable.
 
 | Folder | Holds |
 |---|---|

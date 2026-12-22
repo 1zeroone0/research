@@ -13,7 +13,7 @@
         modules = [
           ./hosts/minis/hardware-configuration.nix
           ./hosts/minis/configuration.nix
-          ./hosts/minis/sandbox.nix
+          ./hosts/minis/computers.nix
           home-manager.nixosModules.home-manager
           {
             home-manager.users.engineer = {

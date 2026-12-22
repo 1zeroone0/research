@@ -1,6 +1,7 @@
 //! A computer on this machine: created whole from its definition, started with its limits, asked each request once.
-//! Its state is /work. That, and the conversation if the definition says so, is all another computer can inherit.
-use crate::journal::*;
+//! Its state is /work, one disk. That, and the conversation if the definition says so, is all another can inherit.
+//! This host never opens such a disk: an agent wrote it, and a filesystem is code's way into a kernel.
+use crate::{dial, journal::*};
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, fs::{self, File, OpenOptions}, io::{self, Read, Write}, os::fd::AsRawFd, path::{Path, PathBuf}, process::Command};
 
@@ -57,7 +58,7 @@ pub fn check(d: &Value) -> io::Result<()> {
         Value::Null if conversation => Err(bad("there is no conversation to continue")),
         Value::Null => Ok(()),
         Value::Object(i) if i.len() == 2 && i.get("computer").is_some_and(Value::is_string)
-            && i.get("folder").and_then(Value::as_str).is_some_and(|f| f == "." || file_name(f)) => Ok(()),
+            && i.get("folder").and_then(Value::as_str).is_some_and(|f| f == "." || f.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)) && file_name(f)) => Ok(()),
         _ => Err(bad("inherits names a computer and one folder, or '.'")),
     }
 }
@@ -79,7 +80,7 @@ fn describe(run: &str) -> io::Result<Computer> {
             _ if open => Request::Running, _ => Request::Unknown,
         });
     }
-    Ok(Computer { run: run.into(), active: active(&format!("sandbox@{run}")), definition: m["definition"].clone(), requests })
+    Ok(Computer { run: run.into(), active: active(&format!("computer@{run}")), definition: m["definition"].clone(), requests })
 }
 /// Every computer that wasn't discarded, by id.
 fn all() -> io::Result<BTreeMap<String, Computer>> {
@@ -125,6 +126,23 @@ fn next_run() -> io::Result<String> {
     fs::rename(at("next.tmp"), at("next"))?;
     Ok(format!("r{n:04}"))
 }
+fn disk_size(d: &Value) -> u64 { d["disk"].as_u64().unwrap_or(1) << 30 }
+/// Has a throwaway machine put the inherited files and the given ones on the new disk.
+fn fill(new: &Path, files: &Map<String, Value>, old: Option<&Path>, folder: &str) -> io::Result<()> {
+    let (given, tar, parent) = (new.join("given"), new.join("given.tar"), new.join("parent.img"));
+    fs::create_dir(&given)?; put_files(&given, files)?;
+    run("tar", &["-C", text(&given)?, "--sort=name", "--owner=4000", "--group=4000", "-cf", text(&tar)?, "."])?;
+    fs::remove_dir_all(&given)?;
+    match old { Some(p) => run("cp", &["--reflink=always", text(p)?, text(&parent)?])?, _ => File::create(&parent)?.set_len(1 << 20)? }
+    fs::write(new.join("machine"), format!("FOLDER={}\n", if old.is_some() { folder } else { "" }))?;
+    let console = new.join("console"); File::create(&console)?;
+    for f in [&new.join("work.img"), &tar, &parent, &console] { run("chown", &["computers:computers", text(f)?])?; } // the files, not their folder: it can't swap one for a link
+    let made = run("systemctl", &["start", "make"]);
+    let said = fs::read_to_string(&console).unwrap_or_default();
+    if made.is_err() || !said.lines().any(|l| l.trim() == "MADE") { return Err(bad(format!("could not make its disk: {}", said.lines().rev().take(5).collect::<Vec<_>>().join(" / ")))); }
+    for f in [&tar, &parent, &new.join("machine"), &console] { fs::remove_file(f)?; }
+    Ok(())
+}
 /// The same definition is the same computer: asking again returns it. It appears whole or not at all.
 pub fn create(input: impl Read) -> io::Result<String> {
     let mut given = String::new();
@@ -145,54 +163,60 @@ pub fn create(input: impl Read) -> io::Result<String> {
     };
     let name = next_run()?;
     let new = at("building");
-    let files = new.join("files");
-    if files.exists() { run("btrfs", &["-q", "subvolume", "delete", text(&files)?])?; } // left by a crash; nothing ever ran in it
+    run("systemctl", &["stop", "make"])?; // left by a crash; no command ever ran in it
     if new.exists() { fs::remove_dir_all(&new)?; }
     fs::create_dir(&new)?;
-    // Only its files count against its disk. A computer that fills it can't stop its own evidence from being written.
-    run("btrfs", &["quota", "enable", "--simple", ROOT])?;
-    run("btrfs", &["-q", "subvolume", "create", text(&files)?])?;
-    run("btrfs", &["qgroup", "limit", &format!("{}G", d["disk"]), text(&files)?])?;
-    for dir in ["etc", "bin", "usr/bin", "usr/local", "lib64", "nix/store", "proc", "sys", "dev", "run", "tmp", "var/tmp"] { fs::create_dir_all(files.join(dir))?; }
+    let (disk, folder) = (new.join("work.img"), d["inherits"]["folder"].as_str().unwrap_or("."));
+    let old = parent.as_ref().map(|p| p.join("work.img"));
+    File::create(&disk)?.set_len(disk_size(&d))?;
+    fill(&new, d["work"].as_object().unwrap(), old.as_deref(), folder)?;
     for dir in ["conversations", "trace"] { fs::create_dir(new.join(dir))?; }
-    for (link, to) in [("bin/sh", "bash"), ("usr/bin/env", "env"), ("usr/bin/getent", "getent")] { std::os::unix::fs::symlink(format!("/usr/local/bin/{to}"), files.join(link))?; }
-    fs::write(files.join("etc/passwd"), "root:x:0:0::/:/bin/sh\nwork:x:4000:4000::/work:/usr/local/bin/bash\n")?;
-    fs::write(files.join("etc/group"), "root:x:0:\nwork:x:4000:\n")?;
-    fs::write(files.join("etc/resolv.conf"), "")?;
-    run("chmod", &["1777", text(&files.join("tmp"))?, text(&files.join("var/tmp"))?])?;
-    let work = files.join("work");
-    match (&parent, d["inherits"]["folder"].as_str()) {
-        (Some(p), Some(".")) => run("cp", &["-aT", "--reflink=always", text(&p.join("files/work"))?, text(&work)?])?,
-        (Some(p), Some(folder)) => { fs::create_dir(&work)?; run("cp", &["-aT", "--reflink=always", text(&p.join("files/work").join(folder))?, text(&work.join(folder))?])?; }
-        _ => fs::create_dir(&work)?,
-    }
-    put_files(&work, d["work"].as_object().unwrap())?;
-    run("chown", &["-Rh", "4000:4000", text(&work)?])?;
     if d["conversation"] == true { run("cp", &["-aT", "--reflink=always", text(&parent.as_ref().unwrap().join("conversations/native"))?, text(&new.join("conversations/native"))?])?; }
     run("chown", &["-R", "agents:agents", text(&new.join("conversations"))?, text(&new.join("trace"))?])?;
+    run("chown", &["computers:computers", text(&disk)?])?; run("chmod", &["0600", text(&disk)?])?;
     fs::write(new.join("manifest.json"), format!("{}\n", json!({"id": id(&d), "run": name, "created": now(),
         "parent": parent.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
         "system": fs::read_link("/run/current-system").ok(), "definition": d})))?;
-    run("btrfs", &["filesystem", "sync", ROOT])?;
+    run("sync", &["-f", ROOT])?;
     fs::rename(&new, at("runs").join(&name))?;
     File::open(at("runs"))?.sync_all()?;
     Ok(name)
 }
 
-/// The limits are the definition's own.
+/// The limits are the definition's own, and the machine is built to them. `lab start` has cleared what a dead one left.
 pub fn start(run_name: &str) -> io::Result<()> {
     let c = describe(run_name)?;
+    if c.active { return Ok(()); }
     let d = &c.definition;
-    let unit = PathBuf::from(format!("/run/systemd/system/sandbox@{run_name}.service.d"));
+    let n: u32 = run_name[1..].parse().map_err(io::Error::other)?;
+    let unit = PathBuf::from(format!("/run/systemd/system/computer@{run_name}.service.d"));
     fs::create_dir_all(&unit)?;
-    fs::write(unit.join("limits.conf"), format!("[Service]\nAllowedCPUs=0-{}\nMemoryMax={}G\nRuntimeMaxSec={}min\n",
-        d["processors"].as_u64().unwrap_or(1) - 1, d["memory"], d["minutes"]))?;
+    fs::write(unit.join("limits.conf"), format!("[Service]\nAllowedCPUs=0-{}\nMemoryMax={}M\nRuntimeMaxSec={}min\n",
+        d["processors"].as_u64().unwrap_or(1) - 1, d["memory"].as_u64().unwrap_or(1) * 1024 + 512, d["minutes"]))?; // its memory, and some for its devices
     let jobs = at("jobs").join(run_name);
     fs::create_dir_all(&jobs)?;
     fs::write(jobs.join("limit"), d["inkling"].to_string())?;
     run("chown", &["agents:agents", text(&jobs)?])?; run("chmod", &["0750", text(&jobs)?])?;
+    let scratch = at("runs").join(run_name).join("scratch.img"); // /tmp: kept as evidence, never inherited
+    if !scratch.exists() { File::create(&scratch)?.set_len(disk_size(d))?; }
+    run("chown", &["computers:computers", text(&scratch)?])?; run("chmod", &["0600", text(&scratch)?])?;
+    let lines = PathBuf::from("/run/lab").join(run_name);
+    fs::create_dir(&lines)?;
+    let address = |last: u32| format!("10.231.{}.{}", n / 64, n % 64 * 4 + last);
+    fs::write(lines.join("machine"), format!("PROCESSORS={}\nMEMORY={}\nADDRESS={}\nGATEWAY={}\nTAP=lab{n}\n", d["processors"], d["memory"], address(2), address(1)))?;
+    run("chown", &["computers:agents", text(&lines)?])?; run("chmod", &["0750", text(&lines)?])?;
     run("systemctl", &["daemon-reload"])?;
-    run("systemctl", &["start", &format!("sandbox@{run_name}")])
+    run("systemctl", &["start", &format!("computer@{run_name}")])?;
+    // From here the machine's own program can write to this folder, so root no longer opens anything in it.
+    let (socket, console) = (lines.join("vsock"), lines.join("console"));
+    let began = std::time::Instant::now();
+    while began.elapsed().as_secs() < 30 { // ready once it takes a connection; its trace has started by then
+        if dial(text(&socket)?, 1).is_ok() { return run("runuser", &["-u", "computers", "--", "chmod", "0666", text(&socket)?]); } // the folder keeps out all but agents
+        if !active(&format!("computer@{run_name}")) { break; }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let said = Command::new("runuser").args(["-u", "computers", "--", "tail", "-n", "5", text(&console)?]).output()?;
+    Err(bad(format!("{run_name} did not start: {}", String::from_utf8_lossy(&said.stdout))))
 }
 /// Marks request n as asked and writes its prompt; `lab ask` then starts the agent. If that never happens the
 /// outcome is unknown, and it is not asked again. The caller holds the lock.
