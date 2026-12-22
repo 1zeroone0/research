@@ -38,7 +38,7 @@ in {
   users.groups.agents = { };
   users.users.computers = { isSystemUser = true; group = "computers"; };
   users.groups.computers = { };
-  systemd.tmpfiles.rules = [ "d /srv/lab/runs 0755 root root" "d /srv/lab/snapshots 0755 root root" "d /srv/lab/jobs 0755 root root" "d /run/lab 0755 root root" ]
+  systemd.tmpfiles.rules = [ "d /srv/lab/runs 0755 root root" "d /srv/lab/snapshots 0755 root root" "d /srv/lab/jobs 0755 root root" "d /srv/lab/plans 0755 root root" "d /run/lab 0755 root root" ]
     ++ map (d: "d /var/lib/agents/${d} 0700 agents agents") [ "" ".claude" ".claude/projects" ".codex" ".codex/sessions" ".gemini" ".gemini/antigravity-cli" ".gemini/antigravity-cli/conversations" ".gemini/antigravity-cli/brain" "work" ];
   networking.nftables.enable = true;
   boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
@@ -70,9 +70,12 @@ in {
   systemd.services."net@" = {
     serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = "${lib.getExe net} up %i"; ExecStop = "${lib.getExe net} down %i"; };
   };
+  systemd.services."net@".restartIfChanged = false;   # nor any below: updating this machine leaves computers that are on alone
   # Where a computer's own calls arrive. It can reach these two and nothing else on this host.
+  systemd.sockets."queue@".unitConfig.X-RestartIfChanged = false; systemd.sockets."trace@".unitConfig.X-RestartIfChanged = false;
   systemd.sockets."queue@".socketConfig = { ListenStream = "/run/lab/%i/vsock_2"; SocketMode = "0666"; RemoveOnStop = true; };
   systemd.sockets."trace@".socketConfig = { ListenStream = "/run/lab/%i/vsock_3"; SocketMode = "0666"; RemoveOnStop = true; };
+  systemd.services."queue@".restartIfChanged = false; systemd.services."trace@".restartIfChanged = false;
   systemd.services."queue@".serviceConfig = {
     User = "agents"; ExecStart = "${core}/bin/lab-core queue /srv/lab/jobs/%i"; MemoryMax = "2G";
     ProtectSystem = "strict"; ProtectHome = true; ReadWritePaths = "/srv/lab/jobs/%i"; PrivateNetwork = true; NoNewPrivileges = true;
@@ -81,7 +84,23 @@ in {
     User = "agents"; ExecStart = "${core}/bin/lab-core receive /srv/lab/runs/%i/trace/kernel.txt"; MemoryMax = "256M";
     ProtectSystem = "strict"; ProtectHome = true; ReadWritePaths = "/srv/lab/runs/%i/trace"; PrivateNetwork = true; NoNewPrivileges = true;
   };
+  # Sends the agents' conversations in, where they can only be read.
+  systemd.services."share@" = {
+    restartIfChanged = false;
+    bindsTo = [ "computer@%i.service" ]; after = [ "computer@%i.service" ];
+    serviceConfig = {
+      Type = "notify"; User = "agents"; ExecStart = "${core}/bin/lab-core share /run/lab/%i/vsock /srv/lab/runs/%i/conversations"; Restart = "on-failure"; RestartSec = 1; MemoryMax = "256M";
+      ProtectSystem = "strict"; ProtectHome = true; PrivateNetwork = true; NoNewPrivileges = true;
+    };
+  };
+  # Carries out one plan. It keeps nothing, so it can be stopped and started again at any point.
+  systemd.services."plan@" = {
+    path = [ pkgs.systemd ];
+    serviceConfig = { ExecStart = "${core}/bin/lab-core run /srv/lab/plans/%i.json"; Restart = "on-failure"; RestartSec = 10; };
+  };
+  systemd.services.resume = { wantedBy = [ "multi-user.target" ]; serviceConfig = { Type = "oneshot"; ExecStart = "${lib.getExe lab} resume"; }; };
   systemd.services."computer@" = rec {
+    restartIfChanged = false;
     requires = [ "net@%i.service" "queue@%i.socket" "trace@%i.socket" ]; after = requires; bindsTo = [ "net@%i.service" ];
     serviceConfig = machine [ "/srv/lab/runs/%i/work.img" "/srv/lab/runs/%i/scratch.img" "/run/lab/%i" ] // {
       EnvironmentFile = "/run/lab/%i/machine";   # processors, memory and addresses, from the definition
@@ -99,6 +118,8 @@ in {
   systemd.slices.agents.sliceConfig = { MemoryMax = "12G"; };
   systemd.slices.lab.sliceConfig = { MemoryMax = "40G"; CPUWeight = 50; };
   environment.systemPackages = [ lab core ];
-  # The Mac drives this machine through this one command. Its arguments are checked; it runs nothing it is given.
-  security.sudo.extraRules = [{ users = [ "engineer" ]; commands = [{ command = "/run/current-system/sw/bin/lab"; options = [ "NOPASSWD" ]; }]; }];
+  # What the Mac may do here without a password: carry out a checked plan, look, stop, copy, and answer Inkling jobs.
+  # Signing in, or making and asking a computer outside a plan, takes yours.
+  security.sudo.extraRules = [{ users = [ "engineer" ]; commands = map (verb: { command = "/run/current-system/sw/bin/lab ${verb}"; options = [ "NOPASSWD" ]; })
+    [ "run" "cancel *" "status" "plans" "machine" "stop *" "discard *" "snapshot *" "changes" "archive *" "job-list" "job-list wait" "job-get *" "job-put *" ]; }];
 }

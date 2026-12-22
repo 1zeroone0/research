@@ -43,5 +43,6 @@
     claude-code codex antigravity-cli     # for workers; never signed in as engineer
   ];
   nixpkgs.config.allowUnfree = true;      # claude-code and antigravity-cli
+  nixpkgs.overlays = [ (import ./clis.nix) ];
   system.stateVersion = "26.11";
 }

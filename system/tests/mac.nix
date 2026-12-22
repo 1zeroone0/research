@@ -1,9 +1,9 @@
-# Lets a test VM run the Mac's half too: the real collector and runner, with stand-ins for what only macOS has.
+# Lets a test VM run the Mac's half too: the real collector, with stand-ins for what only macOS has.
 { pkgs, ... }: {
   users.users.engineer = { isNormalUser = true; extraGroups = [ "wheel" ]; };
   environment.etc."mac.json".text = builtins.toJSON {
     remote = [ "/run/wrappers/bin/sudo" "-n" "/run/current-system/sw/bin/lab" ]; state = "/home/engineer/jobs";
-    profile = "none"; library = "none"; base = "none"; post = "none"; python = "${pkgs.python3}/bin/python3";
+    profile = "none"; base = "none"; post = "none"; python = pkgs.runCommand "python" { } "mkdir -p $out/packages/bin; ln -s ${pkgs.python3}/bin/python3 $out/packages/bin/python";
   };
   systemd.tmpfiles.rules = [
     "L+ /usr/bin/tar - - - - ${pkgs.gnutar}/bin/tar"

@@ -44,12 +44,34 @@ pub fn guest(program: &str) -> io::Result<()> {
     Ok(())
 }
 fn guest_command(conn: &VsockStream) -> io::Result<Value> {
-    let v = read_line(&mut BufReader::new(conn))?;
+    let mut lines = BufReader::new(conn);
+    let v = read_line(&mut lines)?;
+    let on_disk = || -> io::Result<()> {
+        // SAFETY: syncfs on a descriptor this function owns.
+        if unsafe { libc::syncfs(File::open("/work")?.as_raw_fd()) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    };
     if v["halt"] == true { halt(); }
-    let (command, key) = (v["command"].as_str().ok_or_else(|| bad("no command"))?, v["key"].as_u64().unwrap_or(0));
+    if v["sync"] == true { on_disk()?; return Ok(json!({})); }
+    if v["hold"] == true { // nothing on its disks changes until the host hangs up, so what it copies is one moment and whole
+        const FREEZE: libc::Ioctl = 0xC0045877u32 as libc::Ioctl;
+        const THAW: libc::Ioctl = 0xC0045878u32 as libc::Ioctl;
+        let disks = [File::open("/work")?, File::open("/scratch")?];
+        // SAFETY: ioctls that take no memory, on descriptors this function owns.
+        let held: Vec<_> = disks.iter().filter(|d| unsafe { libc::ioctl(d.as_raw_fd(), FREEZE, 0) } == 0).collect();
+        if held.len() == disks.len() { let _ = (&*conn).write_all(b"{}\n"); let _ = lines.read(&mut [0]); }
+        for d in &held { unsafe { libc::ioctl(d.as_raw_fd(), THAW, 0); } }
+        return if held.len() == disks.len() { Ok(json!({})) } else { Err(bad("its disks could not be held")) };
+    }
+    if let Some(file) = v["conversation"].as_str() { // commands run as another user, who can only read here
+        let to = PathBuf::from("/conversations").join(file);
+        fs::create_dir_all(to.parent().unwrap())?;
+        io::copy(&mut lines.take(v["bytes"].as_u64().unwrap_or(0)), &mut OpenOptions::new().create(true).append(true).open(to)?)?;
+        return Ok(json!({}));
+    }
+    let (command, name) = (v["command"].as_str().ok_or_else(|| bad("no command"))?, v["name"].as_str().ok_or_else(|| bad("no name"))?);
     let limit = Duration::from_secs(v["timeout"].as_u64().unwrap_or(120).clamp(1, 3600));
     // Output goes to a file, not a pipe, so a server left in the background can't hold up the reply.
-    let path = PathBuf::from(format!("/tmp/output/{key}.txt"));
+    let path = PathBuf::from(format!("/tmp/output/{name}.txt"));
     let file = OpenOptions::new().create(true).write(true).truncate(true).open(&path)?;
     let began = Instant::now();
     let mut c = Command::new(SHELL);
@@ -68,8 +90,7 @@ fn guest_command(conn: &VsockStream) -> io::Result<Value> {
     let (output, bytes) = excerpt(&path)?;
     let exit = status.map(|s| s.code().unwrap_or(128 + s.signal().unwrap_or(0)));
     // A reply means the work is on the disk, so it outlives a machine that dies right after.
-    // SAFETY: syncfs on a descriptor this function owns.
-    if unsafe { libc::syncfs(File::open("/work")?.as_raw_fd()) } != 0 { return Err(io::Error::last_os_error()); }
+    on_disk()?;
     Ok(json!({"exit": exit, "timed_out": late, "output": output, "bytes": bytes, "ms": began.elapsed().as_millis() as u64}))
 }
 /// Ends every command, then the trace, so it has their ends too. The caller sees the connection close.
@@ -84,7 +105,7 @@ fn end_commands() { let _ = Command::new(SHELL).args(["-c", "kill -9 -1"]).uid(W
 /// Closes /work and /tmp cleanly and switches the machine off.
 fn off() -> ! {
     end_commands();
-    for dir in ["/tmp", "/var/tmp", "/scratch", "/work"] {
+    for dir in ["/tmp", "/var/tmp", "/conversations", "/scratch", "/work"] {
         let dir = CString::new(dir).unwrap();
         for _ in 0..100 {
             // SAFETY: a valid path and no other arguments.

@@ -6,7 +6,7 @@ let
   replace = file: e: "substituteInPlace ${file} --replace-fail ${pkgs.lib.escapeShellArg (builtins.head e)} ${pkgs.lib.escapeShellArg (pkgs.lib.last e)}\n";
   system = if edit == { } then ../. else pkgs.runCommand "edited-system" { } ("cp -r ${../.} $out; chmod -R u+w $out; cd $out\n"
     + pkgs.lib.concatStrings (pkgs.lib.concatLists (pkgs.lib.mapAttrsToList (file: map (replace file)) edit)));
-  write = name: computers: pkgs.writeText name (builtins.toJSON (lib.plan { inherit computers; }));
+  write = name: computers: pkgs.writeText name (builtins.toJSON (lib.plan name { inherit computers; }));
 in pkgs.testers.runNixOSTest {
   name = "equivalence";
   nodes.box = { pkgs, ... }: {

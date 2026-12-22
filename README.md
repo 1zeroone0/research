@@ -9,7 +9,9 @@ Two levels, studied side by side:
 
 Both come down to one comparison: the same computation in a plain environment and in one shaped by earlier work, before and after training on it.
 
-The computer the work runs on is part of the question, so it lives here too, as code. **A computer is the boundary,** a virtual machine with its own kernel: agents in one computer share all of its state, and two computers being compared share nothing observable.
+The computer the work runs on is part of the question, so it lives here too, as code. **A computer is the boundary,** a virtual machine with its own kernel. Agents in one computer share all of its state and can read each other's conversations. Two computers share nothing observable, so many run at once.
+
+Two machines act as one. The Minisforum (Linux) makes the computers and runs the agents, which think outside a computer and act only inside it. The Mac holds Inkling and runs one job on it at a time. Control goes one way, from the Mac.
 
 | Folder | Holds |
 |---|---|
@@ -28,10 +30,29 @@ The computer the work runs on is part of the question, so it lives here too, as 
 
 Every run records what was specified, what was permitted, what occurred and what survived. What made the difference comes only from comparing.
 
-```sh
-system/hosts/mac/run.sh inheritance      # print the plan and what it could cost at most
-system/hosts/mac/run.sh inheritance go   # carry it out; it can stop anywhere and be run again
+A computer is a value in Nix, and an experiment is a set of them. This one asks what a second agent makes of what the first left behind, with and without its conversation:
+
+```nix
+with import ../../lib;
+let
+  first = computer { agents.first = { cli = "claude"; model = "claude-opus-5-6"; effort = "high"; requests = [ "..." ]; }; };
+  second = fork first { agents.second = { cli = "codex"; model = "gpt-6.3-astra"; effort = "high"; requests = [ "..." ]; }; };
+in {
+  computers.before.first = first;
+  computers.after = factorial second {
+    conversation = { read = true; unseen = false; };
+    sample = { "1" = 1; "2" = 2; };
+  };
+}
 ```
+
+```sh
+system/hosts/mac/run.sh NAME      # print the plan and what it could cost at most
+system/hosts/mac/run.sh NAME go   # hand it to the Minisforum, which carries it out even if the Mac is off
+system/hosts/mac/show.py          # what needs you, what is scarce, what each computer is doing
+```
+
+A plan can stop anywhere and carry on: after a crash, a power cut, or being sent again. A request that was cut off is never repeated, because it may have happened. One failure ends that computer and those that would have inherited from it, and nothing else.
 
 ## Check the system
 
@@ -39,8 +60,10 @@ A check is an experiment on the checker: it has to accept the real system, accep
 
 ```sh
 cd system
-cargo test --release    # the request log, cut at every byte; the runner, through every history of a small plan
-python3 tests/runner.py # breaks the runner in seven ways; the test above must reject each for its own reason
+cargo test --release      # the request log, cut at every byte; the runner, through every history of a small plan
+python3 tests/runner.py   # breaks the runner in twelve ways; the test above must reject each for its own reason
+python3 tests/inkling.py  # an Inkling script trying to reach more than its input and the weights, on the Mac
+python3 tests/clis.py     # the three real CLIs, signed in: each can act only through its computer
 cargo clean -p lab-core && cargo verus verify   # the proofs, always from scratch: a cached run prints nothing
-tests/run.sh            # in throwaway virtual machines on the Minisforum: breaking out, and telling two equal computers apart
+tests/run.sh              # in throwaway virtual machines on the Minisforum: breaking out, and telling two equal computers apart
 ```

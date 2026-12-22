@@ -4,15 +4,16 @@ with import ../../../lib;
 let
   job = "model /work/job /work/out base job.py"; observe = "/work/job/observe";
   base = computer { processors = 2; memory = 1; disk = 1; minutes = 10; inkling = 1; work.job = ./job; };
+  asks = requests: { a = { inherit requests; }; };
   given = base.work // { kept = "kept\n"; };   # what both parents leave behind, by different routes
 in rec {
   computers = rec {
-    parents = factorial base { requests = {
+    parents = factorial base { agents = builtins.mapAttrs (_: asks) {
       apple = [ "seq 100000; echo apple | tee /tmp/a /var/tmp/a; echo gone > gone; echo kept > kept; rm gone" job "rm -r /work/out" "echo done" ];
       melon = [ "echo melon | tee /tmp/m; echo kept > kept" ];
     }; };
-    children = builtins.mapAttrs (_: p: fork p { requests = [ job observe ]; }) parents;
-    control.given = computer (base // { work = given; requests = [ job observe ]; });   # the same state, given instead of inherited
+    children = builtins.mapAttrs (_: p: fork p { agents = asks [ job observe ]; }) parents;
+    control.given = computer (base // { work = given; agents = asks [ job observe ]; });   # the same state, given instead of inherited
   };
 
   accepts."state is copied instead of shared on disk" = { edit."src/computer.rs" = [ [ "--reflink=always" "--reflink=never" ] ]; };
@@ -20,6 +21,9 @@ in rec {
   # All but the boot line are how this system once was. The programs of the whole machine could be seen too, until each
   # computer had its own kernel and its own image of programs.
   rejects = {
+    "an Inkling job can leave something for the next" = { because = "left by an earlier job";
+      edit."src/main.rs" = [ [ "        if work.exists() { fs::rename(&work, &old)?; clear()?; }\n        fs::create_dir(&work)?;" "        let _ = fs::remove_dir_all(&work); fs::create_dir_all(&work)?;" ]
+        [ "fs::create_dir(&input)?; fs::create_dir(&output)?;" "fs::create_dir_all(&input)?; fs::create_dir_all(&output)?;" ] ]; };
     "temporary files and saved output are inherited" = { because = "/var/tmp/a";
       edit."src/computer.rs" = [ [ "    fs::write(new.join(\"manifest.json\")" ''
             if let Some(p) = &parent { run("cp", &["-a", text(&p.join("scratch.img"))?, text(&new)?])?; }

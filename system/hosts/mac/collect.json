@@ -2,8 +2,7 @@
   "remote": ["/usr/bin/ssh", "-o", "BatchMode=yes", "minis", "sudo", "-n", "/run/current-system/sw/bin/lab"],
   "state": "/Users/engineer/rsc/data/jobs",
   "profile": "/Users/engineer/rsc/system/hosts/mac/inkling.sb",
-  "python": "/opt/homebrew/Cellar/omlx/0.8.6rc1/libexec/bin/python3.11",
-  "library": "/opt/homebrew/Cellar/omlx/0.8.6rc1/libexec",
+  "python": "/Users/engineer/rsc/data/python",
   "base": "/Users/engineer/rsc/data/inkling/shared/checkpoints/Inkling-2-Mini-Base",
   "post": "/Users/engineer/rsc/data/inkling/shared/checkpoints/Inkling-2-Mini"
 }

@@ -1,15 +1,19 @@
 (version 1)
-(allow default)
-(deny network*)
-(deny file-write*)
-(allow file-write* (subpath (param "OUT")) (literal "/dev/null") (literal "/dev/dtracehelper"))
-(deny file-read* (subpath "/Users/engineer") (subpath "/Volumes") (subpath "/private/tmp"))
-(allow file-read-metadata (subpath "/Users/engineer") (subpath "/private/tmp"))
-(allow file-read* (subpath (param "IN")) (subpath (param "OUT")) (subpath (param "WEIGHTS")))
-(deny process-exec*)
-(allow process-exec* (subpath "/opt/homebrew/Cellar/omlx") (subpath "/opt/homebrew/Cellar/python@3.11"))
-(deny appleevent-send)
-(deny mach-lookup (global-name "com.apple.coreservices.appleevents") (global-name "com.apple.launchd") (global-name "com.apple.pasteboard.1") (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))
-(deny signal)
-(allow signal (target self))
-(allow file-read* (subpath (param "LIB")))
+; What one Inkling job may do. Everything not listed is refused: files, network, other programs, services, devices.
+; It reads its input, one model's weights, Python and macOS itself. It writes to OUT, which the next job never sees.
+(deny default)
+(deny process-info* nvram* file-map-executable)         ; macOS leaves these open unless they are named. The first showed other programs' secrets
+(allow file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath (param "PYTHON")))
+(allow file-read* (subpath (param "IN")) (subpath (param "OUT")) (subpath (param "WEIGHTS")) (subpath (param "PYTHON")))
+(allow file-write* (subpath (param "OUT")) (literal "/dev/null"))
+(deny file-write-flags file-write-acl file-write-owner file-write-setugid)   ; nor mark a file so that it can't be deleted
+(allow file-read* (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/private/var/db/dyld") (subpath "/private/var/db/timezone")
+  (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom") (literal "/private/etc/localtime"))
+(allow file-read-metadata (path-ancestors (param "IN")) (path-ancestors (param "WEIGHTS")) (path-ancestors (param "PYTHON")) (literal "/tmp") (literal "/var") (literal "/etc"))
+(allow process-exec* (subpath (param "PYTHON")))        ; one program, and no way to start a second: fork stays refused
+(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.cpu.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax"))
+(allow signal process-info* (target self))
+; The GPU, and the compiler that turns MLX's kernels into programs for it.
+(allow iokit-open (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient"))
+(allow iokit-get-properties)
+(allow mach-lookup (global-name "com.apple.MTLCompilerService"))

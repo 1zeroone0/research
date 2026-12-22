@@ -2,8 +2,10 @@ import re, shlex
 box.wait_for_unit("multi-user.target")
 def disk(run, command, image="work"): # opened by the test only, on a copy
     return box.succeed(f"cd /srv/lab && cp --reflink=always runs/{run}/{image}.img look.img && mkdir -p /mnt && mount -o loop look.img /mnt && (cd /mnt && {command}); code=$?; umount /mnt; rm look.img; (exit $code)")
-def lab(*a, given=None): return box.execute((f"echo {shlex.quote(given)} | " if given else "") + "runuser -u engineer -- sudo -n lab " + " ".join(a) + " 2>&1")
-def run(plan): print(box.succeed(f"timeout 150 runuser -u engineer -- lab-core run /etc/mac.json /etc/{plan}.json 2>&1"))
+def lab(*a, given=None): return box.execute((f"echo {shlex.quote(given)} | " if given else "") + "lab " + " ".join(a) + " 2>&1")
+def run(plan): # as the Mac does, without a password
+    unit = "plan@" + box.succeed(f"runuser -u engineer -- sudo -n lab run < /etc/{plan}.json").strip(); box.wait_until_fails(f"systemctl is-active {unit}", timeout=200)
+    said = box.succeed(f"journalctl -u {unit} -o cat"); print(said); n = len(json.loads(box.succeed(f"cat /etc/{plan}.json"))["computers"]); assert f'{{"computers":{n},"finished":{n}}}' in said, "the plan was not finished"
 plan = json.loads(box.succeed("cat /etc/plan.json")); found = []
 
 # One computer runs before anything else has happened. Then something is built, and creating a computer fails or is killed.
@@ -12,7 +14,7 @@ box.succeed("echo x > /tmp/built-later && nix-store --add /tmp/built-later")
 def whole():
     code, out = lab("status"); made = box.succeed("ls /srv/lab/runs").split()
     if code != 0 or sorted(c["run"] for c in json.loads(out)) != made: found.append(f"half-made: {made}, status {code}: {out[-200:]}")
-spare = {**plan["computers"][control], "requests": []}; code, out = lab("create", given=json.dumps({**spare, "work": {**spare["work"], "missing": "/nix/store/missing"}})); assert code != 0, out; whole()
+spare = {**plan["computers"][control], "agents": {}}; code, out = lab("create", given=json.dumps({**spare, "work": {**spare["work"], "missing": "/nix/store/missing"}})); assert code != 0, out; whole()
 given = disk("r0001", "sha256sum job/*")
 if not found:
     for n in range(6): # killed at six moments, then made again
@@ -26,7 +28,7 @@ if not found:
     def same(text): 
         for pattern, name in ((r"10\.231\.\d+\.\d+", "ADDRESS"), (r"model: \d+ s", "TIME")): text = re.sub(pattern, name, text)
         return text.splitlines()
-    def output(id, n): return same(disk(run_of[id], f"cat tmp/output/{n}.txt", "scratch"))
+    def output(id, n): return same(disk(run_of[id], f"cat tmp/output/a-{n}.txt", "scratch"))
     def differ(what, a, b): found.extend(f"{what}: {l}" for l in sorted(set(a) ^ set(b)))
     children = plan["names"]["children"]; first = output(control, 2); print("\n".join(l for l in first if re.match(r"\d+$|MemTotal|disk|uid=", l)), f"\n... {len(first)} lines observed"); assert len(first) > 100 and any("/work/job/job.py" in l for l in first)
     for name, child in children.items(): differ(f"{name}'s child observes", output(child, 2), first)
