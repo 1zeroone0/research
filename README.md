@@ -49,8 +49,9 @@ in {
 ```sh
 system/hosts/mac/run.sh NAME      # print the plan and what it could cost at most
 system/hosts/mac/run.sh NAME go   # hand it to the Minisforum, which carries it out even if the Mac is off
-system/hosts/mac/show.py          # what needs you, what is scarce, what each computer is doing
 ```
+
+The experiment, its computers, Inkling, the subscriptions and the machines are along the top of every tab in Rex. `system/hosts/mac/bar.lua` draws them and `facts.py` beside it reads them; `~/.config/rex/init.lua` turns it on.
 
 A plan can stop anywhere and carry on: after a crash, a power cut, or being sent again. A request that was cut off is never repeated, because it may have happened. One failure ends that computer and those that would have inherited from it, and nothing else.
 
