@@ -2,7 +2,14 @@
 
 What a computation leaves behind can be kept as data, a summary, code, a changed environment or changed weights. **How interchangeable are those places, and when is each worth its cost?**
 
-The computer the work runs on is part of the question, so it lives here too, as code.
+Two levels, studied side by side:
+
+- **Many computations.** Agents built on frontier models, each disposable, building on what earlier ones left behind.
+- **One computation.** Inkling 2 Mini Base, a learned model small enough to open up. Can it learn to compose the environment it computes in, including where to keep what it works out?
+
+Both come down to one comparison: the same computation in a plain environment and in one shaped by earlier work, before and after training on it.
+
+The computer the work runs on is part of the question, so it lives here too, as code. **A computer is the boundary:** agents in one computer share all of its state, and two computers being compared share nothing observable.
 
 | Folder | Holds |
 |---|---|
@@ -15,11 +22,11 @@ The computer the work runs on is part of the question, so it lives here too, as 
 ## How an experiment works
 
 1. Write the plan as code, and record its fingerprint before anything runs.
-2. Start every branch from the same snapshot and change one thing.
-3. Compare what followed, counting the cost of producing, storing and using whatever was inherited.
+2. Vary declared fields of one computer. Nothing else may differ between the computers being compared.
+3. Compare what followed, counting the cost of producing, storing and using whatever was inherited. Sample each computer more than once, to know how much it varies by itself.
 4. Publish the plan and the result together, after every run that depends on them has ended.
 
-Every run records what was specified, what was permitted, what occurred and what survived. What made the difference comes only from changing one thing and comparing.
+Every run records what was specified, what was permitted, what occurred and what survived. What made the difference comes only from comparing.
 
 ## Check the system
 
