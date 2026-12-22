@@ -5,6 +5,6 @@ lab() { /usr/bin/ssh -o BatchMode=yes minis sudo -n /run/current-system/sw/bin/l
 lab changes | while read -r run stamp; do
   [ -e "$dest/$run-$stamp.tar.zst" ] && continue
   lab archive "$run" >"$dest/.$run.part"
-  /usr/bin/tar -tf "$dest/.$run.part" ./manifest >/dev/null
+  /usr/bin/tar -tf "$dest/.$run.part" ./manifest.json >/dev/null
   mv "$dest/.$run.part" "$dest/$run-$stamp.tar.zst"; echo "saved $run"
 done

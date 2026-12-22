@@ -105,7 +105,8 @@ impl Table {
     pub fn reply(&mut self, permit: Permit) -> (done: bool)
         requires old(self).wf(),
         ensures final(self).wf(), later(old(self)@, final(self)@), final(self)@.len() == old(self)@.len(),
-            done ==> 0 <= permit.at() < final(self)@.len() && final(self)@[permit.at()].status is Replied,
+            done <==> 0 <= permit.at() < old(self)@.len() && old(self)@[permit.at()].status is Invoked,
+            done ==> final(self)@ == old(self)@.update(permit.at(), Record { status: Status::Replied, ..old(self)@[permit.at()] }),
             !done ==> final(self)@ == old(self)@,
     { self.settle(permit.index, Status::Replied) }
 
@@ -113,7 +114,8 @@ impl Table {
     pub fn lost(&mut self, permit: Permit) -> (done: bool)
         requires old(self).wf(),
         ensures final(self).wf(), later(old(self)@, final(self)@), final(self)@.len() == old(self)@.len(),
-            done ==> 0 <= permit.at() < final(self)@.len() && final(self)@[permit.at()].status is Unknown,
+            done <==> 0 <= permit.at() < old(self)@.len() && old(self)@[permit.at()].status is Invoked,
+            done ==> final(self)@ == old(self)@.update(permit.at(), Record { status: Status::Unknown, ..old(self)@[permit.at()] }),
             !done ==> final(self)@ == old(self)@,
     { self.settle(permit.index, Status::Unknown) }
 
@@ -137,13 +139,16 @@ impl Table {
     pub fn recover(&mut self)
         requires old(self).wf(),
         ensures final(self).wf(), later(old(self)@, final(self)@), final(self)@.len() == old(self)@.len(),
-            forall|i: int| 0 <= i < final(self)@.len() ==> !((#[trigger] final(self)@[i]).status is Invoked),
+            forall|i: int| 0 <= i < final(self)@.len() ==> #[trigger] final(self)@[i] ==
+                (if old(self)@[i].status is Invoked { Record { status: Status::Unknown, ..old(self)@[i] } } else { old(self)@[i] }),
     {
         let ghost start = self@;
         let mut i = 0;
         while i < self.records.len()
             invariant i <= self@.len(), self.wf(), later(start, self@), self@.len() == start.len(),
-                forall|j: int| 0 <= j < i ==> !((#[trigger] self@[j]).status is Invoked),
+                forall|j: int| 0 <= j < i ==> #[trigger] self@[j] ==
+                    (if start[j].status is Invoked { Record { status: Status::Unknown, ..start[j] } } else { start[j] }),
+                forall|j: int| i <= j < start.len() ==> #[trigger] self@[j] == start[j],
             decreases self@.len() - i,
         {
             let _ = self.settle(i, Status::Unknown);
@@ -155,6 +160,10 @@ impl Table {
     pub fn replay_reply(&mut self, caller: u32, key: u64) -> (done: bool)
         requires old(self).wf(),
         ensures final(self).wf(), later(old(self)@, final(self)@),
+            done ==> exists|i: int| 0 <= i < old(self)@.len() && (#[trigger] old(self)@[i]).caller == caller && old(self)@[i].key == key
+                && old(self)@[i].status is Invoked && final(self)@ == old(self)@.update(i, Record { status: Status::Replied, ..old(self)@[i] }),
+            !done ==> final(self)@ == old(self)@ && forall|i: int| 0 <= i < old(self)@.len()
+                && (#[trigger] old(self)@[i]).caller == caller && old(self)@[i].key == key ==> !(old(self)@[i].status is Invoked),
     {
         match self.position(caller, key) { Some(i) => self.settle(i, Status::Replied), None => false }
     }
@@ -163,28 +172,9 @@ impl Table {
     pub fn find(&self, caller: u32, key: u64) -> (r: Option<usize>)
         ensures match r {
             Some(i) => i < self@.len() && self@[i as int].caller == caller && self@[i as int].key == key,
-            None => true,
+            None => forall|j: int| 0 <= j < self@.len() ==> !((#[trigger] self@[j]).caller == caller && self@[j].key == key),
         },
     { self.position(caller, key) }
-
-    /// An earlier request with exactly the same input that finished, so its result can be used again.
-    pub fn finished_before(&self, input: (u128, u128), below: usize) -> (r: Option<usize>)
-        ensures match r {
-            Some(i) => i < self@.len() && i < below && self@[i as int].input == input && self@[i as int].status is Replied,
-            None => true,
-        },
-    {
-        let mut i = 0;
-        while i < self.records.len() && i < below
-            invariant i <= self@.len(),
-            decreases self@.len() - i,
-        {
-            let r = self.records[i];
-            if r.input.0 == input.0 && r.input.1 == input.1 { if let Status::Replied = r.status { return Some(i); } }
-            i += 1;
-        }
-        None
-    }
 }
 
 /// Steps compose: whatever holds between neighbours holds across any history.

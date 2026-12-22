@@ -28,11 +28,19 @@ The computer the work runs on is part of the question, so it lives here too, as 
 
 Every run records what was specified, what was permitted, what occurred and what survived. What made the difference comes only from comparing.
 
+```sh
+system/hosts/mac/run.sh inheritance      # print the plan and what it could cost at most
+system/hosts/mac/run.sh inheritance go   # carry it out; it can stop anywhere and be run again
+```
+
 ## Check the system
+
+A check is an experiment on the checker: it has to accept the real system, accept one built differently, and reject each broken one for its own reason. Every bug found becomes a broken one.
 
 ```sh
 cd system
-cargo clean -p lab-core && cargo verus verify # the proofs, always from scratch: a cached run prints nothing
-cargo test --release                          # the request log, cut at every byte
-tests/run.sh                                  # tries to break out of a sandbox, in throwaway virtual machines on the Minisforum
+cargo test --release    # the request log, cut at every byte; the runner, through every history of a small plan
+python3 tests/runner.py # breaks the runner in seven ways; the test above must reject each for its own reason
+cargo clean -p lab-core && cargo verus verify   # the proofs, always from scratch: a cached run prints nothing
+tests/run.sh            # in throwaway virtual machines on the Minisforum: breaking out, and telling two equal computers apart
 ```

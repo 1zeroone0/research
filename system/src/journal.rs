@@ -77,8 +77,6 @@ impl Journal {
         if !self.table.lost(permit) { return Err(bad("request was already settled")); }
         self.write(json!({"event":"unknown","time":now(),"caller":caller,"key":key,"what":why}))
     }
-    /// Has any earlier request with exactly this input finished?
-    pub fn finished(&self, input: &[u8; 32]) -> bool { self.table.finished_before(halves(input), self.table.len()).is_some() }
 }
 
 pub fn unhex(s: &str) -> Option<[u8; 32]> {

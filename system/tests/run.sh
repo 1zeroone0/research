@@ -1,4 +1,10 @@
 #!/bin/sh
-# Copy system/ to the box and run its breakout test there, in throwaway VMs. Changes nothing on the box itself.
-set -eu; cd "$(dirname "$0")/.."
-COPYFILE_DISABLE=1 tar --exclude target --exclude .git -cf - . | ssh -o BatchMode=yes minis 'rm -rf ~/lab-build && mkdir ~/lab-build && tar xf - -C ~/lab-build && cd ~/lab-build && nix build --no-link -L "path:.#checks.x86_64-linux.boundary" 2>&1'
+# Copy system/ and lib/ to the Minisforum and run the named checks there, in throwaway VMs. No name: all of them.
+# Changes nothing on the machine itself.
+set -eu; cd "$(dirname "$0")/../.."
+minis() { ssh -o BatchMode=yes minis "$@"; }
+there=$(minis 'mktemp -d'); trap 'minis "rm -rf $there"' EXIT
+COPYFILE_DISABLE=1 tar --no-xattrs --exclude target --exclude __pycache__ --exclude .DS_Store -cf - system lib | minis "tar xf - -C $there"
+checks="path:$there?dir=system#checks.x86_64-linux"
+if [ $# = 0 ]; then minis "nix eval --raw '$checks' --apply 'c: builtins.concatStringsSep \"\n\" (builtins.attrNames c)'"; else printf '%s\n' "$@"; fi |
+  minis "while read -r n; do printf '%s\0' \"$checks.\\\"\$n\\\"\"; done | xargs -0 nix build --no-link --keep-going -L 2>&1"

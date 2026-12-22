@@ -28,6 +28,10 @@
           }
         ];
       };
-      checks.x86_64-linux.boundary = import ./tests/boundary.nix { inherit pkgs; };
+      checks.x86_64-linux = let e = import ./tests/equivalence; in {
+        boundary = import ./tests/boundary.nix { inherit pkgs; };
+        equivalence = import ./tests/equivalence.nix { inherit pkgs; };
+      } // pkgs.lib.mapAttrs' (name: v: { name = "accepts ${name}"; value = import ./tests/equivalence.nix ({ inherit pkgs; } // v); }) e.accepts
+        // pkgs.lib.mapAttrs' (name: v: { name = "rejects ${name}"; value = import ./tests/equivalence.nix ({ inherit pkgs; } // v); }) e.rejects;
     };
 }

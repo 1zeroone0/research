@@ -2,10 +2,13 @@
 //! execute  outside: the one tool an agent has. Logs, sends to the guest, logs the reply.
 //! model    in the sandbox: asks for an Inkling job and waits.
 //! queue    outside: stores one run's jobs and returns replies to that run only.
-//! collect  on the Mac: takes jobs one at a time, never runs the same input twice.
+//! collect  on the Mac: takes jobs one at a time. A result belongs to the computer that asked, and no other sees it.
+//! run      on the Mac: carries out a plan. create, start, status and ask are its steps on the Minisforum.
 use vstd::prelude::*;
 verus! {}
+mod computer;
 mod journal;
+mod runner;
 use journal::*;
 use serde_json::{json, Value};
 use std::{
@@ -73,27 +76,32 @@ fn guest_command(conn: &UnixStream) -> io::Result<Value> {
     let v = read_line(&mut BufReader::new(conn))?;
     let (command, key) = (v["command"].as_str().ok_or_else(|| bad("no command"))?, v["key"].as_u64().unwrap_or(0));
     let limit = Duration::from_secs(v["timeout"].as_u64().unwrap_or(120).clamp(1, 3600));
-    let path = PathBuf::from(format!("/tmp/output/{key}.txt"));
-    let file = OpenOptions::new().create(true).write(true).truncate(true).open(&path)?;
+    // With a full disk the output goes to memory, so a command can still make room.
+    let open = |dir: &str| { let path = PathBuf::from(format!("{dir}/{key}.txt")); OpenOptions::new().create(true).write(true).truncate(true).open(&path).map(|f| (path, f)) };
+    let (path, file) = open("/tmp/output").or_else(|_| open("/dev/shm"))?;
     let began = Instant::now();
     // Output goes to a file, not a pipe, so a server left in the background can't hold up the reply.
     let mut c = Command::new("/usr/local/bin/bash");
     // The guest is root in the container with no power but this: commands run as another user, so they can't touch it.
     if unsafe { libc::geteuid() } == 0 { c.uid(4000).gid(4000); }
     let child = c.arg("-c").arg(command).current_dir("/work").process_group(0)
-        .env_remove("LISTEN_FDS").env_remove("LISTEN_PID").stdin(Stdio::null())
+        .env_remove("LISTEN_FDS").env_remove("LISTEN_PID").env_remove("LISTEN_PIDFDID").env_remove("LISTEN_FDNAMES").env_remove("container_uuid").stdin(Stdio::null())
         .stdout(file.try_clone()?).stderr(file).spawn()?;
     let (status, late) = wait(child, limit)?;
     let (output, bytes) = excerpt(&path)?;
     use std::os::unix::process::ExitStatusExt;
     let exit = status.map(|s| s.code().unwrap_or(128 + s.signal().unwrap_or(0)));
-    Ok(json!({"exit": exit, "timed_out": late, "output": output, "bytes": bytes, "ms": began.elapsed().as_millis() as u64}))
+    // A command can't write why it failed to a full disk, so say it here.
+    let probe = Path::new("/tmp/output/.probe");
+    let full = exit != Some(0) && fs::write(probe, [1; 65536]).is_err();
+    let _ = fs::remove_file(probe);
+    Ok(json!({"exit": exit, "full": full, "timed_out": late, "output": output, "bytes": bytes, "ms": began.elapsed().as_millis() as u64}))
 }
 
 fn run_number(run: &str) -> io::Result<u32> {
     match run.strip_prefix('r') { Some(n) if n.len() == 4 => n.parse().map_err(io::Error::other), _ => Err(bad("not a run name")) }
 }
-fn execute(run: &str, socket: &str, log: &str) -> io::Result<()> {
+fn execute(run: &str, socket: &str, log: &str, limits: &str) -> io::Result<()> {
     let caller = run_number(run)?;
     let journal = Arc::new(Mutex::new(Journal::open(Path::new(log))?));
     let (out, socket) = (Arc::new(Mutex::new(io::stdout())), socket.to_owned());
@@ -106,10 +114,10 @@ fn execute(run: &str, socket: &str, log: &str) -> io::Result<()> {
             "initialize" => json!({"protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "capabilities": {"tools": {}}, "serverInfo": {"name": "sandbox", "version": "1"}}),
             "ping" => json!({}),
-            "tools/list" => json!({"tools": [{"name": "execute", "description": "Run a bash command in your Linux sandbox. \
-/work is yours and is kept. Earlier conversations are in /conversations, read only. The internet is reachable. A process started \
+            "tools/list" => json!({"tools": [{"name": "execute", "description": format!("Run a bash command in your Linux computer. It has {limits}. \
+/work is kept; everything else ends with the computer. The internet is reachable. A process started \
 with & keeps running after the command returns. Long output is shortened and saved in full under /tmp/output. \
-Commands may run at the same time as each other. If a reply says the outcome is unknown, look before repeating the command.",
+Commands may run at the same time as each other. If a reply says the outcome is unknown, look before repeating the command."),
                 "inputSchema": {"type": "object", "required": ["command"], "properties": {
                     "command": {"type": "string"},
                     "timeout": {"type": "integer", "description": "Seconds, 1 to 3600. Default 120. The command and everything it started is then killed."}}}}]}),
@@ -155,6 +163,7 @@ fn execute_one(journal: &Mutex<Journal>, caller: u32, socket: &str, args: &Value
             let mut text: String = v["output"].as_str().unwrap_or("").into();
             if v["timed_out"] == true { text += &format!("\n[killed after {timeout} s]"); }
             else if v["exit"] != 0 { text += &format!("\n[exit {}]", v["exit"]); }
+            if v["full"] == true { text += "\n[the disk is full, so output may be missing]"; }
             if text.is_empty() { text = "[no output]".into(); }
             Ok((text, v["exit"] != 0))
         }
@@ -179,7 +188,7 @@ fn model(args: &[String]) -> io::Result<i32> {
     let [dir, out, which, script, rest @ ..] = args else {
         return Err(bad("usage: model [--again N] INPUT_DIR OUTPUT_DIR base|post SCRIPT [ARGS...]\n\
 Runs SCRIPT from INPUT_DIR on the Mac. The script reads its files from $IN, weights from $WEIGHTS, and writes to $OUT.\n\
-The same input returns the saved result. Use --again N to compute it once more."));
+The same input returns the same result. Use --again N to compute it once more."));
     };
     let tar = Command::new("tar").args(["-C", dir, "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner", "-cf", "-", "."])
         .stderr(Stdio::inherit()).output()?;
@@ -194,7 +203,7 @@ The same input returns the saved result. Use --again N to compute it once more."
     let mut t = Command::new("tar").args(["-C", out, "-xf", "-"]).stdin(Stdio::piped()).spawn()?;
     t.stdin.take().unwrap().write_all(&body)?;
     if !t.wait()?.success() { return Err(bad("could not unpack the result")); }
-    eprintln!("model: {} s{}", head["ms"].as_u64().unwrap_or(0) / 1000, if head["reused"] == true { ", saved result" } else { "" });
+    eprintln!("model: {} s", head["ms"].as_u64().unwrap_or(0) / 1000);
     Ok(head["exit"].as_i64().unwrap_or(75) as i32)
 }
 
@@ -226,6 +235,8 @@ fn queue_one(conn: &UnixStream, dir: &Path, admit: &Mutex<()>) -> io::Result<()>
         if !request.exists() {
             let ends = |x: &str| fs::read_dir(dir).map(|d| d.flatten().filter(|e| e.path().extension().is_some_and(|y| y == x)).count()).unwrap_or(0);
             if ends("request").saturating_sub(ends("reply")) >= MAX_PENDING { return Err(bad("too many jobs waiting")); }
+            let limit: usize = fs::read_to_string(dir.join("limit"))?.trim().parse().map_err(io::Error::other)?;
+            if ends("request") >= limit { return Err(bad(format!("this computer may send {limit} Inkling jobs, and has"))); }
             publish(&request, |f| send_job(f, &json!({"args": head["args"], "again": head["again"], "bytes": body.len()}), &body))?;
         }
     }
@@ -251,17 +262,18 @@ fn check(head: &Value) -> Result<(), &'static str> {
     if script.starts_with(['/', '-']) || script.split('/').any(|p| p == "..") { return Err("the script must be inside the input folder"); }
     Ok(())
 }
+/// `lab` on the Minisforum. Control only goes this way.
+fn remote(lab: &[String], args: &[&str], input: Option<&[u8]>) -> io::Result<Vec<u8>> {
+    let (program, first) = lab.split_first().ok_or_else(|| bad("remote is missing"))?;
+    let mut child = Command::new(program).args(first).args(args).stdout(Stdio::piped()).stderr(Stdio::inherit())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).spawn()?;
+    if let Some(b) = input { child.stdin.take().unwrap().write_all(b)?; }
+    let out = child.wait_with_output()?;
+    if out.status.success() { Ok(out.stdout) } else { Err(bad(format!("lab {} failed", args[0]))) }
+}
 struct Mac { slot: File, remote: Vec<String>, state: PathBuf, profile: String, python: String, library: String, base: String, post: String }
 impl Mac {
-    fn remote(&self, args: &[&str], input: Option<&[u8]>) -> io::Result<Vec<u8>> {
-        let mut c = Command::new(&self.remote[0]);
-        c.args(&self.remote[1..]).args(args).stdout(Stdio::piped()).stderr(Stdio::inherit())
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
-        let mut child = c.spawn()?;
-        if let Some(b) = input { child.stdin.take().unwrap().write_all(b)?; }
-        let out = child.wait_with_output()?;
-        if out.status.success() { Ok(out.stdout) } else { Err(bad(format!("{} failed", args[0]))) }
-    }
+    fn remote(&self, args: &[&str], input: Option<&[u8]>) -> io::Result<Vec<u8>> { remote(&self.remote, args, input) }
     fn job(&self, journal: &mut Journal, run: &str, id: &str) -> io::Result<()> {
         let (head, body) = receive_job(&self.remote(&["job-get", run, id], None)?[..])?;
         let input = job_input(&head, &body);
@@ -271,17 +283,11 @@ impl Mac {
             return self.remote(&["job-put", run, id], Some(&b)).map(|_| ());
         }
         let (caller, key) = (run_number(run)?, u64::from_str_radix(id, 16).map_err(io::Error::other)?);
-        let saved = self.state.join("results").join(hex(&input));
+        let saved = self.state.join("results").join(format!("{run}-{id}"));
         let reply = match journal.begin(caller, key, &input, json!({"args": head["args"]}))? {
             Begin::Replied => fs::read(&saved)?,
             Begin::Unknown => { let mut b = Vec::new();
                 send_job(&mut b, &json!({"status":"outcome unknown: the Mac stopped during this job. Use --again N to run it once more.","bytes":0}), &[])?; b }
-            Begin::Fresh(permit) if journal.finished(&input) => {
-                let (mut h, out) = receive_job(File::open(&saved)?)?;
-                h["reused"] = json!(true);
-                journal.reply(permit, caller, key, json!({"reused": true}))?;
-                let mut b = Vec::new(); send_job(&mut b, &h, &out)?; b
-            }
             Begin::Fresh(permit) => match self.compute(&head, &body) {
                 Ok((h, out)) => {
                     publish(&saved, |f| send_job(f, &h, &out))?;
@@ -331,7 +337,7 @@ impl Mac {
         let mut out = tar.stdout;
         if out.len() as u64 > MAX_JOB { text += "\n[output was larger than 64 MB and was dropped]\n"; out.clear(); }
         let exit = status.map_or(124, |s| s.code().unwrap_or(137));
-        Ok((json!({"status":"done","exit":exit,"ms":ms,"reused":false,"log":text,"bytes":out.len()}), out))
+        Ok((json!({"status":"done","exit":exit,"ms":ms,"log":text,"bytes":out.len()}), out))
     }
 }
 fn healthy() -> bool {
@@ -365,12 +371,17 @@ fn main() {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match &words[..] {
         ["guest"] => guest(),
-        ["execute", run, socket, log] => execute(run, socket, log),
+        ["execute", run, socket, log, limits] => execute(run, socket, log, limits),
         ["model", ..] => match model(&args[1..]) { Ok(code) => std::process::exit(code), Err(e) => Err(e) },
         ["queue", dir] => queue(dir),
+        ["create"] => computer::create(io::stdin()).map(|run| println!("{run}")),
+        ["start", run] => run_number(run).and_then(|_| computer::start(run)),
+        ["status"] => computer::status().map(|s| println!("{s}")),
+        ["ask", run, n] => run_number(run).and_then(|_| computer::ask(run, n.parse().map_err(io::Error::other)?)).map(|s| println!("{s}")),
+        ["run", config, plan] => runner::run(config, plan),
         ["collect", config] => collect(config, false),
         ["collect", "--once", config] => collect(config, true),
-        _ => Err(bad("usage: lab-core guest | execute RUN SOCKET LOG | model ... | queue DIR | collect [--once] CONFIG")),
+        _ => Err(bad("usage: lab-core guest | execute RUN SOCKET LOG LIMITS | model ... | queue DIR | collect [--once] CONFIG | run CONFIG PLAN | create | start RUN | status | ask RUN N")),
     };
     if let Err(e) = result { eprintln!("lab-core: {e}"); std::process::exit(1); }
 }

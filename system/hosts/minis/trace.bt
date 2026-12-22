@@ -1,6 +1,11 @@
-// What the kernel saw one sandbox do: programs started, exits by signal, connections opened. $1 is its cgroup.
-tracepoint:syscalls:sys_enter_execve /cgroup == $1/ { printf("%lld %d exec ", nsecs(sw_tai), pid); join(args.argv); }
-tracepoint:sched:sched_process_exit /cgroup == $1 && pid == tid/ { printf("%lld %d exit %d\n", nsecs(sw_tai), pid, curtask->exit_code); }
-kprobe:tcp_connect /cgroup == $1/ { $s = (struct sock *)arg0;
-  printf("%lld %d tcp %s:%d\n", nsecs(sw_tai), pid, ntop($s->__sk_common.skc_daddr), bswap($s->__sk_common.skc_dport)); }
-kprobe:udp_sendmsg /cgroup == $1/ { @udp[pid] = count(); }
+// What the kernel saw in every sandbox, from before its first program. One line is one event: time, cgroup, pid, event.
+config = { max_strlen = 512 }
+tracepoint:cgroup:cgroup_mkdir /strcontains(str(args.path), "/sandbox@")/ {
+  @sandbox[args.id] = 1; printf("%lld %llu 0 cgroup %s\n", nsecs(sw_tai), args.id, str(args.path)); }
+tracepoint:cgroup:cgroup_rmdir { delete(@sandbox, args.id); }
+tracepoint:sched:sched_process_exec /@sandbox[cgroup]/ { $m = curtask->mm;
+  printf("%lld %llu %d exec %r\n", nsecs(sw_tai), cgroup, pid, buf(uptr($m->arg_start), $m->arg_end - $m->arg_start)); }
+tracepoint:sched:sched_process_exit /@sandbox[cgroup] && pid == tid/ { printf("%lld %llu %d exit %d\n", nsecs(sw_tai), cgroup, pid, curtask->exit_code); }
+kprobe:tcp_connect /@sandbox[cgroup]/ { $s = (struct sock *)arg0;
+  printf("%lld %llu %d tcp %s:%d\n", nsecs(sw_tai), cgroup, pid, ntop($s->__sk_common.skc_daddr), bswap($s->__sk_common.skc_dport)); }
+kprobe:udp_sendmsg /@sandbox[cgroup]/ { printf("%lld %llu %d udp\n", nsecs(sw_tai), cgroup, pid); }

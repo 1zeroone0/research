@@ -19,6 +19,8 @@ let
     ]);
     ignoreCollisions = true;
   };
+  # Only the programs a computer is given, so it can't observe what else was built on this machine.
+  store = pkgs.runCommand "sandbox-store" { } "mkdir $out; xargs cp -a --reflink=auto -t $out <${pkgs.closureInfo { rootPaths = [ tools core ]; }}/store-paths";
   resolv = pkgs.writeText "resolv.conf" "nameserver 1.1.1.1\nnameserver 9.9.9.9\noptions no-aaaa\n";
 
   # Its own network: one pair of IPv4 addresses, no IPv6, no route except through the host's rules.
@@ -41,22 +43,23 @@ let
       fi
     '';
   };
-  trace = pkgs.writeShellApplication {
-    name = "sandbox-trace"; runtimeInputs = with pkgs; [ bpftrace coreutils findutils ];
+  # A computer's part of the trace, copied beside its other evidence when it stops.
+  split = pkgs.writeShellApplication {
+    name = "trace-split"; runtimeInputs = with pkgs; [ gawk coreutils ];
     text = ''
-      export TRACE=${./trace.bt}
-      ${builtins.readFile ./trace.sh}
+      sleep 1; awk -v unit="/sandbox@$1.service/payload" '$4 == "cgroup" && substr($5, length($5) - length(unit) + 1) == unit { mine[$2] } $2 in mine { $2 = ""; print }' \
+        /srv/lab/trace/*.txt >"/srv/lab/runs/$1/trace/kernel.txt"
     '';
   };
-  agent = pkgs.writeShellApplication { name = "lab-agent"; text = builtins.readFile ./agent.sh; };
+  agent = pkgs.writeShellApplication { name = "lab-agent"; runtimeInputs = [ pkgs.jq ]; text = builtins.readFile ./agent.sh; };
   lab = pkgs.writeShellApplication {
-    name = "lab"; runtimeInputs = with pkgs; [ btrfs-progs coreutils util-linux systemd findutils gnugrep gawk gnused gnutar zstd ];
+    name = "lab"; runtimeInputs = with pkgs; [ btrfs-progs coreutils util-linux systemd findutils gnugrep gawk jq gnutar zstd ];
     text = "export CORE=${core}/bin/lab-core AGENT=${lib.getExe agent} RESOLV=${resolv}\n" + builtins.readFile ./lab.sh;
   };
 in {
   users.users.agents = { isSystemUser = true; group = "agents"; home = "/var/lib/agents"; createHome = true; };
   users.groups.agents = { };
-  systemd.tmpfiles.rules = [ "d /srv/lab/runs 0755 root root" "d /srv/lab/snapshots 0755 root root" "d /srv/lab/jobs 0755 root root" "d /run/lab 0750 root agents" ]
+  systemd.tmpfiles.rules = [ "d /srv/lab/runs 0755 root root" "d /srv/lab/snapshots 0755 root root" "d /srv/lab/jobs 0755 root root" "d /srv/lab/trace 0755 root root" "d /run/lab 0750 root agents" ]
     ++ map (d: "d /var/lib/agents/${d} 0700 agents agents") [ "" ".claude" ".claude/projects" ".codex" ".codex/sessions" ".gemini" ".gemini/antigravity-cli" ".gemini/antigravity-cli/conversations" ".gemini/antigravity-cli/brain" "work" ];
   networking.nftables.enable = true;
   boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
@@ -103,31 +106,37 @@ in {
     };
   };
   systemd.services."sandbox@" = {
-    requires = [ "sandbox-net@%i.service" "sandbox@%i.socket" "queue@%i.socket" ];
-    after = [ "sandbox-net@%i.service" "sandbox@%i.socket" "queue@%i.socket" ];
-    bindsTo = [ "sandbox-net@%i.service" ]; wants = [ "trace@%i.service" ];
+    requires = [ "sandbox-net@%i.service" "sandbox@%i.socket" "queue@%i.socket" "lxcfs.service" ];
+    after = [ "sandbox-net@%i.service" "sandbox@%i.socket" "queue@%i.socket" "lxcfs.service" "trace.service" ];
+    bindsTo = [ "sandbox-net@%i.service" "trace.service" ];   # nothing runs untraced
     environment.SYSTEMD_NSPAWN_TMPFS_TMP = "0";   # /tmp is part of the run
     serviceConfig = {
       Slice = "lab.slice"; Delegate = true; KillMode = "mixed"; TimeoutStopSec = 10;
-      MemoryMax = "16G"; MemorySwapMax = 0; TasksMax = 4096; CPUQuota = "1200%"; RuntimeMaxSec = "24h"; OOMPolicy = "continue";
+      MemorySwapMax = 0; TasksMax = 4096; OOMPolicy = "continue";   # processors, memory and minutes come from the definition
+      ExecStopPost = "${lib.getExe split} %i";
       ExecStart = lib.concatStringsSep " " [
         "${pkgs.systemd}/bin/systemd-nspawn --quiet --keep-unit --register=no --as-pid2 --machine=%i --hostname=sandbox"
         "--directory=/srv/lab/runs/%i/files --private-users=pick --private-users-ownership=map"
         "--network-namespace-path=/run/netns/%i --resolv-conf=off --timezone=off --link-journal=no"
         "--no-new-privileges=yes --drop-capability=${lib.concatStringsSep "," dropped}"
-        "--bind-ro=/nix/store --bind-ro=${tools}:/usr/local --bind-ro=${resolv}:/etc/resolv.conf"
-        "--bind-ro=/srv/lab/runs/%i/conversations:/conversations --bind=/run/lab/%i.model:/run/model.sock"
+        "--bind-ro=${store}:/nix/store --bind-ro=${tools}:/usr/local --bind-ro=${resolv}:/etc/resolv.conf"
+        "--bind=/run/lab/%i.model:/run/model.sock"
+        # Its own limits, not the machine's. Each is mounted twice: nspawn covers /proc from inside, and looks for the source there.
+        (lib.concatMapStringsSep " " (f: "--bind-ro=/var/lib/lxcfs/proc/${f} --bind-ro=/var/lib/lxcfs/proc/${f}:/proc/${f}") [ "cpuinfo" "loadavg" "meminfo" "stat" "swaps" "uptime" ])
         "--setenv=PATH=/work/.local/bin:/usr/local/bin --setenv=HOME=/work --setenv=SSL_CERT_FILE=/usr/local/etc/ssl/certs/ca-bundle.crt"
         "--chdir=/work ${core}/bin/lab-core guest"
       ];
     };
   };
-  systemd.services."trace@" = {
-    bindsTo = [ "sandbox@%i.service" ]; after = [ "sandbox@%i.service" ];
-    serviceConfig = { ExecStart = "${lib.getExe trace} %i"; Restart = "on-failure"; RestartSec = 1; };
+  virtualisation.lxc.lxcfs.enable = true;
+  systemd.services.trace = {
+    wantedBy = [ "multi-user.target" ]; unitConfig.RequiresMountsFor = "/srv/lab";
+    serviceConfig = { Restart = "on-failure"; RestartSec = 1; KillSignal = "SIGINT"; };
+    script = ''exec ${lib.getExe pkgs.bpftrace} -B line ${./trace.bt} >"/srv/lab/trace/$(date -u +%Y%m%dT%H%M%S).txt" 2>&1'';
+    postStart = ''until grep -q "^Attached" "$(ls -t /srv/lab/trace/*.txt | head -1)"; do sleep 0.1; done'';
   };
   systemd.slices.agents.sliceConfig = { MemoryMax = "12G"; };
-  systemd.slices.lab.sliceConfig = { MemoryMax = "48G"; CPUWeight = 50; };
+  systemd.slices.lab.sliceConfig = { MemoryMax = "40G"; CPUWeight = 50; };
   environment.systemPackages = [ lab core ];
   # The Mac drives this machine through this one command. Its arguments are checked; it runs nothing it is given.
   security.sudo.extraRules = [{ users = [ "engineer" ]; commands = [{ command = "/run/current-system/sw/bin/lab"; options = [ "NOPASSWD" ]; }]; }];
