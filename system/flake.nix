@@ -1,0 +1,33 @@
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    home-manager.url = "github:nix-community/home-manager/release-26.11";
+    home-manager.inputs.nixpkgs.follows = "nixpkgs";
+    rex.url = "https://pkgs.superlogical.com/rex/nix/preview.tar.gz";
+  };
+  outputs = { self, nixpkgs, home-manager, rex, ... }:
+    let pkgs = import nixpkgs { system = "x86_64-linux"; config.allowUnfree = true; };
+    in {
+      nixosConfigurations.minis = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          ./hosts/minis/hardware-configuration.nix
+          ./hosts/minis/configuration.nix
+          ./hosts/minis/sandbox.nix
+          home-manager.nixosModules.home-manager
+          {
+            home-manager.users.engineer = {
+              imports = [ rex.homeManagerModules.default ];
+              home.stateVersion = "26.11";
+              programs.ssh.enable = true;
+              programs.rex.enable = true;       # the rex command
+              services.rex.enable = true;       # the server; config changes leave its sessions running
+              services.rex.tailscale.enable = true;
+              services.rex.tailscale.hostname = "minis-rex";
+            };
+          }
+        ];
+      };
+      checks.x86_64-linux.boundary = import ./tests/boundary.nix { inherit pkgs; };
+    };
+}

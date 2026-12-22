@@ -1,0 +1,15 @@
+{
+ "runner_sha256": "b1df899ab6923e7227e80130fd855832ba326372c89f0bcff46e8fb8f6858488",
+ "base": {
+  "weights_header_sha256": "4b1fa8297cb1a0f6484c707bef69e7f0f81d08325ccf2c5b25b86d528f64acf2",
+  "weights_bytes": 19526019168,
+  "config_sha256": "cd497f62c2e3f94a5a4ae325f6bb2bce538e5649b868301a75d803693644a17a",
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+ },
+ "post": {
+  "weights_header_sha256": "4b1fa8297cb1a0f6484c707bef69e7f0f81d08325ccf2c5b25b86d528f64acf2",
+  "weights_bytes": 19526019168,
+  "config_sha256": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+ }
+}

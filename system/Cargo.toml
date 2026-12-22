@@ -1,0 +1,25 @@
+[package]
+name = "lab-core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[package.metadata.verus]
+verify = true
+
+[lib]
+name = "rules"
+path = "src/rules.rs"
+
+[[bin]]
+name = "lab-core"
+path = "src/main.rs"
+
+[dependencies]
+vstd = "=0.0.0-2026-10-18-0147"
+serde_json = "1"
+libc = "0.2"
+sha2 = "0.10"
+
+[profile.release]
+panic = "abort"
