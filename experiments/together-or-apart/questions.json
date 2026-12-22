@@ -1,0 +1,14 @@
+{
+ "things_base": "things (as in wordings.json, new passages): what the arm \"prose\" adds to the mean loss of Base, on the questions at depth 2 or 3",
+ "things_gap": "things (as in wordings.json, new passages): what the arm \"prose\" adds to the mean loss of Post, minus what it adds to that of Base, on the questions at depth 2 or 3",
+ "things_places": "things (as in wordings.json, new passages): the mean loss of Post in the arm \"places\" minus that in the arm \"prose\", on the questions at depth 2 or 3",
+ "bosses_base": "who works in the same room as whom: what the arm \"prose\" adds to the mean loss of Base, on the questions at depth 2 or 3",
+ "bosses_gap": "who works in the same room as whom: what the arm \"prose\" adds to the mean loss of Post, minus what it adds to that of Base, on the questions at depth 2 or 3",
+ "bosses_places": "who works in the same room as whom: the mean loss of Post in the arm \"places\" minus that in the arm \"prose\", on the questions at depth 2 or 3",
+ "cities_base": "who lives in the same city as whom: what the arm \"prose\" adds to the mean loss of Base, on the questions at depth 2 or 3",
+ "cities_gap": "who lives in the same city as whom: what the arm \"prose\" adds to the mean loss of Post, minus what it adds to that of Base, on the questions at depth 2 or 3",
+ "cities_places": "who lives in the same city as whom: the mean loss of Post in the arm \"places\" minus that in the arm \"prose\", on the questions at depth 2 or 3",
+ "colors_base": "which thing has the same color as which: what the arm \"prose\" adds to the mean loss of Base, on the questions at depth 2 or 3",
+ "colors_gap": "which thing has the same color as which: what the arm \"prose\" adds to the mean loss of Post, minus what it adds to that of Base, on the questions at depth 2 or 3",
+ "colors_places": "which thing has the same color as which: the mean loss of Post in the arm \"places\" minus that in the arm \"prose\", on the questions at depth 2 or 3"
+}

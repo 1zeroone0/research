@@ -8,6 +8,7 @@
   systemd.tmpfiles.rules = [
     "L+ /usr/bin/tar - - - - ${pkgs.gnutar}/bin/tar"
     "L+ /usr/bin/sandbox-exec - - - - ${pkgs.writeShellScript "sandbox-exec" "while [[ $1 = -* ]]; do shift 2; done; exec \"$@\""}"
+    "L+ /usr/bin/time - - - - ${pkgs.writeShellScript "time" "shift 3; exec \"$@\""}" # time -l -o FILE
     "L+ /usr/sbin/sysctl - - - - ${pkgs.writeShellScript "sysctl" "echo 1"}"
   ];
   systemd.services.collect = { wantedBy = [ "multi-user.target" ]; serviceConfig = { User = "engineer"; ExecStart = "/run/current-system/sw/bin/lab-core collect /etc/mac.json"; Restart = "always"; }; };

@@ -24,6 +24,7 @@ use std::{
 
 const MAX_LINE: u64 = 4 << 20;
 const MAX_JOB: u64 = 64 << 20;
+const MAX_RESULT: u64 = 4 << 20; // what one job may send back. Its script can read weights, so this bounds what could leave the Mac; it does not prevent it
 const MAX_PENDING: usize = 16;
 const JOB_SECONDS: u64 = 1800;
 const SHOWN: usize = 30_000;
@@ -274,7 +275,7 @@ fn take_slot(path: &Path) -> io::Result<File> {
 fn check(head: &Value) -> Result<(), &'static str> {
     let args = head["args"].as_array().ok_or("no arguments")?;
     if args.len() < 2 || !args.iter().all(Value::is_string) { return Err("needs a model and a script"); }
-    if !matches!(args[0].as_str(), Some("base" | "post")) { return Err("the model is base or post"); }
+    if !matches!(args[0].as_str(), Some("base" | "post" | "both")) { return Err("the model is base, post or both"); }
     let script = args[1].as_str().unwrap_or("/");
     if script.starts_with(['/', '-']) || script.split('/').any(|p| p == "..") { return Err("the script must be inside the input folder"); }
     Ok(())
@@ -309,7 +310,7 @@ impl Mac {
             Begin::Fresh(permit) => match self.compute(&head, &body) {
                 Ok((h, out)) => {
                     publish(&saved, |f| send_job(f, &h, &out))?;
-                    journal.reply(permit, caller, key, json!({"exit": h["exit"], "ms": h["ms"], "bytes": out.len(), "output": hex(&sha(&[&out]))}))?;
+                    journal.reply(permit, caller, key, json!({"exit": h["exit"], "ms": h["ms"], "cost": h["cost"], "bytes": out.len(), "output": hex(&sha(&[&out]))}))?;
                     println!("{run} {id} exit {} in {} ms", h["exit"], h["ms"]);
                     fs::read(&saved)?
                 }
@@ -322,7 +323,8 @@ impl Mac {
     fn compute(&self, head: &Value, body: &[u8]) -> io::Result<(Value, Vec<u8>)> {
         let args: Vec<&str> = head["args"].as_array().ok_or_else(|| bad("no arguments"))?.iter().filter_map(Value::as_str).collect();
         let [which, script, rest @ ..] = &args[..] else { return Err(bad("needs a model and a script")) };
-        let weights = match *which { "base" => &self.base, "post" => &self.post, _ => return Err(bad("the model is base or post")) };
+        // "both" may open both checkpoints, to put a part of one into the other. The other two open only their own.
+        let (weights, other) = match *which { "base" => (&self.base, &self.base), "post" => (&self.post, &self.post), "both" => (&self.base, &self.post), _ => return Err(bad("the model is base, post or both")) };
         // Moved away first, whatever a script did to its files, so nothing of it is there for the next one to find.
         let (work, old) = (self.state.join("work"), self.state.join("old"));
         let clear = || Command::new("/bin/sh").args(["-c", "chmod -R u+rwx \"$0\"; rm -rf \"$0\""]).arg(&old).stderr(Stdio::null()).status();
@@ -341,27 +343,47 @@ impl Mac {
         let file = File::create(&log)?;
         let began = Instant::now();
         let slot = self.slot.as_raw_fd();
-        let mut c = Command::new("/usr/bin/sandbox-exec");
+        let cost = self.state.join("cost"); let _ = fs::remove_file(&cost);
+        let mut c = Command::new("/usr/bin/time"); c.args(["-l", "-o"]).arg(&cost).arg("/usr/bin/sandbox-exec"); // exact counts, by the kernel
         // SAFETY: fcntl is async-signal-safe. The slot is an empty file opened read only.
         unsafe { c.pre_exec(move || if libc::fcntl(slot, libc::F_SETFD, 0) == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }); }
-        let child = c.args(define("IN", &i)).args(define("OUT", &o)).args(define("WEIGHTS", weights))
+        let child = c.args(define("IN", &i)).args(define("OUT", &o)).args(define("WEIGHTS", weights)).args(define("OTHER", other))
             .args(define("PYTHON", &self.python)).args(["-f", &self.profile, &format!("{}/packages/bin/python", self.python), "-B", script]).args(rest)
             .current_dir(&input).env_clear()
-            .envs([("IN", &*i), ("OUT", &*o), ("WEIGHTS", weights), ("MODEL", which), ("HOME", &*o), ("TMPDIR", &*o), ("PATH", "/usr/bin:/bin"),
+            .envs([("IN", &*i), ("OUT", &*o), ("WEIGHTS", weights), ("OTHER", other), ("MODEL", which), ("HOME", &*o), ("TMPDIR", &*o), ("PATH", "/usr/bin:/bin"),
                 ("HF_HUB_OFFLINE", "1"), ("OMP_NUM_THREADS", "2"), ("OPENBLAS_NUM_THREADS", "1"), ("MKL_NUM_THREADS", "2"), ("LC_ALL", "en_US.UTF-8")])
             .stdin(Stdio::null()).stdout(file.try_clone()?).stderr(file).process_group(0).spawn()?;
-        let (status, late) = wait(child, Duration::from_secs(JOB_SECONDS))?;
+        let (done, over) = mpsc::channel::<()>(); let timer = child.id();
+        let gpu = thread::spawn(move || { let mut ns = 0; while let Err(mpsc::RecvTimeoutError::Timeout) = over.recv_timeout(Duration::from_secs(2)) { ns = gpu_ns(timer).unwrap_or(ns).max(ns); } ns });
+        let ended = wait(child, Duration::from_secs(JOB_SECONDS)); drop(done);
+        let (status, late) = ended?;
         let ms = began.elapsed().as_millis() as u64;
+        let cost = spent(&fs::read_to_string(&cost).unwrap_or_default(), gpu.join().unwrap_or(0));
         // A link in the output is stored as a link and never followed.
         // Without the variable, macOS adds a ._ file beside each.
         let tar = Command::new("/usr/bin/tar").arg("-C").arg(&output).args(["-cf", "-", "."]).env("COPYFILE_DISABLE", "1").output()?;
         let (mut text, _) = excerpt(&log)?;
         if late { text += "\n[killed at the time limit]\n"; }
         let mut out = tar.stdout;
-        if out.len() as u64 > MAX_JOB { text += "\n[output was larger than 64 MB and was dropped]\n"; out.clear(); }
+        if out.len() as u64 > MAX_RESULT { text += &format!("\n[output was larger than {} MB and was dropped]\n", MAX_RESULT >> 20); out.clear(); }
         let exit = status.map_or(124, |s| s.code().unwrap_or(137));
-        Ok((json!({"status":"done","exit":exit,"ms":ms,"log":text,"bytes":out.len()}), out))
+        Ok((json!({"status":"done","exit":exit,"ms":ms,"cost":cost,"log":text,"bytes":out.len()}), out))
     }
+}
+/// What `time -l` counted for one job. The GPU time was read every two seconds, so it can miss the last two.
+fn spent(text: &str, gpu_ns: u64) -> Value {
+    let of = |what: &str| text.lines().find_map(|l| l.trim().strip_suffix(what)?.trim().parse::<u64>().ok());
+    let times: Vec<f64> = text.lines().find(|l| l.contains(" real ")).map(|l| l.split_whitespace().filter_map(|w| w.parse().ok()).collect()).unwrap_or_default();
+    json!({"cpu_seconds": times.get(1).zip(times.get(2)).map(|(u, s)| u + s), "gpu_seconds": gpu_ns as f64 / 1e9,
+        "instructions": of("instructions retired"), "cycles": of("cycles elapsed"), "memory_mb": of("peak memory footprint").map(|b| b >> 20)})
+}
+/// GPU time so far of the one program that `timer` started, as the driver counts it.
+fn gpu_ns(timer: u32) -> Option<u64> {
+    let said = |c: &str, a: &[&str]| Some(String::from_utf8_lossy(&Command::new(c).args(a).output().ok()?.stdout).into_owned());
+    let pid = said("/usr/bin/pgrep", &["-P", &timer.to_string()])?; let who = format!("\"pid {}, ", pid.trim());
+    let all = said("/usr/sbin/ioreg", &["-r", "-c", "AGXDeviceUserClient", "-l", "-w0"])?;
+    let mine = all.split("+-o ").filter(|b| b.contains(&who));
+    Some(mine.flat_map(|b| b.split("\"accumulatedGPUTime\"=").skip(1)).filter_map(|t| t.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).sum())
 }
 fn healthy() -> bool {
     let level = Command::new("/usr/sbin/sysctl").args(["-n", "kern.memorystatus_vm_pressure_level"]).output();

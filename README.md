@@ -49,6 +49,8 @@ in {
 ```sh
 system/hosts/mac/run.sh NAME      # print the plan and what it could cost at most
 system/hosts/mac/run.sh NAME go   # hand it to the Minisforum, which carries it out even if the Mac is off
+system/hosts/mac/waves.py NAME... # several at once, one group of computers at a time, waiting whenever a subscription runs low
+system/hosts/mac/work.py          # how hard both machines worked today, for how long, and on what
 ```
 
 The experiment, its computers, Inkling, the subscriptions and the machines are along the top of every tab in Rex. `system/hosts/mac/bar.lua` draws them and `facts.py` beside it reads them; `~/.config/rex/init.lua` turns it on.

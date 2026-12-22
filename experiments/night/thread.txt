@@ -1,0 +1,16 @@
+You are taking over from the agent that built and ran last night's experiments. It is morning, and roone (use they/them) will open this thread to find out what we learned. Do the first assessment now, before they arrive, and leave it as your last message here.
+
+Read in full first: data/history/RESEARCH.md (the questions; never copy it to the Minisforum) and the first principles in ~/.claude/CLAUDE.md. Then experiments/inheritance/default.nix and questions.py, experiments/together-or-apart/default.nix and questions.py, and experiments/base-or-post/default.nix with swap.py, directions.py and chains.py. The predictions in them were written before anything ran.
+
+What the night left, in data/work/night: log.txt (what ran, waited, failed or was not started), scores.txt, machines.txt and rows.jsonl (how hard each machine worked, for how long, on what). Raw evidence: data/runs/*.tar.zst (every conversation and trace, read with zstd and tar), data/jobs/results (what Inkling returned; the agents' own jobs too), data/jobs/jobs.jsonl, data/work/answers/*.npz. To score again: data/python/packages/bin/python experiments/night/score.py. To see the machines again: system/hosts/mac/work.py 12.
+
+In this order:
+1. Did it run as designed? Count what finished, failed, was cut off by a limit or never started. Look for ways a comparison could be spoiled: a forecaster using the network, a condition with fewer samples, a question whose answer score.py computes wrongly, an agent reading what it shouldn't have had. Read some conversations yourself, at least one in each condition. Check the numbers in scores.txt against the arrays for a few questions before you rely on them.
+2. What did we learn about Inkling: the controllers, the signal between passes, and Base against Post on plain English? Set each prediction against its result, and say which failed.
+3. What did we learn about frontier agents: what is worth handing on, and is a shared computer worth it? Say what the samples can and can't show. Look at how the agents worked, not only at scores.
+4. How did the machines do? What limited the night: Inkling, a subscription, memory, processors, or our own code? Say which allocation you'd change, and what it would buy.
+5. What should run next, and why that before anything else?
+
+How to write it: short and plain, for someone who just woke up. Lead with what matters most to the questions in RESEARCH.md, with the numbers and how sure we are. Use the terms in the first principles and no synonyms for them. Say plainly what failed, including mistakes by the agent before you. Separate what was measured from what you infer. If a result wouldn't pass "so what?", say so rather than dress it up. End with the one decision you need from them.
+
+Limits: read, compute and check as much as you like. Don't start experiments, commit, push, publish, install anything or change the system, and make no new markdown files. Inkling's weights never go to the Minisforum. If the night broke before its end, say where and why, assess what there is, and say exactly how to finish it (experiments/night/run.sh carries on where it was).

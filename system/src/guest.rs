@@ -121,8 +121,8 @@ fn off() -> ! {
 pub fn model(args: &[String]) -> io::Result<i32> {
     let (again, args) = match args { [a, n, rest @ ..] if a == "--again" => (n.parse::<u64>().map_err(io::Error::other)?, rest), _ => (0, args) };
     let [dir, out, which, script, rest @ ..] = args else {
-        return Err(bad("usage: model [--again N] INPUT_DIR OUTPUT_DIR base|post SCRIPT [ARGS...]\n\
-Runs SCRIPT from INPUT_DIR on the Mac. The script reads its files from $IN, weights from $WEIGHTS, and writes to $OUT.\n\
+        return Err(bad("usage: model [--again N] INPUT_DIR OUTPUT_DIR base|post|both SCRIPT [ARGS...]\n\
+Runs SCRIPT from INPUT_DIR on the Mac. The script reads its files from $IN, weights from $WEIGHTS, and writes up to 4 MB to $OUT. For both, $WEIGHTS is Base and $OTHER is Post.\n\
 The same input returns the same result. Use --again N to compute it once more."));
     };
     let tar = Command::new("tar").args(["-C", dir, "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner", "-cf", "-", "."])
