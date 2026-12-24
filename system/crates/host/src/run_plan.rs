@@ -692,7 +692,11 @@ pub fn run_plan(plan_path: &str) -> io::Result<()> {
                                 && asked.iter().all(|r| *r == RequestState::Finished)
                         })
                     });
-                    if let Err(e) = ensure_share_active(run_name) {
+                    // The scan that opened this iteration is recent enough to leave a working share
+                    // alone. Before an ask, systemd is asked again.
+                    let share_seen = !has_askable && c.share_active && c.run == run_name;
+                    let share = if share_seen { Ok(()) } else { ensure_share_active(run_name) };
+                    if let Err(e) = share {
                         eprintln!("{run_name} share@{run_name} not active: {e}");
                         if has_askable {
                             defer_for_share = true;
@@ -965,6 +969,7 @@ mod tests {
         let c = ComputerRun {
             run: "r0001".to_owned(),
             active: false,
+            share_active: false,
             definition: def.clone().into(),
             agents: BTreeMap::from([("a".to_owned(), vec![RequestState::Finished])]),
         };

@@ -111,6 +111,8 @@ pub enum RequestState {
 pub struct ComputerRun {
     pub run: String,
     pub active: bool,
+    /// Whether `share@{run}` was on at the time of the scan.
+    pub share_active: bool,
     pub definition: Arc<Value>,
     pub agents: BTreeMap<String, Vec<RequestState>>,
 }
@@ -142,7 +144,7 @@ pub struct AgentRequestSpec {
     pub about: String,
 }
 
-/// Queries systemd once for every active or reloading `computer@*` and `agent-*` unit.
+/// Queries systemd once for every active or reloading `computer@*`, `agent-*` and `share@*` unit.
 pub fn list_active_systemd_units() -> io::Result<BTreeSet<String>> {
     let units = Command::new("systemctl")
         .args([
@@ -153,6 +155,7 @@ pub fn list_active_systemd_units() -> io::Result<BTreeSet<String>> {
             "--state=active,reloading",
             "computer@*",
             "agent-*",
+            "share@*",
         ])
         .output()?;
     if !units.status.success() {
@@ -234,6 +237,7 @@ fn observe_run(
     ComputerRun {
         run: run.into(),
         active: active_units.contains(&format!("computer@{run}")),
+        share_active: active_units.contains(&format!("share@{run}")),
         definition,
         agents,
     }
@@ -1161,15 +1165,16 @@ mod tests {
             write_run(runs, run, 1, exit);
         }
         let mut index = RunIndex::default();
-        let on = units(&["computer@r0002", "agent-r0002-a-1"]);
+        let on = units(&["computer@r0002", "share@r0002", "agent-r0002-a-1"]);
         let first = rescan(&mut index, runs, &on);
-        assert!(first["r0002"].active);
+        assert!(first["r0002"].active && first["r0002"].share_active);
+        assert!(!first["r0001"].active && !first["r0001"].share_active);
         assert_eq!(first["r0002"].agents["a"], [RequestState::Running]);
 
         // A unit that went off without leaving an exit code.
         let off = units(&[]);
         let now = rescan(&mut index, runs, &off);
-        assert!(!now["r0002"].active);
+        assert!(!now["r0002"].active && !now["r0002"].share_active);
         assert_eq!(now["r0002"].agents["a"], [RequestState::Unknown]);
 
         // An exit file that appeared, then changed.
