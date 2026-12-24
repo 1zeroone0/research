@@ -9,7 +9,7 @@
 //! - Only compiles `rules` + `lab-engine` (never `lab-host`, `lab-guest`, or `lab-collect`!).
 //! - Pre-seeds a shared scratch `CARGO_TARGET_DIR` once (CoW-cloning existing compiled
 //!   dependencies when available) and runs a clean unmutated baseline gate first.
-//! - Runs mutants in parallel across a bounded worker pool (`LAB_MUTANTS_JOBS`, default 4).
+//! - Runs mutants in parallel across a bounded worker pool (`LAB_MUTANTS_JOBS`, default 8).
 //! - Purges `lab-engine-*` / `rules-*` fingerprints before every mutant AND asserts Cargo
 //!   printed `Compiling lab-engine ` (plus `Compiling rules ` for rules mutants).
 //! - Set `LAB_MUTANTS_VERUS=1` to also verify `cargo verus verify -p rules` rejects all 9
@@ -19,7 +19,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     io,
     path::{Path, PathBuf},
@@ -510,7 +510,10 @@ fn copy_workspace_sources(workspace_root: &Path, dst: &Path) -> io::Result<()> {
     copy_dir_recursive(&workspace_root.join("crates"), &dst.join("crates"))
 }
 
-fn purge_pkg_fingerprints(target_dir: &Path, profile: &str) {
+/// Fingerprints removed before every build, so cargo must recompile (or re-verify) these crates.
+const MUTATED_CRATES: &[&str] = &["lab-engine-", "rules-"];
+
+fn purge_pkg_fingerprints(target_dir: &Path, profile: &str, prefixes: &[&str]) {
     let fp_dir = target_dir.join(profile).join(".fingerprint");
     let Ok(entries) = fs::read_dir(&fp_dir) else {
         return;
@@ -518,7 +521,7 @@ fn purge_pkg_fingerprints(target_dir: &Path, profile: &str) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if s.starts_with("lab-engine-") || s.starts_with("rules-") {
+        if prefixes.iter().any(|p| s.starts_with(p)) {
             let path = entry.path();
             let _ = if path.is_dir() {
                 fs::remove_dir_all(&path)
@@ -527,6 +530,41 @@ fn purge_pkg_fingerprints(target_dir: &Path, profile: &str) {
             };
         }
     }
+}
+
+/// True for files in a `deps` directory that were built from this workspace's own crates.
+fn is_workspace_artifact(file_name: &OsStr) -> bool {
+    let name = file_name.to_string_lossy();
+    let name = name.strip_prefix("lib").unwrap_or(&name);
+    ["lab_", "rules-", "mutants-"].iter().any(|p| name.starts_with(p))
+}
+
+/// Gives a worker its own target directory. Compiled dependencies are hard links to the seed's: cargo
+/// only reads them once built, and macOS scans every new copy of a library before its first use, one
+/// at a time. Workspace crates are left out, because their file names depend on the worker's path.
+fn link_target_from_seed(seed_target: &Path, dst: &Path, profile: &str) -> io::Result<()> {
+    let (from, to) = (seed_target.join(profile), dst.join(profile));
+    fs::create_dir_all(to.join("deps"))?;
+    for entry in fs::read_dir(from.join("deps"))? {
+        let entry = entry?;
+        if is_workspace_artifact(&entry.file_name()) {
+            continue;
+        }
+        let link = to.join("deps").join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            clone_dir_fast(&entry.path(), &link)?; // directories can't be hard-linked
+        } else {
+            fs::hard_link(entry.path(), &link)?;
+        }
+    }
+    for sub in ["build", ".fingerprint"] {
+        clone_dir_fast(&from.join(sub), &to.join(sub))?;
+    }
+    let rustc_info = seed_target.join(".rustc_info.json");
+    if rustc_info.is_file() {
+        fs::copy(&rustc_info, dst.join(".rustc_info.json"))?;
+    }
+    Ok(())
 }
 
 fn remove_cargo_locks(target_dir: &Path) {
@@ -541,22 +579,24 @@ fn remove_cargo_locks(target_dir: &Path) {
     }
 }
 
-fn seed_release_deps_from_parent(workspace_root: &Path, seed_target: &Path) {
+/// Clones the parent target directory's compiled dependencies for `profile`, so only workspace
+/// crates are built (or verified) in the scratch directory. Does nothing if there are none.
+fn seed_deps_from_parent(workspace_root: &Path, seed_target: &Path, profile: &str) {
     let parent_target = env::var_os("CARGO_TARGET_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_root.join("target"));
-    let parent_release = parent_target.join("release");
-    if !parent_release.join("deps").is_dir() {
+    let parent_profile = parent_target.join(profile);
+    if !parent_profile.join("deps").is_dir() {
         return;
     }
-    let dst_release = seed_target.join("release");
-    if fs::create_dir_all(&dst_release).is_err() {
+    let dst_profile = seed_target.join(profile);
+    if fs::create_dir_all(&dst_profile).is_err() {
         return;
     }
     for sub in ["deps", "build", ".fingerprint"] {
-        let src = parent_release.join(sub);
-        if src.is_dir() && clone_dir_fast(&src, &dst_release.join(sub)).is_err() {
+        let src = parent_profile.join(sub);
+        if src.is_dir() && clone_dir_fast(&src, &dst_profile.join(sub)).is_err() {
             let _ = fs::remove_dir_all(seed_target);
             return;
         }
@@ -567,7 +607,7 @@ fn seed_release_deps_from_parent(workspace_root: &Path, seed_target: &Path) {
             seed_target.join(".rustc_info.json"),
         );
     }
-    purge_pkg_fingerprints(seed_target, "release");
+    purge_pkg_fingerprints(seed_target, profile, &["lab-", "rules-"]);
     remove_cargo_locks(seed_target);
 }
 
@@ -636,8 +676,9 @@ fn has_compile_error(out: &str) -> bool {
     out.contains("could not compile") || has_rust_error_code(out)
 }
 
+/// Error count for `rules`, which Verus verifies last: a cold run also reports `vstd` before it.
 fn parse_verus_errors(out: &str) -> Option<u64> {
-    for line in out.lines() {
+    for line in out.lines().rev() {
         if !line.contains("verification results::") {
             continue;
         }
@@ -692,8 +733,7 @@ fn tail_snippet(text: &str, max_chars: usize) -> String {
 
 fn mutant_jobs(count: usize) -> usize {
     let default_jobs = thread::available_parallelism()
-        .map(|n| n.get().min(4))
-        .unwrap_or(4);
+        .map_or(4, |n| n.get().min(8));
     env::var("LAB_MUTANTS_JOBS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -708,6 +748,18 @@ fn sim_seeds() -> String {
         .unwrap_or_else(|| "50".to_owned())
 }
 
+/// Mutants are built once and run briefly, so optimizing them costs more than it saves. This leaves
+/// the release profile's overflow and debug assertion settings alone, and its compiled dependencies
+/// reusable. `cargo test --release` itself covers the optimized build.
+const UNOPTIMIZED_WORKSPACE_CRATES: [&str; 6] = [
+    "--config",
+    "profile.release.package.lab-engine.opt-level=0",
+    "--config",
+    "profile.release.package.lab-primitives.opt-level=0",
+    "--config",
+    "profile.release.package.rules.opt-level=0",
+];
+
 fn run_cargo_test(
     work_dir: &Path,
     target_dir: &Path,
@@ -716,6 +768,7 @@ fn run_cargo_test(
 ) -> io::Result<(bool, String)> {
     let out = Command::new("cargo")
         .args(["test", "--offline", "--release", "-p", "lab-engine", "--lib", filter])
+        .args(UNOPTIMIZED_WORKSPACE_CRATES)
         .current_dir(work_dir)
         .env_remove("RUSTFLAGS")
         .env("CARGO_TARGET_DIR", target_dir)
@@ -758,7 +811,8 @@ struct MutantOutcome {
     killed: bool,
 }
 
-fn run_suite(suite_name: &str, baseline_filter: &str, mutants: &[Mutant], check_verus: bool) {
+/// Runs every mutant on one worker pool. Each `baselines` filter must first pass on unmutated code.
+fn run_suite(baselines: &[&str], mutants: &[Mutant], check_verus: bool) {
     let t_suite = Instant::now();
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
@@ -790,44 +844,54 @@ fn run_suite(suite_name: &str, baseline_filter: &str, mutants: &[Mutant], check_
         );
     }
 
-    let root = TempDirGuard::new(suite_name).expect("failed to create scratch root");
+    let root = TempDirGuard::new("suite").expect("failed to create scratch root");
     let seed_sys = root.path().join("seed/system");
     let seed_target = root.path().join("seed/target");
     let seed_verus_target = root.path().join("seed/verus-target");
 
     copy_workspace_sources(&workspace_root, &seed_sys).expect("failed to copy workspace sources");
-    seed_release_deps_from_parent(&workspace_root, &seed_target);
-
-    // 1. Clean unmutated baseline gate.
-    let t_base = Instant::now();
-    purge_pkg_fingerprints(&seed_target, "release");
-    let (base_ok, base_out) = run_cargo_test(&seed_sys, &seed_target, baseline_filter, &seeds)
-        .expect("failed to run baseline cargo test");
-    assert!(
-        base_ok,
-        "[{suite_name}] baseline unmutated test '{baseline_filter}' failed:\n{}",
-        tail_snippet(&base_out, 1200)
-    );
-    assert!(
-        !base_out.contains("running 0 tests"),
-        "[{suite_name}] baseline filter '{baseline_filter}' matched 0 tests"
-    );
-    assert!(
-        base_out.contains("Compiling lab-engine "),
-        "[{suite_name}] baseline did not compile lab-engine cleanly"
-    );
-
-    if let Some(ref vp) = verus_path {
-        let (v_ok, v_out) = run_verus_verify(&seed_sys, &seed_verus_target, vp)
-            .expect("failed to run baseline cargo verus verify");
-        assert!(
-            v_ok && parse_verus_errors(&v_out) == Some(0),
-            "[{suite_name}] baseline Verus verification did not pass with 0 errors:\n{}",
-            tail_snippet(&v_out, 1200)
-        );
+    seed_deps_from_parent(&workspace_root, &seed_target, "release");
+    if verus_path.is_some() {
+        seed_deps_from_parent(&workspace_root, &seed_verus_target, "debug");
     }
+
+    // 1. Clean unmutated baseline gate. Tests and Verus use separate target directories.
+    let t_base = Instant::now();
+    thread::scope(|scope| {
+        if let Some(ref vp) = verus_path {
+            let (seed_sys, seed_verus_target) = (&seed_sys, &seed_verus_target);
+            scope.spawn(move || {
+                let (v_ok, v_out) = run_verus_verify(seed_sys, seed_verus_target, vp)
+                    .expect("failed to run baseline cargo verus verify");
+                assert!(
+                    v_ok
+                        && v_out.contains("Checking rules ")
+                        && parse_verus_errors(&v_out) == Some(0),
+                    "baseline Verus verification did not pass with 0 errors:\n{}",
+                    tail_snippet(&v_out, 1200)
+                );
+            });
+        }
+        for (i, filter) in baselines.iter().enumerate() {
+            let (base_ok, base_out) = run_cargo_test(&seed_sys, &seed_target, filter, &seeds)
+                .expect("failed to run baseline cargo test");
+            assert!(
+                base_ok,
+                "baseline unmutated test '{filter}' failed:\n{}",
+                tail_snippet(&base_out, 1200)
+            );
+            assert!(
+                !base_out.contains("running 0 tests"),
+                "baseline filter '{filter}' matched 0 tests"
+            );
+            assert!(
+                i > 0 || base_out.contains("Compiling lab-engine "),
+                "baseline did not compile lab-engine cleanly"
+            );
+        }
+    });
     eprintln!(
-        "[{suite_name}] baseline ok{} ({:.1}s)",
+        "baseline ok{} ({:.1}s)",
         if verus_path.is_some() {
             " + verus(0 errors)"
         } else {
@@ -838,14 +902,18 @@ fn run_suite(suite_name: &str, baseline_filter: &str, mutants: &[Mutant], check_
 
     // 2. Parallel mutant execution over a bounded worker pool.
     let workers = mutant_jobs(mutants.len());
-    let queue: Mutex<VecDeque<(usize, &Mutant)>> =
-        Mutex::new(mutants.iter().enumerate().collect());
+    // Mutants of `rules` rebuild more and are also verified, so they go first.
+    let mut order: Vec<(usize, &Mutant)> = mutants.iter().enumerate().collect();
+    order.sort_by_key(|(_, m)| !m.file.starts_with("crates/rules/"));
+    let queue: Mutex<VecDeque<(usize, &Mutant)>> = Mutex::new(order.into());
     let outcomes: Mutex<Vec<(usize, MutantOutcome)>> =
         Mutex::new(Vec::with_capacity(mutants.len()));
 
+    let clone_turn = Mutex::new(());
     thread::scope(|scope| {
         for worker_id in 0..workers {
             let queue = &queue;
+            let clone_turn = &clone_turn;
             let outcomes = &outcomes;
             let originals = &originals;
             let seed_sys = &seed_sys;
@@ -861,16 +929,19 @@ fn run_suite(suite_name: &str, baseline_filter: &str, mutants: &[Mutant], check_
                 let w_target = w_dir.join("target");
                 let w_verus_target = w_dir.join("verus-target");
 
+                // One at a time: APFS clones of the same files contend badly in the kernel.
+                let cloning = clone_turn.lock().unwrap();
                 copy_dir_recursive(seed_sys, &w_sys)
                     .expect("worker failed to copy seed sources");
-                clone_dir_fast(seed_target, &w_target)
-                    .expect("worker failed to clone seed target");
+                link_target_from_seed(seed_target, &w_target, "release")
+                    .expect("worker failed to link seed target");
                 remove_cargo_locks(&w_target);
                 if verus_path.is_some() {
-                    clone_dir_fast(seed_verus_target, &w_verus_target)
-                        .expect("worker failed to clone seed verus target");
+                    link_target_from_seed(seed_verus_target, &w_verus_target, "debug")
+                        .expect("worker failed to link seed verus target");
                     remove_cargo_locks(&w_verus_target);
                 }
+                drop(cloning);
 
                 loop {
                     let next = queue.lock().unwrap().pop_front();
@@ -886,7 +957,7 @@ fn run_suite(suite_name: &str, baseline_filter: &str, mutants: &[Mutant], check_
                     fs::write(&target_file, mutated.as_bytes())
                         .expect("worker failed to write mutated file");
 
-                    purge_pkg_fingerprints(&w_target, "release");
+                    purge_pkg_fingerprints(&w_target, "release", MUTATED_CRATES);
 
                     let outcome = match run_cargo_test(&w_sys, &w_target, m.test_filter, seeds) {
                         Err(e) => MutantOutcome {
@@ -968,7 +1039,7 @@ fn run_suite(suite_name: &str, baseline_filter: &str, mutants: &[Mutant], check_
                                         let mut verus_fail: Option<(String, String)> = None;
                                         if m.verus_target {
                                             if let Some(ref vp) = verus_path {
-                                                purge_pkg_fingerprints(&w_verus_target, "debug");
+                                                purge_pkg_fingerprints(&w_verus_target, "debug", MUTATED_CRATES);
                                                 match run_verus_verify(&w_sys, &w_verus_target, vp)
                                                 {
                                                     Err(e) => {
@@ -978,7 +1049,12 @@ fn run_suite(suite_name: &str, baseline_filter: &str, mutants: &[Mutant], check_
                                                         ));
                                                     }
                                                     Ok((v_ok, v_out)) => {
-                                                        if v_ok {
+                                                        if !v_out.contains("Checking rules ") {
+                                                            verus_fail = Some((
+                                                                "VERUS STALE".to_owned(),
+                                                                "cargo verus did not re-verify rules".to_owned(),
+                                                            ));
+                                                        } else if v_ok {
                                                             verus_fail = Some((
                                                                 "VERUS ACCEPTED".to_owned(),
                                                                 "Verus unexpectedly verified mutated rules!".to_owned(),
@@ -1064,7 +1140,7 @@ fn run_suite(suite_name: &str, baseline_filter: &str, mutants: &[Mutant], check_
         }
     }
     eprintln!(
-        "[{suite_name}] {}/{} mutants rejected for intended reason in {:.1}s",
+        "{}/{} mutants rejected for intended reason in {:.1}s",
         results.len() - failures.len(),
         mutants.len(),
         t_suite.elapsed().as_secs_f64()
@@ -1072,19 +1148,15 @@ fn run_suite(suite_name: &str, baseline_filter: &str, mutants: &[Mutant], check_
 
     assert!(
         failures.is_empty(),
-        "[{suite_name}] {} mutant(s) survived or failed for the wrong reason:\n{}",
+        "{} mutant(s) survived or failed for the wrong reason:\n{}",
         failures.len(),
         failures.join("\n")
     );
 }
 
 #[test]
-fn runner_mutants_all_killed() {
-    run_suite("runner", "every_history", RUNNER_MUTANTS, false);
-}
-
-#[test]
-fn core_and_engine_mutants_all_killed() {
+fn all_mutants_killed() {
     let check_verus = env::var("LAB_MUTANTS_VERUS").as_deref() == Ok("1");
-    run_suite("core-engine", "sim::", CORE_AND_ENGINE_MUTANTS, check_verus);
+    let mutants = [RUNNER_MUTANTS, CORE_AND_ENGINE_MUTANTS].concat();
+    run_suite(&["every_history", "sim::"], &mutants, check_verus);
 }
