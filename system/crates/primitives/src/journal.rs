@@ -608,7 +608,7 @@ mod tests {
     #[test]
     fn crash_at_any_byte_never_repeats_a_request() {
         let dir = TempDir::new("crash-byte");
-        let (whole, cut) = (dir.0.join("whole"), dir.0.join("cut"));
+        let whole = dir.0.join("whole");
         let mut j = Journal::open(&whole).unwrap();
         for key in 1..=4u64 {
             let h = sha256_length_prefixed(&[&key.to_le_bytes()]);
@@ -623,15 +623,18 @@ mod tests {
         }
         drop(j);
         let bytes = std::fs::read(&whole).unwrap();
-        for n in 0..=bytes.len() {
-            std::fs::write(&cut, &bytes[..n]).unwrap();
+        // Nearly all the time is spent waiting for the disk, so the cuts run on several threads,
+        // each on its own file. Leaving the scope panics if any thread did.
+        const THREADS: usize = 16;
+        let check_cut = |cut: &Path, n: usize| {
+            std::fs::write(cut, &bytes[..n]).unwrap();
             let kept: Vec<Value> = bytes[..n]
                 .split_inclusive(|b| *b == b'\n')
                 .filter(|l| l.ends_with(b"\n"))
                 .map(|l| serde_json::from_slice(l).unwrap())
                 .collect();
             let has = |e: &str, k: u64| kept.iter().any(|v| v["event"] == e && v["key"] == k);
-            let mut j = Journal::open(&cut).unwrap();
+            let mut j = Journal::open(cut).unwrap();
             for key in 1..=4u64 {
                 let h = sha256_length_prefixed(&[&key.to_le_bytes()]);
                 match j.admit(1, key, &h, json!({"n": key})).unwrap() {
@@ -645,8 +648,22 @@ mod tests {
                 }
             }
             drop(j);
-            Journal::open(&cut).unwrap();
-        }
+            Journal::open(cut).unwrap();
+        };
+        let checked = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for first in 0..THREADS {
+                let (check_cut, checked, bytes) = (&check_cut, &checked, &bytes);
+                let cut = dir.0.join(format!("cut-{first}"));
+                scope.spawn(move || {
+                    for n in (first..=bytes.len()).step_by(THREADS) {
+                        check_cut(&cut, n);
+                        checked.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(checked.into_inner(), bytes.len() as u64 + 1);
     }
 
     #[test]
