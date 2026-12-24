@@ -1677,12 +1677,13 @@ if __name__ == "__main__":
 /// Finalizes a completed turn driver invocation into a framed reply header and payload.
 /// Never reports `"status": "done"` on non-zero exit, timeout, missing/empty/invalid `response.json`,
 /// or structured `ok: false` / `finish_reason: "malformed_tool_call"` responses.
+/// The reply's `ms` is the Python process alone (`SandboxedPythonRun::python_ms`), as for script jobs.
 fn finalize_turn_outcome(
     checkpoint_name: &str,
     resp_path: &Path,
     status: Option<ExitStatus>,
     late: bool,
-    ms: u64,
+    python_ms: u64,
     cost: Value,
     mut log_text: String,
 ) -> (Value, Vec<u8>) {
@@ -1698,7 +1699,7 @@ fn finalize_turn_outcome(
                 "kind": "turn",
                 "checkpoint": checkpoint_name,
                 "exit": exit,
-                "ms": ms,
+                "ms": python_ms,
                 "cost": cost,
                 "log": log_text,
                 "bytes": 0,
@@ -1740,7 +1741,7 @@ fn finalize_turn_outcome(
                     "kind": "turn",
                     "checkpoint": checkpoint_name,
                     "exit": exit,
-                    "ms": ms,
+                    "ms": python_ms,
                     "cost": cost,
                     "log": log_text,
                     "bytes": 0,
@@ -1786,7 +1787,7 @@ fn finalize_turn_outcome(
                     "kind": "turn",
                     "checkpoint": checkpoint_name,
                     "exit": exit,
-                    "ms": ms,
+                    "ms": python_ms,
                     "cost": cost,
                     "log": log_text,
                     "bytes": out.len(),
@@ -1800,6 +1801,47 @@ fn finalize_turn_outcome(
 // ============================================================================
 // Mac Inkling Collector Execution Engine
 // ============================================================================
+
+/// One run of `packages/bin/python` inside `sandbox-exec` (`inkling.sb`).
+struct SandboxedPythonParams<'a> {
+    /// `$IN`: working directory, read-only inside the sandbox.
+    input: &'a Path,
+    /// `$OUT`, `$HOME` and `$TMPDIR`: the only place the process may write.
+    output: &'a Path,
+    /// Receives stdout and stderr.
+    log: &'a Path,
+    /// `$MODEL`: the checkpoints as the caller asked for them, e.g. `both` or `pair:a:b`.
+    checkpoint_spec: &'a str,
+    /// `$WEIGHTS_NAME`: registered name of the checkpoint in `primary_weights`.
+    primary_checkpoint: &'a str,
+    /// `$WEIGHTS`: directory of the primary checkpoint.
+    primary_weights: &'a str,
+    /// `$OTHER_NAME`: registered name of the checkpoint in `secondary_weights`.
+    secondary_checkpoint: &'a str,
+    /// `$OTHER`: directory of the secondary checkpoint, the primary one's again if only one was asked for.
+    secondary_weights: &'a str,
+    /// Path of the script to run, relative to `input`.
+    script: &'a str,
+    /// Arguments that follow `script` on the command line.
+    script_args: &'a [String],
+    extra_envs: &'a [(&'a str, String)],
+    /// Wall time after which the whole process group is killed.
+    timeout: Duration,
+}
+
+/// How one `run_sandboxed_python` ended and what it used.
+struct SandboxedPythonRun {
+    /// `None` if it was killed at the time limit.
+    status: Option<ExitStatus>,
+    /// Whether it was killed at the time limit.
+    timed_out: bool,
+    /// Wall time of the Python process only, from just before it starts until it exits:
+    /// importing MLX, reading weights and computing. None of the collector's own work is in it
+    /// (fetching the job, checking weights, unpacking the input, packing the output, replying).
+    python_ms: u64,
+    /// CPU, GPU and memory use of the same process (`parse_rusage_cost`).
+    cost: Value,
+}
 
 pub struct InklingCollector {
     _slot: File,
@@ -1860,25 +1902,10 @@ impl InklingCollector {
         Ok((work.join("in"), work.join("out"), work.join("log")))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_sandboxed_python(
-        &self,
-        input: &Path,
-        output: &Path,
-        log: &Path,
-        weights: &str,
-        other: &str,
-        checkpoint_spec: &str,
-        primary_checkpoint: &str,
-        secondary_checkpoint: &str,
-        script: &str,
-        rest: &[String],
-        extra_envs: &[(&str, String)],
-        timeout: Duration,
-    ) -> io::Result<(Option<ExitStatus>, bool, u64, Value)> {
+    fn run_sandboxed_python(&self, p: &SandboxedPythonParams) -> io::Result<SandboxedPythonRun> {
         let define = |k: &str, v: &str| ["-D".to_string(), format!("{k}={v}")];
-        let (i, o) = (input.to_string_lossy(), output.to_string_lossy());
-        let file = File::create(log)?;
+        let (i, o) = (p.input.to_string_lossy(), p.output.to_string_lossy());
+        let file = File::create(p.log)?;
         let began = Instant::now();
         let cost_path = self.config.state.join("cost");
         let _ = fs::remove_file(&cost_path);
@@ -1887,11 +1914,11 @@ impl InklingCollector {
         let mut envs: Vec<(&str, String)> = vec![
             ("IN", i.to_string()),
             ("OUT", o.to_string()),
-            ("WEIGHTS", weights.to_owned()),
-            ("OTHER", other.to_owned()),
-            ("MODEL", checkpoint_spec.to_owned()),
-            ("WEIGHTS_NAME", primary_checkpoint.to_owned()),
-            ("OTHER_NAME", secondary_checkpoint.to_owned()),
+            ("WEIGHTS", p.primary_weights.to_owned()),
+            ("OTHER", p.secondary_weights.to_owned()),
+            ("MODEL", p.checkpoint_spec.to_owned()),
+            ("WEIGHTS_NAME", p.primary_checkpoint.to_owned()),
+            ("OTHER_NAME", p.secondary_checkpoint.to_owned()),
             ("HOME", o.to_string()),
             ("TMPDIR", o.to_string()),
             ("PATH", "/usr/bin:/bin".to_owned()),
@@ -1901,7 +1928,7 @@ impl InklingCollector {
             ("MKL_NUM_THREADS", "2".to_owned()),
             ("LC_ALL", "en_US.UTF-8".to_owned()),
         ];
-        envs.extend(extra_envs.iter().cloned());
+        envs.extend(p.extra_envs.iter().cloned());
 
         let child = Command::new("/usr/bin/time")
             .args(["-l", "-o"])
@@ -1909,12 +1936,12 @@ impl InklingCollector {
             .arg("/usr/bin/sandbox-exec")
             .args(define("IN", &i))
             .args(define("OUT", &o))
-            .args(define("WEIGHTS", weights))
-            .args(define("OTHER", other))
+            .args(define("WEIGHTS", p.primary_weights))
+            .args(define("OTHER", p.secondary_weights))
             .args(define("PYTHON", &self.config.python))
-            .args(["-f", &self.config.profile, &python_bin, "-B", script])
-            .args(rest)
-            .current_dir(input)
+            .args(["-f", &self.config.profile, &python_bin, "-B", p.script])
+            .args(p.script_args)
+            .current_dir(p.input)
             .env_clear()
             .envs(envs)
             .stdin(Stdio::null())
@@ -1934,15 +1961,20 @@ impl InklingCollector {
             }
             ns
         });
-        let ended = wait_process_group_timeout(child, timeout);
+        let ended = wait_process_group_timeout(child, p.timeout);
         drop(done);
-        let (status, late) = ended?;
-        let ms = began.elapsed().as_millis() as u64;
+        let (status, timed_out) = ended?;
+        let python_ms = began.elapsed().as_millis() as u64;
         let cost = parse_rusage_cost(
             &fs::read_to_string(&cost_path).unwrap_or_default(),
             gpu.join().unwrap_or(0),
         );
-        Ok((status, late, ms, cost))
+        Ok(SandboxedPythonRun {
+            status,
+            timed_out,
+            python_ms,
+            cost,
+        })
     }
 
     pub fn execute_script_job(
@@ -1968,24 +2000,24 @@ impl InklingCollector {
         let (input, output, log) = self.prepare_work_dirs()?;
         unpack_input_tar(&input, body)?;
 
-        let (status, late, ms, cost) = self.run_sandboxed_python(
-            &input,
-            &output,
-            &log,
-            weights,
-            other,
+        let run = self.run_sandboxed_python(&SandboxedPythonParams {
+            input: &input,
+            output: &output,
+            log: &log,
             checkpoint_spec,
             primary_checkpoint,
+            primary_weights: weights,
             secondary_checkpoint,
+            secondary_weights: other,
             script,
-            rest,
-            &[],
-            Duration::from_secs(self.config.job_timeout_secs),
-        )?;
+            script_args: rest,
+            extra_envs: &[],
+            timeout: Duration::from_secs(self.config.job_timeout_secs),
+        })?;
 
         let (out, was_dropped) = pack_dir_bounded(&output, MAX_JOB_RESULT_BYTES)?;
         let (mut text, _) = read_truncated_excerpt(&log)?;
-        if late {
+        if run.timed_out {
             text += "\n[killed at the time limit]\n";
         }
         if was_dropped {
@@ -1994,13 +2026,15 @@ impl InklingCollector {
                 MAX_JOB_RESULT_BYTES >> 20
             );
         }
-        let exit = status.map_or(124, |s| s.code().unwrap_or(137));
+        let exit = run.status.map_or(124, |s| s.code().unwrap_or(137));
         Ok((
             json!({
                 "status": "done",
                 "exit": exit,
-                "ms": ms,
-                "cost": cost,
+                // The Python process alone (`SandboxedPythonRun::python_ms`). The guest's `model`
+                // command and earlier records read this key, so it keeps the shorter name.
+                "ms": run.python_ms,
+                "cost": run.cost,
                 "log": text,
                 "bytes": out.len(),
             }),
@@ -2051,29 +2085,29 @@ impl InklingCollector {
             ("TURN_RESPONSE", resp_path.to_string_lossy().into_owned()),
         ];
 
-        let (status, late, ms, cost) = self.run_sandboxed_python(
-            &input,
-            &output,
-            &log,
-            weights,
-            weights,
-            checkpoint_name,
-            checkpoint_name,
-            checkpoint_name,
-            "turn_driver.py",
-            &[],
-            &extra_envs,
-            Duration::from_secs(self.config.turn_timeout_secs),
-        )?;
+        let run = self.run_sandboxed_python(&SandboxedPythonParams {
+            input: &input,
+            output: &output,
+            log: &log,
+            checkpoint_spec: checkpoint_name,
+            primary_checkpoint: checkpoint_name,
+            primary_weights: weights,
+            secondary_checkpoint: checkpoint_name,
+            secondary_weights: weights,
+            script: "turn_driver.py",
+            script_args: &[],
+            extra_envs: &extra_envs,
+            timeout: Duration::from_secs(self.config.turn_timeout_secs),
+        })?;
 
         let (log_text, _) = read_truncated_excerpt(&log)?;
         Ok(finalize_turn_outcome(
             checkpoint_name,
             &resp_path,
-            status,
-            late,
-            ms,
-            cost,
+            run.status,
+            run.timed_out,
+            run.python_ms,
+            run.cost,
             log_text,
         ))
     }
