@@ -9,9 +9,9 @@ for name in collect copy; do launchctl bootout "gui/$(id -u)/research.$name" 2>/
 
 export UV_PYTHON_INSTALL_DIR="$top/data/python/versions" UV_PROJECT_ENVIRONMENT="$top/data/python/packages"
 uv sync --quiet --locked --managed-python --link-mode copy --project system/hosts/mac/python
-cargo build --quiet --release --manifest-path system/Cargo.toml
+cargo build --quiet --release -p lab-collect --manifest-path system/Cargo.toml
 # A copy, so building again can't change a program that is running.
-mkdir -p data/bin; cp system/target/release/lab-core data/bin/.new; mv data/bin/.new data/bin/lab-core
+mkdir -p "$HOME/.local/bin"; cp system/target/release/lab-collect "$HOME/.local/bin/.lab-collect.new"; mv "$HOME/.local/bin/.lab-collect.new" "$HOME/.local/bin/lab-collect"
 
 for d in "$HOME"/Library/CloudStorage/GoogleDrive-*/"My Drive"; do # its name holds an address, so it stays out of Git
   [ -d "$d" ] || { echo "Google Drive isn't set up on this Mac" >&2; exit 1; }
@@ -27,5 +27,5 @@ start() { # NAME WHEN COMMAND...
     echo "<key>StandardOutPath</key><string>$log/research.$name.log</string><key>StandardErrorPath</key><string>$log/research.$name.log</string></dict></plist>"; } >"$agents/research.$name.plist"
   plutil -lint -s "$agents/research.$name.plist"; launchctl bootstrap "gui/$(id -u)" "$agents/research.$name.plist"
 }
-start collect '<key>KeepAlive</key><true/><key>ProcessType</key><string>Interactive</string>' "$top/data/bin/lab-core" collect "$top/system/hosts/mac/collect.json"
+start collect '<key>KeepAlive</key><true/><key>ProcessType</key><string>Interactive</string>' "$HOME/.local/bin/lab-collect" collect "$top/system/hosts/mac/collect.json"
 start copy '<key>StartInterval</key><integer>600</integer><key>LowPriorityIO</key><true/>' /bin/sh "$top/system/hosts/mac/copy.sh"

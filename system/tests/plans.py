@@ -1,9 +1,16 @@
 with subtest("a plan: computers run side by side, and one that fails takes only its heirs with it"):
-    import hashlib, time
+    import time
     def until(true, seconds=60): # of the computers, by id
         end = time.time() + seconds
         while not true({c["id"]: c for c in json.loads(lab("status"))}): assert time.time() < end, lab("status"); time.sleep(0.3)
-    of = lambda d: hashlib.sha256(json.dumps(d, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+    _ids = {}
+    def of(d):
+        key = json.dumps(d, sort_keys=True)
+        if key not in _ids:
+            got = box.succeed(f"echo {shlex.quote(json.dumps(d))} | lab id").strip()
+            assert len(got) == 16 and all(ch in "0123456789abcdef" for ch in got), got
+            _ids[key] = got
+        return _ids[key]
     small = {**plain, "memory": 1}; wait = "until [ -e go ]; do sleep 0.1; done"
     ds = {"left": {**small, "agents": {"x": shell(wait, "echo done > f")}}, "right": {**small, "sample": 2, "agents": {"x": shell(wait)}}, "breaks": {**small, "sample": 3, "agents": {"x": shell("exit 3", "echo never > never"), "y": shell(wait + "; echo carried on > f")}}}
     ds["heir"] = {**small, "inherits": {"computer": of(ds["left"]), "folder": "."}, "agents": {"x": shell("cat f")}}; ds["orphan"] = {**small, "inherits": {"computer": of(ds["breaks"]), "folder": "."}, "agents": {"x": shell("cat f")}}

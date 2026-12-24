@@ -1,0 +1,536 @@
+//! Computer definition validation, content-addressed ID, resource budgets, tar exclude
+//! formatting, and VM/agent environment rendering.
+
+use crate::{
+    constants::{
+        AGENT_CLI_MEMORY_MB, INKLING_EFFORTS, MAX_AGENTS, MAX_EXCLUDES, MAX_EXCLUDE_LEN,
+        MAX_REQUESTS_PER_AGENT, MAX_REQUEST_BYTES, SUPPORTED_CLIS, VM_DEVICE_OVERHEAD_MB,
+    },
+    hash::encode_hex,
+    io::io_error,
+    validate::{
+        is_valid_agent_name, is_valid_checkpoint_name, is_valid_cli_token,
+        is_valid_filename_component, is_valid_hex16, is_valid_snapshot_name,
+    },
+};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, io};
+
+/// Content-addressed 16-hex computer ID (identical to `id` in `lib/default.nix`: sorted, compact JSON).
+pub fn computer_id(definition: &Value) -> String {
+    encode_hex(&Sha256::digest(definition.to_string().as_bytes())[..8])
+}
+
+/// VM memory budget in MiB (`memory` GiB + `VM_DEVICE_OVERHEAD_MB`).
+pub fn vm_memory_budget_mb(definition: &Value) -> u64 {
+    definition["memory"]
+        .as_u64()
+        .unwrap_or(1)
+        .saturating_mul(1024)
+        .saturating_add(VM_DEVICE_OVERHEAD_MB)
+}
+
+/// Host agent CLI memory budget in MiB (`AGENT_CLI_MEMORY_MB` per non-`shell` agent).
+pub fn agent_cli_memory_budget_mb(definition: &Value) -> u64 {
+    definition["agents"].as_object().map_or(0, |agents| {
+        agents
+            .values()
+            .filter(|a| a["cli"] != "shell")
+            .count() as u64
+            * AGENT_CLI_MEMORY_MB
+    })
+}
+
+/// Guest `/work` and `/scratch` disk image size in bytes (`disk` GiB).
+pub fn disk_size_bytes(definition: &Value) -> u64 {
+    definition["disk"].as_u64().unwrap_or(1) << 30
+}
+
+fn is_valid_inherit_folder(folder: &str) -> bool {
+    folder == "."
+        || (!folder.starts_with('-')
+            && folder
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && is_valid_filename_component(folder))
+}
+
+/// Validates and normalizes a single relative path in `inherits.exclude`.
+pub fn normalize_exclude_path(raw: &str) -> io::Result<String> {
+    if raw.is_empty() || raw.len() > MAX_EXCLUDE_LEN {
+        return Err(io_error("exclude path must be 1 to 256 bytes"));
+    }
+    if raw.starts_with('/') {
+        return Err(io_error(format!("exclude path must be relative: {raw}")));
+    }
+    if raw
+        .bytes()
+        .any(|b| matches!(b, b'\0' | b'\n' | b'\r' | b'*' | b'?' | b'[' | b']'))
+    {
+        return Err(io_error(format!(
+            "exclude path contains disallowed characters: {raw}"
+        )));
+    }
+    let trimmed = raw.strip_prefix("./").unwrap_or(raw);
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return Err(io_error(format!(
+            "exclude path must name a file or folder: {raw}"
+        )));
+    }
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(io_error(format!(
+                "exclude path has invalid component: {raw}"
+            )));
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn validate_exclude_list(v: &Value) -> io::Result<Vec<String>> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| io_error("inherits.exclude must be a list of relative paths"))?;
+    if arr.len() > MAX_EXCLUDES {
+        return Err(io_error(format!(
+            "inherits.exclude may list at most {MAX_EXCLUDES} paths"
+        )));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| io_error("inherits.exclude entries must be strings"))?;
+        out.push(normalize_exclude_path(s)?);
+    }
+    Ok(out)
+}
+
+/// Formats the newline-separated `/tmp/exclude` file packed into `given.tar` for GNU
+/// `tar --no-wildcards --exclude-from`.
+///
+/// Coordinate invariant: every entry in `exclude` is ALWAYS interpreted relative to `folder`
+/// (the inherited root), never heuristically stripped or guessed.
+pub fn build_exclude_file(folder: &str, exclude: &[String]) -> io::Result<String> {
+    if !is_valid_inherit_folder(folder) {
+        return Err(io_error(format!("invalid inherit folder: {folder}")));
+    }
+    let mut lines = BTreeSet::new();
+    for raw in exclude {
+        let clean = normalize_exclude_path(raw)?;
+        let entry = if folder == "." {
+            format!("./{clean}")
+        } else {
+            format!("{folder}/{clean}")
+        };
+        lines.insert(entry);
+    }
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = String::new();
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn validate_work_files(files: &Map<String, Value>) -> io::Result<()> {
+    for (name, v) in files {
+        if !is_valid_filename_component(name) {
+            return Err(io_error(format!("not a file name: {name}")));
+        }
+        match v {
+            Value::String(_) => {}
+            Value::Object(inner) => validate_work_files(inner)?,
+            _ => {
+                return Err(io_error(format!(
+                    "{name} must be text, a path or a folder"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_agent(name: &str, agent: &Value) -> io::Result<()> {
+    let wrong = |what: &str| Err(io_error(format!("agent {name}: {what}")));
+    if !is_valid_agent_name(name) {
+        return wrong("its name must be a short word");
+    }
+    let fields = agent
+        .as_object()
+        .ok_or_else(|| io_error("an agent is a set of fields"))?;
+    if fields.len() != 4
+        || ["cli", "effort", "model", "requests"]
+            .iter()
+            .any(|f| !fields.contains_key(*f))
+    {
+        return wrong("it has a cli, a model, an effort and requests");
+    }
+    let Some(cli) = agent["cli"].as_str().filter(|c| SUPPORTED_CLIS.contains(c)) else {
+        return wrong("no such CLI");
+    };
+    let Some(model) = agent["model"].as_str() else {
+        return wrong("model is not a name");
+    };
+    let Some(effort) = agent["effort"].as_str() else {
+        return wrong("effort is not a name");
+    };
+    match cli {
+        "shell" => {
+            if !is_valid_cli_token(model) {
+                return wrong("model is not a name");
+            }
+            if !is_valid_cli_token(effort) {
+                return wrong("effort is not a name");
+            }
+            if model != "none" || effort != "none" {
+                return wrong("a shell must use model=none and effort=none");
+            }
+        }
+        "inkling" => {
+            if !is_valid_checkpoint_name(model) {
+                return wrong(
+                    "inkling model must be a valid checkpoint name ([a-z0-9][a-z0-9._-]{0,63}, not none/both)",
+                );
+            }
+            if !INKLING_EFFORTS.contains(&effort) {
+                return wrong(
+                    "inkling effort must be one of: none, minimal, low, medium, high, xhigh, max",
+                );
+            }
+        }
+        _ => {
+            if !is_valid_cli_token(model) {
+                return wrong("model is not a name");
+            }
+            if !is_valid_cli_token(effort) {
+                return wrong("effort is not a name");
+            }
+            if model == "none" {
+                return wrong("every CLI but a shell has to name its model");
+            }
+            if effort == "none" {
+                return wrong("every CLI but a shell has to name its effort");
+            }
+        }
+    }
+    let requests = agent["requests"]
+        .as_array()
+        .ok_or_else(|| io_error("requests must be a list"))?;
+    if requests.len() > MAX_REQUESTS_PER_AGENT
+        || !requests
+            .iter()
+            .all(|r| r.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= MAX_REQUEST_BYTES))
+    {
+        return wrong("up to 100 requests, each some text");
+    }
+    Ok(())
+}
+
+/// Validates a computer definition before any disk or unit is created.
+pub fn validate_definition(definition: &Value) -> io::Result<()> {
+    let fields = definition
+        .as_object()
+        .ok_or_else(|| io_error("a definition is a set of fields"))?;
+    const KNOWN: [&str; 11] = [
+        "agents",
+        "conversation",
+        "disk",
+        "inherits",
+        "inkling",
+        "memory",
+        "minutes",
+        "network",
+        "processors",
+        "sample",
+        "work",
+    ];
+    if let Some(f) = KNOWN.iter().find(|f| !fields.contains_key(**f)) {
+        return Err(io_error(format!("{f} is missing")));
+    }
+    if let Some(f) = fields.keys().find(|f| !KNOWN.contains(&f.as_str())) {
+        return Err(io_error(format!("a computer has no '{f}'")));
+    }
+    let within = |f: &str, low: u64, high: u64| match definition[f].as_u64() {
+        Some(n) if (low..=high).contains(&n) => Ok(()),
+        _ => Err(io_error(format!("{f} must be {low} to {high}"))),
+    };
+    within("processors", 1, 24)?;
+    within("memory", 1, 32)?;
+    within("disk", 1, 200)?;
+    within("inkling", 0, 1000)?;
+    within("sample", 1, 1000)?;
+    match &definition["minutes"] {
+        Value::Null => {}
+        v => match v.as_u64() {
+            Some(n) if (1..=1440).contains(&n) => {}
+            _ => return Err(io_error("minutes must be null or 1 to 1440")),
+        },
+    }
+    if definition["network"] != "none" && definition["network"] != "internet" {
+        return Err(io_error("network must be none or internet"));
+    }
+    let agents = definition["agents"]
+        .as_object()
+        .ok_or_else(|| io_error("agents must be a set, by name"))?;
+    if agents.len() > MAX_AGENTS {
+        return Err(io_error(format!("up to {MAX_AGENTS} agents")));
+    }
+    for (name, agent) in agents {
+        validate_agent(name, agent)?;
+    }
+    validate_work_files(
+        definition["work"]
+            .as_object()
+            .ok_or_else(|| io_error("work must be a set of files"))?,
+    )?;
+    let conversation = definition["conversation"]
+        .as_bool()
+        .ok_or_else(|| io_error("conversation must be true or false"))?;
+    match &definition["inherits"] {
+        Value::Null if conversation => Err(io_error("there is no conversation to continue")),
+        Value::Null => Ok(()),
+        Value::Object(i) => {
+            let has_computer = i.contains_key("computer");
+            let has_snapshot = i.contains_key("snapshot");
+            let has_folder = i.contains_key("folder");
+            let has_exclude = i.contains_key("exclude");
+            let expected_len = if has_exclude { 3 } else { 2 };
+            if !(has_computer ^ has_snapshot) || !has_folder || i.len() != expected_len {
+                return Err(io_error(
+                    "inherits names a computer or a snapshot, and one folder or '.'",
+                ));
+            }
+            if has_computer
+                && !i
+                    .get("computer")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_valid_hex16)
+            {
+                return Err(io_error(
+                    "inherits names a computer or a snapshot, and one folder or '.'",
+                ));
+            }
+            if has_snapshot
+                && !i
+                    .get("snapshot")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_valid_snapshot_name)
+            {
+                return Err(io_error(
+                    "inherits names a computer or a snapshot, and one folder or '.'",
+                ));
+            }
+            if !i
+                .get("folder")
+                .and_then(Value::as_str)
+                .is_some_and(is_valid_inherit_folder)
+            {
+                return Err(io_error(
+                    "inherits names a computer or a snapshot, and one folder or '.'",
+                ));
+            }
+            if has_exclude {
+                validate_exclude_list(&i["exclude"])?;
+            }
+            Ok(())
+        }
+        _ => Err(io_error(
+            "inherits names a computer or a snapshot, and one folder or '.'",
+        )),
+    }
+}
+
+/// Formats `/run/lab/{run}/machine` environment file according to the computer's network mode.
+pub fn format_machine_env(definition: &Value, run_num: u32) -> String {
+    if definition["network"] == "internet" {
+        let address = |last: u32| format!("10.231.{}.{}", run_num / 64, (run_num % 64) * 4 + last);
+        format!(
+            "PROCESSORS={}\nMEMORY={}\nNETWORK=internet\nADDRESS={}\nGATEWAY={}\nTAP=lab{run_num}\nNET_ARG=--net tap=lab{run_num},mac=02:00:00:00:00:02\n",
+            definition["processors"],
+            definition["memory"],
+            address(2),
+            address(1),
+        )
+    } else {
+        format!(
+            "PROCESSORS={}\nMEMORY={}\nNETWORK=none\nADDRESS=\nGATEWAY=\nTAP=\nNET_ARG=\n",
+            definition["processors"],
+            definition["memory"],
+        )
+    }
+}
+
+/// Formats `/run/systemd/system/computer@{run}.service.d/limits.conf`.
+pub fn format_systemd_limits_conf(definition: &Value) -> String {
+    let mut conf = format!(
+        "[Service]\nCPUQuota={}%\nMemoryMax={}M\n",
+        definition["processors"].as_u64().unwrap_or(1) * 100,
+        vm_memory_budget_mb(definition),
+    );
+    if let Some(m) = definition["minutes"].as_u64() {
+        conf.push_str(&format!("RuntimeMaxSec={m}min\n"));
+    }
+    conf
+}
+
+/// Formats the agent `about` description, reporting resources, network availability, and peers.
+pub fn format_agent_environment_summary(
+    definition: &Value,
+    agent: &str,
+    others: &[&str],
+) -> String {
+    let net_line = if definition["network"] == "internet" {
+        "The internet is reachable."
+    } else {
+        "There is no internet."
+    };
+    let peers = if others.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " You share it, with everything in it, with {}.",
+            others.join(", ")
+        )
+    };
+    match definition["minutes"].as_u64() {
+        Some(m) => format!(
+            "It has {} processors, {} GB of memory, {} GB of disk and {m} minutes. {net_line} You are agent {agent}.{peers} Every agent's conversation, yours included, can be read in /conversations.",
+            definition["processors"], definition["memory"], definition["disk"],
+        ),
+        None => format!(
+            "It has {} processors, {} GB of memory and {} GB of disk. {net_line} You are agent {agent}.{peers} Every agent's conversation, yours included, can be read in /conversations.",
+            definition["processors"], definition["memory"], definition["disk"],
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn valid_def() -> Value {
+        json!({
+            "agents": {},
+            "conversation": false,
+            "disk": 20,
+            "inherits": null,
+            "inkling": 0,
+            "memory": 4,
+            "minutes": null,
+            "network": "none",
+            "processors": 4,
+            "sample": 1,
+            "work": {}
+        })
+    }
+
+    #[test]
+    fn validate_definition_checks_inkling_models_and_efforts_and_inherit_folder_leading_dash() {
+        let mut d = valid_def();
+        d["agents"] = json!({
+            "a": { "cli": "inkling", "model": "base", "effort": "none", "requests": ["solve it"] },
+            "b": { "cli": "inkling", "model": "post", "effort": "xhigh", "requests": ["verify"] },
+            "c": { "cli": "inkling", "model": "ckpt-v2_0.1", "effort": "max", "requests": ["test"] }
+        });
+        assert!(validate_definition(&d).is_ok());
+        assert_eq!(agent_cli_memory_budget_mb(&d), 3 * AGENT_CLI_MEMORY_MB);
+
+        for bad_model in ["none", "both", "", "UPPER", "-lead", "../escape", "a..b", "a/b"] {
+            let mut bad_d = valid_def();
+            bad_d["agents"] = json!({
+                "a": { "cli": "inkling", "model": bad_model, "effort": "none", "requests": ["hi"] }
+            });
+            assert!(
+                validate_definition(&bad_d).is_err(),
+                "expected inkling model={bad_model:?} to be rejected"
+            );
+        }
+
+        for bad_effort in ["ultra", "HIGH", "0", "fast", ""] {
+            let mut bad_d = valid_def();
+            bad_d["agents"] = json!({
+                "a": { "cli": "inkling", "model": "base", "effort": bad_effort, "requests": ["hi"] }
+            });
+            assert!(
+                validate_definition(&bad_d).is_err(),
+                "expected inkling effort={bad_effort:?} to be rejected"
+            );
+        }
+
+        // Leading '-' in inherits.folder must be rejected (option injection defense).
+        let mut dash_folder = valid_def();
+        dash_folder["inherits"] = json!({
+            "computer": "0123456789abcdef",
+            "folder": "-rf"
+        });
+        assert!(validate_definition(&dash_folder).is_err());
+
+        dash_folder["inherits"] = json!({
+            "computer": "0123456789abcdef",
+            "folder": "--checkpoint=1"
+        });
+        assert!(validate_definition(&dash_folder).is_err());
+
+        // Valid folder still accepted.
+        dash_folder["inherits"] = json!({
+            "computer": "0123456789abcdef",
+            "folder": "left_1-a"
+        });
+        assert!(validate_definition(&dash_folder).is_ok());
+    }
+
+    #[test]
+    fn build_exclude_file_always_resolves_relative_to_folder() {
+        assert_eq!(build_exclude_file(".", &[]).unwrap(), "");
+        let dot = build_exclude_file(
+            ".",
+            &[
+                "b.txt".into(),
+                "a/c.txt".into(),
+                "dir/".into(),
+                "./b.txt".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(dot, "./a/c.txt\n./b.txt\n./dir\n");
+
+        // Every exclude entry is strictly relative to `folder` — never heuristically stripped!
+        let sub = build_exclude_file(
+            "left",
+            &["left/secret.txt".into(), "measure".into()],
+        )
+        .unwrap();
+        assert_eq!(sub, "left/left/secret.txt\nleft/measure\n");
+    }
+
+    #[test]
+    fn machine_env_limits_and_about_match_definition() {
+        let mut d = valid_def();
+        assert_eq!(vm_memory_budget_mb(&d), 4 * 1024 + VM_DEVICE_OVERHEAD_MB);
+        assert_eq!(disk_size_bytes(&d), 20 << 30);
+
+        let env_none = format_machine_env(&d, 5);
+        assert!(env_none.contains("NETWORK=none\n"));
+        assert!(env_none.contains("ADDRESS=\n"));
+        assert!(!format_systemd_limits_conf(&d).contains("RuntimeMaxSec="));
+        assert!(format_agent_environment_summary(&d, "a", &[]).contains("There is no internet."));
+
+        d["network"] = json!("internet");
+        d["minutes"] = json!(30);
+        let env_inet = format_machine_env(&d, 5);
+        assert!(env_inet.contains("ADDRESS=10.231.0.22\n"));
+        assert!(env_inet.contains("GATEWAY=10.231.0.21\n"));
+        assert!(format_systemd_limits_conf(&d).contains("RuntimeMaxSec=30min\n"));
+        let about = format_agent_environment_summary(&d, "a", &["b"]);
+        assert!(about.contains("30 minutes"));
+        assert!(about.contains("The internet is reachable."));
+        assert!(about.contains("with b."));
+    }
+}

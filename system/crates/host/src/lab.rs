@@ -1,0 +1,1961 @@
+//! Pure-Rust host control plane (`lab` multi-call CLI).
+//! Runs as root on the Linux host with zero shell string interpolation on any security boundary.
+
+use crate::{
+    computer::{self, AgentRequestSpec},
+    daemons::copy_quiesced_run,
+};
+use lab_engine::engine::persist_plan_json;
+use lab_primitives::{
+    constants::{
+        DEFAULT_CORE_BIN, DEFAULT_RESOLV_CONF, LAB_RUNTIME_ROOT, LAB_STATE_ROOT,
+        MAX_DEFINITION_BYTES, MAX_JOB_RESULT_BYTES, MAX_JSON_LINE_BYTES,
+    },
+    frame::read_frame_bounded_exact,
+    io::{
+        create_new_nofollow, exec_checked, fsync_dir, invalid_data_error, io_error,
+        open_regular_nofollow, path_to_str, write_file_atomic,
+    },
+    schema::computer_id,
+    validate::{
+        is_valid_agent_name, is_valid_hex16, is_valid_hex32, is_valid_run_name,
+        is_valid_worker_id, parse_request_index, parse_run_number,
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::{CStr, CString},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{fs::OpenOptionsExt, process::CommandExt},
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
+};
+
+const MAX_JOB_PUT_BYTES: u64 = MAX_JOB_RESULT_BYTES + MAX_JSON_LINE_BYTES;
+const JOB_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+const JOB_WAIT_POLL: Duration = Duration::from_millis(100);
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const USAGE: &str = "usage: lab run | resume | cancel PLAN | status | plans | machine | stop RUN | record-used RUN | discard RUN | snapshot RUN | changes | archive RUN | login CLI | create | start RUN | ask RUN AGENT N | job-list [wait] | job-get RUN JOB | job-put RUN JOB | job-fence WORKER_ID | id | net up|down RUN";
+
+/// Per-provider Linux user and home directory for agent isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CliIdentity {
+    pub user: &'static str,
+    pub home: &'static str,
+}
+
+/// Maps each supported agent CLI to its isolated Linux account and home directory.
+pub fn cli_identity(cli: &str) -> io::Result<CliIdentity> {
+    match cli {
+        "claude" => Ok(CliIdentity {
+            user: "agent-claude",
+            home: "/var/lib/agent-claude",
+        }),
+        "codex" => Ok(CliIdentity {
+            user: "agent-codex",
+            home: "/var/lib/agent-codex",
+        }),
+        "agy" => Ok(CliIdentity {
+            user: "agent-agy",
+            home: "/var/lib/agent-agy",
+        }),
+        "shell" | "inkling" => Ok(CliIdentity {
+            user: "agents",
+            home: "/var/lib/agents",
+        }),
+        _ => Err(io_error(format!("unknown CLI: {cli}"))),
+    }
+}
+
+pub fn require_run_exists(run: &str) -> io::Result<()> {
+    if is_valid_run_name(run) && Path::new(LAB_STATE_ROOT).join("runs").join(run).is_dir() {
+        Ok(())
+    } else {
+        Err(io_error(format!("no run {run}")))
+    }
+}
+
+pub fn require_plan_exists(id: &str) -> io::Result<()> {
+    if is_valid_hex16(id)
+        && Path::new(LAB_STATE_ROOT)
+            .join("plans")
+            .join(format!("{id}.json"))
+            .exists()
+    {
+        Ok(())
+    } else {
+        Err(io_error(format!("no plan {id}")))
+    }
+}
+
+pub fn validate_job_id(id: &str) -> io::Result<()> {
+    if is_valid_hex16(id) {
+        Ok(())
+    } else {
+        Err(io_error(format!("not a job: {id}")))
+    }
+}
+
+pub fn is_systemd_unit_active(unit: &str) -> io::Result<bool> {
+    let status = Command::new("systemctl")
+        .args(["-q", "is-active", unit])
+        .status()?;
+    Ok(status.success())
+}
+
+pub(crate) fn lookup_uid(user: &str) -> io::Result<u32> {
+    let c_user = CString::new(user).map_err(|_| io_error("user name contains NUL"))?;
+    let mut buf_len = 4096usize;
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; buf_len];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: valid pointers and buffer length passed to POSIX getpwnam_r.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_user.as_ptr(),
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < (1 << 20) {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        if result.is_null() {
+            return Err(io_error(format!("unknown system user: {user}")));
+        }
+        return Ok(pwd.pw_uid);
+    }
+}
+
+pub(crate) fn lookup_gid(group: &str) -> io::Result<u32> {
+    let c_group = CString::new(group).map_err(|_| io_error("group name contains NUL"))?;
+    let mut buf_len = 4096usize;
+    loop {
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut buf = vec![0u8; buf_len];
+        let mut result: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: valid pointers and buffer length passed to POSIX getgrnam_r.
+        let rc = unsafe {
+            libc::getgrnam_r(
+                c_group.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < (1 << 20) {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        if result.is_null() {
+            return Err(io_error(format!("unknown system group: {group}")));
+        }
+        return Ok(grp.gr_gid);
+    }
+}
+
+fn require_real_dir(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(invalid_data_error(format!(
+            "expected real directory (symlinks forbidden): {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn fchown_fchmod(fd: libc::c_int, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    // SAFETY: `fd` is a valid open descriptor owned by the caller.
+    unsafe {
+        if libc::fchown(fd, uid, gid) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fchmod(fd, mode as libc::mode_t) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn clear_errno() {
+    *libc::__errno_location() = 0;
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn clear_errno() {
+    *libc::__error() = 0;
+}
+
+struct DirStream(*mut libc::DIR);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `fdopendir` and is owned exclusively by this guard.
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+/// Reads child entry names directly from a pinned directory fd via `F_DUPFD_CLOEXEC` + `fdopendir`,
+/// never reopening any pathname.
+fn read_dir_entry_names(dir_fd: libc::c_int) -> io::Result<Vec<CString>> {
+    // SAFETY: `dir_fd` is a valid open directory fd owned by the caller.
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fdopendir` takes ownership of `dup_fd` on success.
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so we still own `dup_fd` and must close it.
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return Err(err);
+    }
+    let stream = DirStream(dirp);
+    // SAFETY: `stream.0` is a valid `DIR*`.
+    unsafe {
+        libc::rewinddir(stream.0);
+    }
+
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: reset errno before `readdir` to distinguish EOF from error.
+        unsafe {
+            clear_errno();
+        }
+        // SAFETY: `stream.0` is a valid `DIR*` exclusively accessed here.
+        let ent = unsafe { libc::readdir(stream.0) };
+        if ent.is_null() {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().unwrap_or(0) != 0 {
+                return Err(err);
+            }
+            break;
+        }
+        // SAFETY: `d_name` is a NUL-terminated string inside the valid `dirent`.
+        let cname = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = cname.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(cname.to_owned());
+    }
+    Ok(names)
+}
+
+fn chown_dirfd_nofollow_reject_symlinks(
+    root_fd: OwnedFd,
+    uid: u32,
+    gid: u32,
+    dir_mode: u32,
+) -> io::Result<()> {
+    fchown_fchmod(root_fd.as_raw_fd(), uid, gid, dir_mode)?;
+    let root_names = read_dir_entry_names(root_fd.as_raw_fd())?;
+    let mut stack: Vec<(OwnedFd, std::vec::IntoIter<CString>)> =
+        vec![(root_fd, root_names.into_iter())];
+
+    while let Some((dir_fd, names_iter)) = stack.last_mut() {
+        let Some(name_c) = names_iter.next() else {
+            stack.pop();
+            continue;
+        };
+        let parent_raw = dir_fd.as_raw_fd();
+        // SAFETY: zeroed stat populated by `fstatat` anchored to pinned `parent_raw`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                parent_raw,
+                name_c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let kind = st.st_mode & libc::S_IFMT;
+        if kind == libc::S_IFLNK {
+            return Err(invalid_data_error(format!(
+                "symlink forbidden in agent state tree: {}",
+                name_c.to_string_lossy()
+            )));
+        } else if kind == libc::S_IFDIR {
+            // SAFETY: open child directory strictly relative to pinned `parent_raw` with O_NOFOLLOW.
+            let child_raw = unsafe {
+                libc::openat(
+                    parent_raw,
+                    name_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if child_raw < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(invalid_data_error(format!(
+                        "symlink forbidden in agent state tree: {}",
+                        name_c.to_string_lossy()
+                    )));
+                }
+                return Err(err);
+            }
+            // SAFETY: `child_raw >= 0` is a freshly opened valid fd.
+            let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw) };
+            fchown_fchmod(child_fd.as_raw_fd(), uid, gid, dir_mode)?;
+            let child_names = read_dir_entry_names(child_fd.as_raw_fd())?;
+            stack.push((child_fd, child_names.into_iter()));
+        } else if kind == libc::S_IFREG {
+            // SAFETY: open child regular file strictly relative to pinned `parent_raw` with O_NOFOLLOW|O_NONBLOCK.
+            let child_raw = unsafe {
+                libc::openat(
+                    parent_raw,
+                    name_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            if child_raw < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(invalid_data_error(format!(
+                        "symlink forbidden in agent state tree: {}",
+                        name_c.to_string_lossy()
+                    )));
+                }
+                return Err(err);
+            }
+            // SAFETY: `child_raw >= 0` is a freshly opened valid fd.
+            let child_fd = unsafe { OwnedFd::from_raw_fd(child_raw) };
+            // SAFETY: zeroed stat filled by `fstat` on pinned `child_fd`.
+            let mut cst: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(child_fd.as_raw_fd(), &mut cst) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (cst.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(invalid_data_error(format!(
+                    "unexpected non-regular entry in agent state tree: {}",
+                    name_c.to_string_lossy()
+                )));
+            }
+            let file_mode = if (cst.st_mode & 0o100) != 0 {
+                0o770
+            } else {
+                0o660
+            };
+            fchown_fchmod(child_fd.as_raw_fd(), uid, gid, file_mode)?;
+        } else {
+            return Err(invalid_data_error(format!(
+                "unexpected non-regular entry in agent state tree: {}",
+                name_c.to_string_lossy()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Recursively verifies a tree has ZERO symlinks and updates ownership & permissions
+/// strictly via pinned dirfd-relative `openat`/`fstatat`/`fchown`/`fchmod` (never reopening pathnames).
+fn chown_tree_nofollow_reject_symlinks(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    dir_mode: u32,
+) -> io::Result<()> {
+    match open_dir_nofollow(path) {
+        Ok(dir_file) => {
+            chown_dirfd_nofollow_reject_symlinks(OwnedFd::from(dir_file), uid, gid, dir_mode)
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => Err(invalid_data_error(format!(
+            "symlink forbidden in agent state tree: {}",
+            path.display()
+        ))),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+            let f = open_regular_nofollow(path).map_err(|fe| {
+                if fe.raw_os_error() == Some(libc::ELOOP) {
+                    invalid_data_error(format!(
+                        "symlink forbidden in agent state tree: {}",
+                        path.display()
+                    ))
+                } else {
+                    fe
+                }
+            })?;
+            let fmeta = f.metadata()?;
+            let exec = std::os::unix::fs::PermissionsExt::mode(&fmeta.permissions()) & 0o100 != 0;
+            let file_mode = if exec { 0o770 } else { 0o660 };
+            fchown_fchmod(f.as_raw_fd(), uid, gid, file_mode)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn flock_blocking(fd: libc::c_int, op: libc::c_int) -> io::Result<()> {
+    loop {
+        // SAFETY: `flock` on a valid open file descriptor.
+        if unsafe { libc::flock(fd, op) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+struct RemoveDirGuard(Option<PathBuf>);
+impl RemoveDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for RemoveDirGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+struct UnlinkAtGuard {
+    dir_fd: Option<OwnedFd>,
+    name: CString,
+}
+impl UnlinkAtGuard {
+    fn new(dir_fd: libc::c_int, name: CString) -> io::Result<Self> {
+        // SAFETY: `dir_fd` is a valid open directory fd owned by caller.
+        let dup = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dup >= 0` is a freshly duplicated valid fd.
+        Ok(Self {
+            dir_fd: Some(unsafe { OwnedFd::from_raw_fd(dup) }),
+            name,
+        })
+    }
+    fn disarm(&mut self) {
+        self.dir_fd = None;
+    }
+}
+impl Drop for UnlinkAtGuard {
+    fn drop(&mut self) {
+        if let Some(fd) = self.dir_fd.take() {
+            // SAFETY: `fd` is an owned pinned directory fd and `self.name` is a valid CString.
+            unsafe {
+                let _ = libc::unlinkat(fd.as_raw_fd(), self.name.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+/// Parameters for constructing a confined transient systemd unit in `lab ask`.
+#[derive(Clone, Debug)]
+pub struct AgentUnitParams<'a> {
+    pub run: &'a str,
+    pub agent: &'a str,
+    pub n: usize,
+    pub spec: &'a AgentRequestSpec,
+    pub identity: CliIdentity,
+    pub numeric_uid: u32,
+    pub core_bin: &'a str,
+    pub resolv_path: &'a str,
+}
+
+/// Builds exact typed `systemd-run` arguments for an isolated agent invocation:
+/// - Per-provider Linux UID + shared `agents` GID
+/// - `PrivatePIDs`, empty `CapabilityBoundingSet`, `RestrictNamespaces`, `DevicePolicy=closed`
+/// - `PrivateNetwork=yes` for `shell` and `inkling`
+/// - NEVER binds `conv_dir` RW; binds ONLY `native/{cli}` and isolated `trace/{agent}` RW
+/// - Single-socket `/run/lab/{run}/vsock` confinement (`TemporaryFileSystem=/run/lab:ro`)
+pub fn build_agent_systemd_args(p: &AgentUnitParams<'_>) -> Vec<String> {
+    let conv_dir = format!("{LAB_STATE_ROOT}/runs/{}/conversations/{}", p.run, p.agent);
+    let agent_trace_dir = format!("{LAB_STATE_ROOT}/runs/{}/trace/{}", p.run, p.agent);
+    let run_vsock = format!("{LAB_RUNTIME_ROOT}/{}/vsock", p.run);
+    let home = p.identity.home;
+    let continues = if p.spec.continues { "yes" } else { "no" };
+
+    let mut args = vec![
+        "--quiet".to_owned(),
+        format!("--unit=agent-{}-{}-{}", p.run, p.agent, p.n),
+        format!("--uid={}", p.identity.user),
+        "--gid=agents".to_owned(),
+        "--slice=agents.slice".to_owned(),
+    ];
+    if let Some(m) = p.spec.minutes {
+        args.push(format!("--property=RuntimeMaxSec={m}min"));
+    }
+    args.extend([
+        "--property=MemoryMax=4G".to_owned(),
+        format!("--property=BindsTo=computer@{}.service", p.run),
+        format!("--property=After=computer@{}.service", p.run),
+        "--property=ProtectSystem=strict".to_owned(),
+        "--property=ProtectHome=yes".to_owned(),
+        "--property=PrivateTmp=yes".to_owned(),
+        "--property=PrivatePIDs=yes".to_owned(),
+        "--property=NoNewPrivileges=yes".to_owned(),
+        "--property=CapabilityBoundingSet=".to_owned(),
+        "--property=RestrictNamespaces=yes".to_owned(),
+        "--property=ProtectKernelTunables=yes".to_owned(),
+        "--property=ProtectControlGroups=yes".to_owned(),
+        "--property=DevicePolicy=closed".to_owned(),
+        "--property=UMask=0027".to_owned(),
+    ]);
+
+    if matches!(p.spec.cli.as_str(), "shell" | "inkling") {
+        args.push("--property=PrivateNetwork=yes".to_owned());
+        args.push("--property=RestrictAddressFamilies=AF_UNIX".to_owned());
+    } else {
+        args.push("--property=RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK".to_owned());
+    }
+
+    args.extend([
+        format!("--property=ReadWritePaths={home}"),
+        format!(
+            "--property=TemporaryFileSystem={home}/work:uid={},mode=0700",
+            p.numeric_uid
+        ),
+        format!("--property=WorkingDirectory={home}/work"),
+        "--property=TemporaryFileSystem=/srv/lab:ro".to_owned(),
+        // Bind ONLY this agent's isolated `trace/{agent}` directory (NEVER `trace/` or `conv_dir`).
+        format!("--property=BindPaths={agent_trace_dir}:{agent_trace_dir}"),
+        // Single-socket confinement: agent sees ONLY its computer's vsock:1 endpoint.
+        "--property=TemporaryFileSystem=/run/lab:ro".to_owned(),
+        format!("--property=BindPaths={run_vsock}:{run_vsock}"),
+    ]);
+
+    // Provider-specific native session / queue binds ONLY for the active CLI.
+    match p.spec.cli.as_str() {
+        "claude" => {
+            args.push(format!(
+                "--property=BindPaths={conv_dir}/native/claude:{home}/.claude/projects"
+            ));
+        }
+        "codex" => {
+            args.push(format!(
+                "--property=BindPaths={conv_dir}/native/codex:{home}/.codex/sessions"
+            ));
+        }
+        "agy" => {
+            args.push(format!(
+                "--property=BindPaths={conv_dir}/native/agy:{home}/.gemini/antigravity-cli/conversations"
+            ));
+            args.push(format!(
+                "--property=BindPaths={conv_dir}/native/agy-brain:{home}/.gemini/antigravity-cli/brain"
+            ));
+        }
+        "inkling" => {
+            let jobs_dir = format!("{LAB_STATE_ROOT}/jobs/{}", p.run);
+            args.push(format!("--property=BindPaths={jobs_dir}:{jobs_dir}"));
+            args.push(format!(
+                "--property=BindPaths={conv_dir}/native/inkling:{conv_dir}/native/inkling"
+            ));
+        }
+        _ => {}
+    }
+
+    args.extend([
+        "--property=IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10".to_owned(),
+        format!("--property=BindReadOnlyPaths={}:/etc/resolv.conf", p.resolv_path),
+        // Systemd PID 1 opens stdio paths on the host outside the unit's mount namespace.
+        format!("--property=StandardInput=file:{conv_dir}/{}-prompt.txt", p.n),
+        format!("--property=StandardOutput=append:{conv_dir}/{}.jsonl", p.n),
+        format!("--property=StandardError=append:{agent_trace_dir}/{}-{}.err", p.agent, p.n),
+        format!("--setenv=HOME={home}"),
+        "--setenv=PATH=/run/current-system/sw/bin".to_owned(),
+        format!("--setenv=CORE={}", p.core_bin),
+        format!("--setenv=RUN={}", p.run),
+        format!("--setenv=NAME={}", p.agent),
+        format!("--setenv=N={}", p.n),
+        format!("--setenv=CLI={}", p.spec.cli),
+        format!("--setenv=MODEL={}", p.spec.model),
+        format!("--setenv=EFFORT={}", p.spec.effort),
+        format!("--setenv=CONTINUE={continues}"),
+        format!("--setenv=ABOUT={}", p.spec.about),
+        "--setenv=DISABLE_AUTOUPDATER=1".to_owned(),
+        "--setenv=MCP_TOOL_TIMEOUT=3700000".to_owned(),
+        "--".to_owned(),
+        p.core_bin.to_owned(),
+        "agent".to_owned(),
+    ]);
+    args
+}
+
+/// Parses `KEY=VALUE` lines from `/run/lab/{run}/machine` or `systemctl show`.
+pub fn parse_kv_lines(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.trim().to_owned(), v.trim().to_owned());
+        }
+    }
+    map
+}
+
+/// Parses `oom_kill <count>` from cgroup v2 `memory.events`.
+pub fn parse_memory_events_oom_kill(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() == Some("oom_kill") {
+            return parts.next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// Parses 1-minute load average from `/proc/loadavg`.
+pub fn parse_loadavg(text: &str) -> io::Result<f64> {
+    text.split_whitespace()
+        .next()
+        .ok_or_else(|| io_error("empty /proc/loadavg"))?
+        .parse::<f64>()
+        .map_err(|_| io_error("malformed /proc/loadavg"))
+}
+
+/// Parses `MemAvailable` in GiB (floored) from `/proc/meminfo`.
+pub fn parse_meminfo_free_gb(text: &str) -> io::Result<u64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest
+                .split_whitespace()
+                .next()
+                .ok_or_else(|| io_error("malformed MemAvailable"))?
+                .parse()
+                .map_err(|_| io_error("invalid MemAvailable kB"))?;
+            return Ok(kb / 1_048_576);
+        }
+    }
+    Err(io_error("MemAvailable missing from /proc/meminfo"))
+}
+
+/// Computes `df --output=pcent` equivalent percentage from `statvfs` block counts.
+pub fn calc_disk_percent(blocks: u64, bfree: u64, bavail: u64) -> u64 {
+    let used = blocks.saturating_sub(bfree);
+    let nonroot_total = used.saturating_add(bavail);
+    if nonroot_total == 0 {
+        return 0;
+    }
+    let pct = (used as u128 * 100).div_ceil(nonroot_total as u128) as u64;
+    pct.min(100)
+}
+
+/// Computes the exact `ip`/`sysctl` commands for `lab net up RUN`.
+/// Returns an empty list (no TAP device) when `NETWORK=none` or `ADDRESS` is empty.
+pub fn net_up_commands(run_num: u32, machine_env: &str) -> Vec<(String, Vec<String>)> {
+    let kv = parse_kv_lines(machine_env);
+    let address = kv.get("ADDRESS").map(String::as_str).unwrap_or("");
+    let network = kv.get("NETWORK").map(String::as_str).unwrap_or("");
+    if address.is_empty() || network == "none" {
+        return Vec::new();
+    }
+    let tap = format!("lab{run_num}");
+    let gateway_cidr = format!(
+        "10.231.{}.{}/30",
+        run_num / 64,
+        (run_num % 64) * 4 + 1
+    );
+    vec![
+        (
+            "ip".to_owned(),
+            vec![
+                "tuntap".to_owned(),
+                "add".to_owned(),
+                tap.clone(),
+                "mode".to_owned(),
+                "tap".to_owned(),
+                "user".to_owned(),
+                "computers".to_owned(),
+            ],
+        ),
+        (
+            "sysctl".to_owned(),
+            vec![
+                "-qw".to_owned(),
+                format!("net.ipv6.conf.{tap}.disable_ipv6=1"),
+                format!("net.ipv4.conf.{tap}.rp_filter=1"),
+            ],
+        ),
+        (
+            "ip".to_owned(),
+            vec![
+                "addr".to_owned(),
+                "add".to_owned(),
+                gateway_cidr,
+                "dev".to_owned(),
+                tap.clone(),
+            ],
+        ),
+        (
+            "ip".to_owned(),
+            vec![
+                "link".to_owned(),
+                "set".to_owned(),
+                tap,
+                "up".to_owned(),
+            ],
+        ),
+    ]
+}
+
+/// Records systemd cgroup CPU/RAM/OOM telemetry into `runs/{run}/trace/used-{invocation}.json`.
+pub fn record_cgroup_usage(run: &str) -> io::Result<()> {
+    let unit = format!("computer@{run}");
+    let out = Command::new("systemctl")
+        .args([
+            "show",
+            &unit,
+            "-p",
+            "InvocationID",
+            "-p",
+            "CPUUsageNSec",
+            "-p",
+            "MemoryPeak",
+            "-p",
+            "ControlGroup",
+            "-p",
+            "Result",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Ok(());
+    }
+    let props = parse_kv_lines(&String::from_utf8_lossy(&out.stdout));
+    let Some(inv) = props.get("InvocationID").filter(|s| is_valid_hex32(s)) else {
+        return Ok(());
+    };
+    let Ok(cpu_ns) = props
+        .get("CPUUsageNSec")
+        .map(String::as_str)
+        .unwrap_or("")
+        .parse::<u64>()
+    else {
+        return Ok(());
+    };
+    let Ok(mem_peak) = props
+        .get("MemoryPeak")
+        .map(String::as_str)
+        .unwrap_or("")
+        .parse::<u64>()
+    else {
+        return Ok(());
+    };
+    if cpu_ns == u64::MAX || mem_peak == u64::MAX {
+        return Ok(());
+    }
+
+    let mut oom_kill: u64 = 0;
+    if let Some(cg) = props.get("ControlGroup") {
+        if cg.starts_with('/') && !cg.contains("..") && !cg.contains('\0') {
+            let events_path = Path::new("/sys/fs/cgroup")
+                .join(cg.trim_start_matches('/'))
+                .join("memory.events");
+            if let Ok(events_txt) = fs::read_to_string(events_path) {
+                if let Some(k) = parse_memory_events_oom_kill(&events_txt) {
+                    oom_kill = k;
+                }
+            }
+        }
+    }
+    if oom_kill == 0 && props.get("Result").map(String::as_str) == Some("oom-kill") {
+        oom_kill = 1;
+    }
+
+    let path = Path::new(LAB_STATE_ROOT)
+        .join("runs")
+        .join(run)
+        .join("trace")
+        .join(format!("used-{inv}.json"));
+    if let Ok(prev_bytes) = fs::read(&path) {
+        if let Ok(prev) = serde_json::from_slice::<Value>(&prev_bytes) {
+            if let Some(prev_oom) = prev["oom_kill"].as_u64() {
+                oom_kill = oom_kill.max(prev_oom);
+            }
+        }
+    }
+    let payload = format!(
+        "{}\n",
+        json!({
+            "cpu_seconds": (cpu_ns as f64) / 1_000_000_000.0,
+            "memory_mb": mem_peak / 1_048_576,
+            "oom_kill": oom_kill,
+        })
+    );
+    write_file_atomic(&path, payload.as_bytes())
+}
+
+pub fn stop_run(run: &str) -> io::Result<()> {
+    require_run_exists(run)?;
+    let _ = record_cgroup_usage(run);
+    exec_checked("systemctl", ["stop", &format!("computer@{run}")])?;
+    let _ = record_cgroup_usage(run);
+    exec_checked(
+        "systemctl",
+        [
+            "stop",
+            &format!("queue@{run}.socket"),
+            &format!("queue@{run}"),
+            &format!("trace@{run}.socket"),
+            &format!("trace@{run}"),
+            &format!("net@{run}"),
+        ],
+    )?;
+    let run_dir = Path::new(LAB_RUNTIME_ROOT).join(run);
+    match fs::remove_dir_all(&run_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn cmd_run() -> io::Result<()> {
+    let plans_dir = Path::new(LAB_STATE_ROOT).join("plans");
+    let name = persist_plan_json(&plans_dir, io::stdin())?;
+    let on_path = plans_dir.join(format!("{name}.on"));
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&on_path)?;
+    f.sync_all()?;
+    fsync_dir(&plans_dir)?;
+    let unit = format!("plan@{name}");
+    let _ = Command::new("systemctl")
+        .args(["reset-failed", &unit])
+        .stderr(Stdio::null())
+        .status();
+    exec_checked("systemctl", ["start", "--no-block", &unit])?;
+    println!("{name}");
+    Ok(())
+}
+
+fn cmd_resume() -> io::Result<()> {
+    let plans_dir = Path::new(LAB_STATE_ROOT).join("plans");
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&plans_dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        if let Some(stem) = fname.to_str().and_then(|s| s.strip_suffix(".on")) {
+            if is_valid_hex16(stem) {
+                names.push(stem.to_owned());
+            }
+        }
+    }
+    names.sort();
+    for name in names {
+        exec_checked("systemctl", ["start", "--no-block", &format!("plan@{name}")])?;
+    }
+    Ok(())
+}
+
+fn cmd_cancel(plan: &str) -> io::Result<()> {
+    require_plan_exists(plan)?;
+    let plans_dir = Path::new(LAB_STATE_ROOT).join("plans");
+    let on_path = plans_dir.join(format!("{plan}.on"));
+    match fs::remove_file(&on_path) {
+        Ok(()) => fsync_dir(&plans_dir)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    exec_checked("systemctl", ["stop", &format!("plan@{plan}")])?;
+    let plan_val: Value =
+        serde_json::from_slice(&fs::read(plans_dir.join(format!("{plan}.json")))?)?;
+    let Some(computers) = plan_val["computers"].as_object() else {
+        return Ok(());
+    };
+    let all = computer::list_runs()?;
+    let active_runs: Vec<String> = all
+        .into_iter()
+        .filter(|(id, c)| c.active && computers.contains_key(id))
+        .map(|(_, c)| c.run)
+        .collect();
+    for r in active_runs {
+        stop_run(&r)?;
+    }
+    Ok(())
+}
+
+fn cmd_status() -> io::Result<()> {
+    let s = computer::collect_runs_status()?;
+    println!("{s}");
+    Ok(())
+}
+
+fn cmd_plans() -> io::Result<()> {
+    let plans_dir = Path::new(LAB_STATE_ROOT).join("plans");
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&plans_dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        if let Some(stem) = fname.to_str().and_then(|s| s.strip_suffix(".json")) {
+            if is_valid_hex16(stem) {
+                files.push((stem.to_owned(), entry.path()));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (stem, path) in files {
+        let v: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let out = Command::new("systemctl")
+            .args(["is-active", &format!("plan@{stem}")])
+            .output()?;
+        let on_state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let mut keys: Vec<&str> = v["computers"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        println!(
+            "{}",
+            json!({
+                "name": v["name"],
+                "id": v["id"],
+                "on": on_state,
+                "computers": keys,
+            })
+        );
+    }
+    Ok(())
+}
+
+fn cmd_create() -> io::Result<()> {
+    let run = computer::create_run(io::stdin())?;
+    println!("{run}");
+    Ok(())
+}
+
+fn cmd_start(run: &str) -> io::Result<()> {
+    require_run_exists(run)?;
+    if !is_systemd_unit_active(&format!("computer@{run}"))? {
+        stop_run(run)?;
+    }
+    let started = computer::start_run(run)?;
+    if started {
+        exec_checked("systemctl", ["start", &format!("share@{run}")])?;
+        println!("on");
+    } else {
+        println!("no room");
+    }
+    Ok(())
+}
+
+/// Prepares per-agent directories without following symlinks and launches a confined
+/// `agent-{run}-{agent}-{n}` transient systemd unit.
+pub fn launch_agent_request(run: &str, agent: &str, n: usize) -> io::Result<()> {
+    require_run_exists(run)?;
+    if !is_valid_agent_name(agent) || n == 0 || n > 999 {
+        return Err(io_error("not a request"));
+    }
+    let _lock = computer::acquire_lab_lock()?;
+
+    // Verify existing conversation & native paths BEFORE writing `{n}-prompt.txt` so a
+    // symlink attack fails cleanly without marking request `n` as asked!
+    let run_dir = Path::new(LAB_STATE_ROOT).join("runs").join(run);
+    let conv_dir = run_dir.join("conversations").join(agent);
+    let trace_root = run_dir.join("trace");
+    let agent_trace_dir = trace_root.join(agent);
+    require_real_dir(&trace_root)?;
+    if conv_dir.symlink_metadata().is_ok() {
+        require_real_dir(&conv_dir)?;
+        let native_root = conv_dir.join("native");
+        if native_root.symlink_metadata().is_ok() {
+            require_real_dir(&native_root)?;
+            for sub in ["claude", "codex", "agy", "agy-brain", "inkling"] {
+                let sub_path = native_root.join(sub);
+                if sub_path.symlink_metadata().is_ok() {
+                    require_real_dir(&sub_path)?;
+                }
+            }
+        }
+        let jsonl_check = conv_dir.join(format!("{n}.jsonl"));
+        if jsonl_check.symlink_metadata().is_ok() {
+            return Err(invalid_data_error(format!(
+                "refusing pre-existing or symlinked output file: {}",
+                jsonl_check.display()
+            )));
+        }
+    }
+    if agent_trace_dir.symlink_metadata().is_ok() {
+        require_real_dir(&agent_trace_dir)?;
+    }
+
+    let spec = computer::prepare_agent_request(run, agent, n)?;
+    let identity = cli_identity(&spec.cli)?;
+    let numeric_uid = lookup_uid(identity.user)?;
+    let agents_gid = lookup_gid("agents")?;
+
+    require_real_dir(&conv_dir)?;
+    let native_root = conv_dir.join("native");
+    if native_root.symlink_metadata().is_err() {
+        fs::create_dir(&native_root)?;
+    }
+    require_real_dir(&native_root)?;
+    for sub in ["claude", "codex", "agy", "agy-brain", "inkling"] {
+        let sub_path = native_root.join(sub);
+        if sub_path.symlink_metadata().is_err() {
+            fs::create_dir(&sub_path)?;
+        }
+        require_real_dir(&sub_path)?;
+    }
+    chown_tree_nofollow_reject_symlinks(&native_root, numeric_uid, agents_gid, 0o770)?;
+
+    if agent_trace_dir.symlink_metadata().is_err() {
+        fs::create_dir(&agent_trace_dir)?;
+    }
+    require_real_dir(&agent_trace_dir)?;
+    chown_tree_nofollow_reject_symlinks(&agent_trace_dir, numeric_uid, agents_gid, 0o700)?;
+
+    let jsonl = conv_dir.join(format!("{n}.jsonl"));
+    let f = create_new_nofollow(&jsonl, 0o660)?;
+    fchown_fchmod(f.as_raw_fd(), numeric_uid, agents_gid, 0o660)?;
+    f.sync_all()?;
+    fsync_dir(&conv_dir)?;
+
+    let core_bin = env::var("LAB_CORE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_CORE_BIN.to_owned());
+    let resolv_path = env::var("LAB_RESOLV")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_RESOLV_CONF.to_owned());
+
+    let args = build_agent_systemd_args(&AgentUnitParams {
+        run,
+        agent,
+        n,
+        spec: &spec,
+        identity,
+        numeric_uid,
+        core_bin: &core_bin,
+        resolv_path: &resolv_path,
+    });
+    exec_checked("systemd-run", &args)
+}
+
+fn cmd_ask(run: &str, agent: &str, n_str: &str) -> io::Result<()> {
+    let n = parse_request_index(n_str).ok_or_else(|| io_error("not a request"))?;
+    launch_agent_request(run, agent, n)
+}
+
+fn cmd_discard(run: &str) -> io::Result<()> {
+    require_run_exists(run)?;
+    stop_run(run)?;
+    let run_dir = Path::new(LAB_STATE_ROOT).join("runs").join(run);
+    let marker = run_dir.join("discarded");
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&marker)?;
+    f.sync_all()?;
+    fsync_dir(&run_dir)
+}
+
+fn cmd_snapshot(run: &str) -> io::Result<()> {
+    require_run_exists(run)?;
+    let _lock = computer::acquire_lab_lock()?;
+    let snaps_dir = Path::new(LAB_STATE_ROOT).join("snapshots");
+    let mut n: u64 = 1;
+    let snap_name = loop {
+        let candidate = format!("{run}-{n}");
+        if !snaps_dir.join(&candidate).exists() {
+            break candidate;
+        }
+        n = n
+            .checked_add(1)
+            .ok_or_else(|| io_error("too many snapshots"))?;
+    };
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = snaps_dir.join(format!(".{snap_name}.tmp.{}.{seq}", std::process::id()));
+    let mut guard = RemoveDirGuard::new(tmp_dir.clone());
+
+    let sock = format!("{LAB_RUNTIME_ROOT}/{run}/vsock");
+    let from = format!("{LAB_STATE_ROOT}/runs/{run}");
+    copy_quiesced_run(&sock, &from, path_to_str(&tmp_dir)?)?;
+    fsync_dir(&tmp_dir)?;
+    fs::rename(&tmp_dir, snaps_dir.join(&snap_name))?;
+    guard.disarm();
+    fsync_dir(&snaps_dir)?;
+    println!("{snap_name}");
+    Ok(())
+}
+
+fn newest_mtime_secs(dir: &Path) -> io::Result<u64> {
+    let mut max_secs = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        for entry in fs::read_dir(&cur)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                if let Ok(mtime) = meta.modified() {
+                    if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
+                        max_secs = max_secs.max(dur.as_secs());
+                    }
+                }
+            }
+        }
+    }
+    Ok(max_secs)
+}
+
+fn cmd_changes() -> io::Result<()> {
+    let runs_dir = Path::new(LAB_STATE_ROOT).join("runs");
+    let active_units = computer::list_active_systemd_units()?;
+    let mut runs = Vec::new();
+    for entry in fs::read_dir(&runs_dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        if let Some(name) = fname.to_str() {
+            if is_valid_run_name(name) && entry.path().is_dir() {
+                runs.push((name.to_owned(), entry.path()));
+            }
+        }
+    }
+    runs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (run, path) in runs {
+        let mtime = newest_mtime_secs(&path)?;
+        let state = if active_units.contains(&format!("computer@{run}")) {
+            "on"
+        } else {
+            "off"
+        };
+        println!("{run} {mtime} {state}");
+    }
+    Ok(())
+}
+
+fn cmd_archive(run: &str) -> io::Result<()> {
+    require_run_exists(run)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = Path::new(LAB_STATE_ROOT)
+        .join("snapshots")
+        .join(format!(".{run}.archive.{}.{seq}", std::process::id()));
+    let _guard = RemoveDirGuard::new(tmp.clone());
+    let sock = format!("{LAB_RUNTIME_ROOT}/{run}/vsock");
+    let from = format!("{LAB_STATE_ROOT}/runs/{run}");
+    let to = path_to_str(&tmp)?;
+    {
+        let _lock = computer::acquire_lab_lock()?;
+        copy_quiesced_run(&sock, &from, to)?;
+    }
+    let status = Command::new("tar")
+        .args(["-C", to, "--sparse", "--zstd", "-cf", "-", "."])
+        .stdout(Stdio::inherit())
+        .status()?;
+    if !status.success() {
+        return Err(io_error("tar archive failed"));
+    }
+    Ok(())
+}
+
+fn cmd_login(cli: &str) -> io::Result<()> {
+    let (prog, cmd_args): (&str, &[&str]) = match cli {
+        "claude" => ("claude", &["auth", "login"]),
+        "codex" => ("codex", &["login", "--device-auth"]),
+        "agy" => ("agy", &[]),
+        _ => return Err(io_error("claude, codex or agy")),
+    };
+    let identity = cli_identity(cli)?;
+    let uid = lookup_uid(identity.user)?;
+    let gid = lookup_gid("agents")?;
+    let term = env::var("TERM").unwrap_or_else(|_| "xterm".to_owned());
+    let mut cmd = Command::new(format!("/run/current-system/sw/bin/{prog}"));
+    cmd.args(cmd_args)
+        .current_dir(identity.home)
+        .env_clear()
+        .env("HOME", identity.home)
+        .env("TERM", term)
+        .env("PATH", "/run/current-system/sw/bin");
+    // SAFETY: setgroups, setgid, and setuid are async-signal-safe POSIX calls.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setgroups(0 as _, std::ptr::null()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setgid(gid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setuid(uid) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let status = cmd.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io_error(format!("login {cli} failed")))
+    }
+}
+
+/// Scans `jobs_dir` for pending `(run, job_id)` pairs lacking a `.reply`.
+pub fn list_pending_jobs(jobs_dir: &Path) -> io::Result<Vec<(String, String)>> {
+    let mut found = Vec::new();
+    let entries = match fs::read_dir(jobs_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
+        Err(e) => return Err(e),
+    };
+    for run_entry in entries {
+        let run_entry = run_entry?;
+        let fname = run_entry.file_name();
+        let Some(run) = fname.to_str() else { continue };
+        if !is_valid_run_name(run) || !run_entry.path().is_dir() {
+            continue;
+        }
+        for job_entry in fs::read_dir(run_entry.path())? {
+            let job_entry = job_entry?;
+            let jname = job_entry.file_name();
+            let Some(id) = jname.to_str().and_then(|s| s.strip_suffix(".request")) else {
+                continue;
+            };
+            if !is_valid_hex16(id) {
+                continue;
+            }
+            if !run_entry.path().join(format!("{id}.reply")).exists() {
+                found.push((run.to_owned(), id.to_owned()));
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn cmd_job_list(wait: bool) -> io::Result<()> {
+    let jobs_dir = Path::new(LAB_STATE_ROOT).join("jobs");
+    let began = Instant::now();
+    loop {
+        let pending = list_pending_jobs(&jobs_dir)?;
+        if !pending.is_empty() {
+            let mut out = io::stdout().lock();
+            for (run, id) in pending {
+                writeln!(out, "{run} {id}")?;
+            }
+            return Ok(());
+        }
+        if !wait || began.elapsed() >= JOB_WAIT_TIMEOUT {
+            return Ok(());
+        }
+        thread::sleep(JOB_WAIT_POLL);
+    }
+}
+
+/// Reads a validated job request into `out` via pinned dirfd `openat(..., O_NOFOLLOW | O_NONBLOCK)`.
+pub fn read_job_request_from(
+    jobs_dir: &Path,
+    run: &str,
+    job: &str,
+    mut out: impl Write,
+) -> io::Result<()> {
+    if !is_valid_run_name(run) {
+        return Err(io_error(format!("no run {run}")));
+    }
+    validate_job_id(job)?;
+    let run_jobs_dir = jobs_dir.join(run);
+    let dir_file = open_dir_nofollow(&run_jobs_dir)?;
+    let req_c =
+        CString::new(format!("{job}.request")).map_err(|_| io_error("job name contains NUL"))?;
+    // SAFETY: `dir_file` is a valid pinned directory fd; O_NOFOLLOW rejects symlinks, O_NONBLOCK avoids FIFO stalls.
+    let req_raw = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            req_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if req_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `req_raw >= 0` is a freshly opened valid fd owned exclusively by `f`.
+    let mut f = unsafe { File::from_raw_fd(req_raw) };
+    if !f.metadata()?.is_file() {
+        return Err(invalid_data_error(format!(
+            "expected regular job request file: {run}/{job}.request"
+        )));
+    }
+    // Clear O_NONBLOCK now that `f` is confirmed to be a regular file.
+    // SAFETY: valid open file descriptor owned exclusively by `f`.
+    unsafe {
+        let flags = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(f.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    io::copy(&mut f, &mut out)?;
+    out.flush()
+}
+
+fn cmd_job_get(run: &str, job: &str) -> io::Result<()> {
+    require_run_exists(run)?;
+    validate_job_id(job)?;
+    read_job_request_from(
+        &Path::new(LAB_STATE_ROOT).join("jobs"),
+        run,
+        job,
+        io::stdout().lock(),
+    )
+}
+
+/// Streams a job reply into a pinned-dirfd `O_CREAT|O_EXCL|O_NOFOLLOW` temp file, validates the
+/// complete bounded frame with zero trailing bytes, enforces exact `WorkerEpoch` fencing under
+/// `LOCK_SH`, `fchown`/`fchmod`s the open descriptor, and commits with no-replace `linkat` +
+/// `unlinkat` + `fsync(dir_fd)`.
+pub fn write_job_reply_to(
+    jobs_dir: &Path,
+    run: &str,
+    job: &str,
+    input: impl Read,
+    chown_agents: bool,
+) -> io::Result<()> {
+    if !is_valid_run_name(run) {
+        return Err(io_error(format!("no run {run}")));
+    }
+    validate_job_id(job)?;
+    let run_jobs_dir = jobs_dir.join(run);
+    let dir_file = open_dir_nofollow(&run_jobs_dir)?;
+    let dir_fd = dir_file.as_raw_fd();
+
+    let req_c =
+        CString::new(format!("{job}.request")).map_err(|_| io_error("job name contains NUL"))?;
+    // SAFETY: zeroed stat filled by `fstatat` anchored to pinned `dir_fd`.
+    let mut req_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd,
+            req_c.as_ptr(),
+            &mut req_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io_error("no such job"));
+    }
+    if (req_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io_error("no such job"));
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_c = CString::new(format!(".{job}.reply.tmp.{}.{seq}", std::process::id()))
+        .map_err(|_| io_error("temp reply name contains NUL"))?;
+    let reply_c =
+        CString::new(format!("{job}.reply")).map_err(|_| io_error("reply name contains NUL"))?;
+
+    // SAFETY: `dir_fd` is a pinned directory fd; O_CREAT|O_EXCL|O_NOFOLLOW creates a private staging file safely.
+    let tmp_raw = unsafe {
+        libc::openat(
+            dir_fd,
+            tmp_c.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if tmp_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `tmp_raw >= 0` is a freshly opened valid fd owned exclusively by `tmp`.
+    let mut tmp = unsafe { File::from_raw_fd(tmp_raw) };
+    let mut guard = UnlinkAtGuard::new(dir_fd, tmp_c.clone())?;
+
+    let written = io::copy(&mut input.take(MAX_JOB_PUT_BYTES + 1), &mut tmp)?;
+    if written > MAX_JOB_PUT_BYTES {
+        return Err(io_error(format!(
+            "job reply exceeds {MAX_JOB_PUT_BYTES} byte limit"
+        )));
+    }
+
+    tmp.seek(SeekFrom::Start(0))?;
+    let (head, _body) =
+        read_frame_bounded_exact(&mut tmp, MAX_JOB_RESULT_BYTES).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("trailing bytes") {
+                invalid_data_error("trailing bytes after job reply frame")
+            } else {
+                e
+            }
+        })?;
+    if tmp.stream_position()? != tmp.metadata()?.len() {
+        return Err(invalid_data_error("trailing bytes after job reply frame"));
+    }
+
+    let worker_id = head["worker_id"]
+        .as_str()
+        .filter(|s| is_valid_worker_id(s))
+        .ok_or_else(|| invalid_data_error("job reply missing valid worker_id"))?;
+    let worker_epoch = head["worker_epoch"]
+        .as_u64()
+        .filter(|&e| e >= 1)
+        .ok_or_else(|| invalid_data_error("job reply missing worker_epoch >= 1"))?;
+
+    // Hold shared flock on `.epoch-{worker_id}.lock` across the exact epoch check AND no-replace
+    // linkat commit so `advance_worker_epoch_in` (`LOCK_EX`) linearizes strictly against puts.
+    let lock_path = jobs_dir.join(format!(".epoch-{worker_id}.lock"));
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)?;
+    flock_blocking(lock_file.as_raw_fd(), libc::LOCK_SH)?;
+
+    let epoch_path = jobs_dir.join(format!(".epoch-{worker_id}"));
+    let mut ef = match open_regular_nofollow(&epoch_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(invalid_data_error(format!(
+                "worker {worker_id} has not been fenced"
+            )));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut txt = String::new();
+    ef.read_to_string(&mut txt)?;
+    let current_epoch: u64 = txt.trim().parse().map_err(|_| {
+        invalid_data_error(format!("corrupt epoch file for worker {worker_id}"))
+    })?;
+    if worker_epoch != current_epoch {
+        return Err(invalid_data_error(format!(
+            "worker_epoch {worker_epoch} != current epoch {current_epoch} for worker {worker_id}"
+        )));
+    }
+
+    if chown_agents {
+        let uid = lookup_uid("agents")?;
+        let gid = lookup_gid("agents")?;
+        fchown_fchmod(tmp.as_raw_fd(), uid, gid, 0o640)?;
+    } else {
+        // SAFETY: valid open file fd owned by `tmp`.
+        unsafe {
+            if libc::fchmod(tmp.as_raw_fd(), 0o640 as libc::mode_t) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    tmp.sync_all()?;
+
+    // No-replace publish strictly on pinned `dir_fd`: fails with `EEXIST` if `{job}.reply` already exists.
+    // SAFETY: `dir_fd` is a valid pinned directory fd and `tmp_c`/`reply_c` are valid CStrings.
+    if unsafe { libc::linkat(dir_fd, tmp_c.as_ptr(), dir_fd, reply_c.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: remove staging name from pinned `dir_fd` and disarm RAII guard.
+    unsafe {
+        let _ = libc::unlinkat(dir_fd, tmp_c.as_ptr(), 0);
+    }
+    guard.disarm();
+    // SAFETY: fsync pinned `dir_fd` directly so the committed reply entry is durable.
+    if unsafe { libc::fsync(dir_fd) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn cmd_job_put(run: &str, job: &str) -> io::Result<()> {
+    require_run_exists(run)?;
+    validate_job_id(job)?;
+    write_job_reply_to(
+        &Path::new(LAB_STATE_ROOT).join("jobs"),
+        run,
+        job,
+        io::stdin().lock(),
+        true,
+    )
+}
+
+/// Atomically increments `{jobs_dir}/.epoch-{worker_id}` under exclusive `flock`.
+pub fn advance_worker_epoch_in(jobs_dir: &Path, worker_id: &str) -> io::Result<u64> {
+    if !is_valid_worker_id(worker_id) {
+        return Err(io_error(format!("invalid worker id: {worker_id}")));
+    }
+    let lock_path = jobs_dir.join(format!(".epoch-{worker_id}.lock"));
+    let lock_file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)?;
+    flock_blocking(lock_file.as_raw_fd(), libc::LOCK_EX)?;
+
+    let epoch_path = jobs_dir.join(format!(".epoch-{worker_id}"));
+    let current = match open_regular_nofollow(&epoch_path) {
+        Ok(mut f) => {
+            let mut s = String::new();
+            f.read_to_string(&mut s)?;
+            s.trim().parse::<u64>().map_err(|_| {
+                invalid_data_error(format!("corrupt epoch file for worker {worker_id}"))
+            })?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let next = current
+        .checked_add(1)
+        .ok_or_else(|| io_error("worker epoch overflow"))?;
+    write_file_atomic(&epoch_path, format!("{next}\n").as_bytes())?;
+    Ok(next)
+}
+
+fn cmd_job_fence(worker_id: &str) -> io::Result<()> {
+    let next = advance_worker_epoch_in(&Path::new(LAB_STATE_ROOT).join("jobs"), worker_id)?;
+    println!("{next}");
+    Ok(())
+}
+
+fn disk_percent_for(path: &Path) -> io::Result<u64> {
+    let c_path = CString::new(path_to_str(path)?).map_err(|_| io_error("path contains NUL"))?;
+    // SAFETY: zeroed statvfs passed to POSIX statvfs with valid NUL-terminated path.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(calc_disk_percent(
+        st.f_blocks as u64,
+        st.f_bfree as u64,
+        st.f_bavail as u64,
+    ))
+}
+
+fn cmd_machine() -> io::Result<()> {
+    let load = parse_loadavg(&fs::read_to_string("/proc/loadavg")?)?;
+    let free_gb = parse_meminfo_free_gb(&fs::read_to_string("/proc/meminfo")?)?;
+    let disk_percent = disk_percent_for(Path::new(LAB_STATE_ROOT))?;
+    let out = Command::new("systemctl")
+        .args([
+            "list-units",
+            "--plain",
+            "--no-legend",
+            "--state=failed",
+            "computer@*",
+            "net@*",
+            "queue@*",
+            "trace@*",
+            "share@*",
+            "plan@*",
+            "make.service",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(io_error("systemctl list-units failed"));
+    }
+    let failed: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_whitespace().next().map(str::to_owned))
+        .collect();
+    println!(
+        "{}",
+        json!({
+            "load": load,
+            "free_gb": free_gb,
+            "disk_percent": disk_percent,
+            "failed": failed,
+        })
+    );
+    Ok(())
+}
+
+fn cmd_id() -> io::Result<()> {
+    let mut given = String::new();
+    io::stdin()
+        .take(MAX_DEFINITION_BYTES)
+        .read_to_string(&mut given)?;
+    let v: Value = serde_json::from_str(&given)?;
+    println!("{}", computer_id(&v));
+    Ok(())
+}
+
+fn cmd_net(verb: &str, run: &str) -> io::Result<()> {
+    if !is_valid_run_name(run) {
+        return Err(io_error(format!("no run {run}")));
+    }
+    let n = parse_run_number(run)?;
+    let tap = format!("lab{n}");
+    match verb {
+        "up" => {
+            let env_path = Path::new(LAB_RUNTIME_ROOT).join(run).join("machine");
+            let mut env_text = String::new();
+            open_regular_nofollow(&env_path)?.read_to_string(&mut env_text)?;
+            let cmds = net_up_commands(n, &env_text);
+            for (idx, (prog, args)) in cmds.iter().enumerate() {
+                if let Err(e) = exec_checked(prog, args) {
+                    if idx > 0 {
+                        let _ = Command::new("ip")
+                            .args(["link", "del", &tap])
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    return Err(e);
+                }
+            }
+            Ok(())
+        }
+        "down" => {
+            let _ = Command::new("ip")
+                .args(["link", "del", &tap])
+                .stderr(Stdio::null())
+                .status();
+            Ok(())
+        }
+        _ => Err(io_error("net verb must be up or down")),
+    }
+}
+
+/// Dispatches `lab` subcommands (invoked directly via `argv[0] == "lab"` or `lab-host lab ...`).
+pub fn dispatch_lab_cli(args: &[String]) -> io::Result<()> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match &words[..] {
+        [] | ["status"] => cmd_status(),
+        ["run"] => cmd_run(),
+        ["resume"] => cmd_resume(),
+        ["cancel", plan] => cmd_cancel(plan),
+        ["plans"] => cmd_plans(),
+        ["create"] => cmd_create(),
+        ["start", run] => cmd_start(run),
+        ["ask", run, agent, n] => cmd_ask(run, agent, n),
+        ["stop", run] => stop_run(run),
+        ["record-used", run] => {
+            require_run_exists(run)?;
+            record_cgroup_usage(run)
+        }
+        ["discard", run] => cmd_discard(run),
+        ["snapshot", run] => cmd_snapshot(run),
+        ["changes"] => cmd_changes(),
+        ["archive", run] => cmd_archive(run),
+        ["login", cli] => cmd_login(cli),
+        ["job-list"] => cmd_job_list(false),
+        ["job-list", "wait"] => cmd_job_list(true),
+        ["job-get", run, job] => cmd_job_get(run, job),
+        ["job-put", run, job] => cmd_job_put(run, job),
+        ["job-fence", worker_id] => cmd_job_fence(worker_id),
+        ["machine"] => cmd_machine(),
+        ["id"] => cmd_id(),
+        ["net", verb, run] => cmd_net(verb, run),
+        _ => Err(io_error(USAGE)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lab_primitives::frame::{read_frame_bounded, write_frame};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn test_spec(cli: &str, continues: bool, minutes: Option<u64>) -> AgentRequestSpec {
+        AgentRequestSpec {
+            cli: cli.to_owned(),
+            model: if cli == "shell" { "none" } else { "test-model" }.to_owned(),
+            effort: if cli == "shell" { "none" } else { "high" }.to_owned(),
+            continues,
+            minutes,
+            about: "It has 4 processors. There is no internet.".to_owned(),
+        }
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!(
+                "lab-host-lab-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn agent_systemd_args_isolate_trace_native_socket_and_network() {
+        let claude_spec = test_spec("claude", true, Some(45));
+        let args = build_agent_systemd_args(&AgentUnitParams {
+            run: "r0007",
+            agent: "a",
+            n: 2,
+            spec: &claude_spec,
+            identity: cli_identity("claude").unwrap(),
+            numeric_uid: 991,
+            core_bin: DEFAULT_CORE_BIN,
+            resolv_path: DEFAULT_RESOLV_CONF,
+        });
+
+        assert!(args.contains(&"--uid=agent-claude".to_owned()));
+        assert!(args.contains(&"--property=PrivatePIDs=yes".to_owned()));
+        assert!(args.contains(&"--property=CapabilityBoundingSet=".to_owned()));
+        assert!(args.contains(&"--property=RestrictNamespaces=yes".to_owned()));
+        assert!(args.contains(&"--property=ProtectKernelTunables=yes".to_owned()));
+        assert!(args.contains(&"--property=ProtectControlGroups=yes".to_owned()));
+        assert!(args.contains(&"--property=DevicePolicy=closed".to_owned()));
+        assert!(!args.contains(&"--property=PrivateNetwork=yes".to_owned()));
+
+        // Binds ONLY `trace/{agent}`, NEVER parent `trace/` and NEVER `conv_dir` RW!
+        assert!(args.contains(&"--property=BindPaths=/srv/lab/runs/r0007/trace/a:/srv/lab/runs/r0007/trace/a".to_owned()));
+        assert!(!args.contains(&"--property=BindPaths=/srv/lab/runs/r0007/trace:/srv/lab/runs/r0007/trace".to_owned()));
+        assert!(!args.contains(&"--property=BindPaths=/srv/lab/runs/r0007/conversations/a:/srv/lab/runs/r0007/conversations/a".to_owned()));
+        // Binds ONLY single vsock file (not entire `/run/lab/r0007` with vsock_2/vsock_3)!
+        assert!(args.contains(&"--property=BindPaths=/run/lab/r0007/vsock:/run/lab/r0007/vsock".to_owned()));
+        assert!(!args.contains(&"--property=BindPaths=/run/lab/r0007:/run/lab/r0007".to_owned()));
+        // Binds native/claude only.
+        assert!(args.contains(&"--property=BindPaths=/srv/lab/runs/r0007/conversations/a/native/claude:/var/lib/agent-claude/.claude/projects".to_owned()));
+        assert_eq!(
+            &args[args.len() - 3..],
+            &["--", DEFAULT_CORE_BIN, "agent"]
+        );
+
+        // Shell and inkling get PrivateNetwork=yes!
+        let shell_spec = test_spec("shell", false, None);
+        let sh_args = build_agent_systemd_args(&AgentUnitParams {
+            run: "r0007",
+            agent: "s",
+            n: 1,
+            spec: &shell_spec,
+            identity: cli_identity("shell").unwrap(),
+            numeric_uid: 990,
+            core_bin: DEFAULT_CORE_BIN,
+            resolv_path: DEFAULT_RESOLV_CONF,
+        });
+        assert!(sh_args.contains(&"--property=PrivateNetwork=yes".to_owned()));
+        assert!(sh_args.contains(&"--property=RestrictAddressFamilies=AF_UNIX".to_owned()));
+
+        let inkling_spec = test_spec("inkling", false, None);
+        let ink_args = build_agent_systemd_args(&AgentUnitParams {
+            run: "r0007",
+            agent: "i",
+            n: 1,
+            spec: &inkling_spec,
+            identity: cli_identity("inkling").unwrap(),
+            numeric_uid: 990,
+            core_bin: DEFAULT_CORE_BIN,
+            resolv_path: DEFAULT_RESOLV_CONF,
+        });
+        assert!(ink_args.contains(&"--property=PrivateNetwork=yes".to_owned()));
+        assert!(ink_args.contains(&"--property=BindPaths=/srv/lab/jobs/r0007:/srv/lab/jobs/r0007".to_owned()));
+        assert!(ink_args.contains(&"--property=BindPaths=/srv/lab/runs/r0007/conversations/i/native/inkling:/srv/lab/runs/r0007/conversations/i/native/inkling".to_owned()));
+    }
+
+    #[test]
+    fn write_job_reply_enforces_epoch_fencing_complete_frame_and_no_replace() {
+        let dir = TempDir::new("job-put-fence");
+        fs::create_dir_all(dir.0.join("r0001")).unwrap();
+        let job_id = "0123456789abcdef";
+        fs::write(dir.0.join("r0001").join(format!("{job_id}.request")), b"req").unwrap();
+
+        // 0. Unfenced worker (missing `.epoch-unfenced`) MUST be rejected!
+        let mut wire = Vec::new();
+        write_frame(
+            &mut wire,
+            &json!({"status": "done", "worker_id": "unfenced", "worker_epoch": 1, "bytes": 2}),
+            b"ok",
+        )
+        .unwrap();
+        let err_unfenced = write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false).unwrap_err();
+        assert_eq!(err_unfenced.kind(), io::ErrorKind::InvalidData);
+        assert!(err_unfenced.to_string().contains("has not been fenced"), "{err_unfenced}");
+
+        let e1 = advance_worker_epoch_in(&dir.0, "mac").unwrap();
+        let e2 = advance_worker_epoch_in(&dir.0, "mac").unwrap();
+        assert_eq!((e1, e2), (1, 2));
+
+        // 1. Unstamped reply must be rejected.
+        wire.clear();
+        write_frame(&mut wire, &json!({"status": "done", "bytes": 2}), b"ok").unwrap();
+        assert_eq!(
+            write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 2. Stale epoch (e1 < e2) must be rejected.
+        wire.clear();
+        write_frame(
+            &mut wire,
+            &json!({"status": "done", "worker_id": "mac", "worker_epoch": e1, "bytes": 2}),
+            b"ok",
+        )
+        .unwrap();
+        assert_eq!(
+            write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 2b. Forged future epoch (e2 + 1 > e2) must be rejected!
+        wire.clear();
+        write_frame(
+            &mut wire,
+            &json!({"status": "done", "worker_id": "mac", "worker_epoch": e2 + 1, "bytes": 2}),
+            b"ok",
+        )
+        .unwrap();
+        assert_eq!(
+            write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // 3. Truncated frame must be rejected.
+        wire.clear();
+        writeln!(
+            &mut wire,
+            "{}",
+            json!({"status": "done", "worker_id": "mac", "worker_epoch": e2, "bytes": 50})
+        )
+        .unwrap();
+        wire.extend_from_slice(b"short");
+        assert!(write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false).is_err());
+
+        // 3b. Trailing bytes after declared frame MUST be rejected!
+        wire.clear();
+        write_frame(
+            &mut wire,
+            &json!({"status": "done", "worker_id": "mac", "worker_epoch": e2, "bytes": 2}),
+            b"ok",
+        )
+        .unwrap();
+        wire.extend_from_slice(b"TRAILING");
+        let err_trailing = write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false).unwrap_err();
+        assert_eq!(err_trailing.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err_trailing.to_string().contains("trailing bytes after job reply frame"),
+            "{err_trailing}"
+        );
+
+        // 4. Exact current-epoch frame succeeds!
+        wire.clear();
+        write_frame(
+            &mut wire,
+            &json!({"status": "done", "worker_id": "mac", "worker_epoch": e2, "bytes": 5}),
+            b"hello",
+        )
+        .unwrap();
+        write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false).unwrap();
+        assert!(list_pending_jobs(&dir.0).unwrap().is_empty());
+
+        // 5. Duplicate commit (even at exact new epoch e3!) MUST fail with AlreadyExists (no-replace!).
+        let e3 = advance_worker_epoch_in(&dir.0, "mac").unwrap();
+        wire.clear();
+        write_frame(
+            &mut wire,
+            &json!({"status": "done", "worker_id": "mac", "worker_epoch": e3, "bytes": 7}),
+            b"clobber",
+        )
+        .unwrap();
+        assert_eq!(
+            write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        // Verify original reply bytes are completely intact.
+        let (_, body) = read_frame_bounded(
+            File::open(dir.0.join("r0001").join(format!("{job_id}.reply"))).unwrap(),
+            MAX_JOB_RESULT_BYTES,
+        )
+        .unwrap();
+        assert_eq!(body, b"hello");
+
+        // 6. read_job_request_from rejects symlinked request files and symlinked run dirs.
+        let link_job = "fedcba9876543210";
+        symlink("/etc/hosts", dir.0.join("r0001").join(format!("{link_job}.request"))).unwrap();
+        let mut sink = Vec::new();
+        assert!(read_job_request_from(&dir.0, "r0001", link_job, &mut sink).is_err());
+
+        symlink(dir.0.join("r0001"), dir.0.join("r0002")).unwrap();
+        assert!(read_job_request_from(&dir.0, "r0002", job_id, &mut sink).is_err());
+        assert!(write_job_reply_to(&dir.0, "r0002", job_id, &wire[..], false).is_err());
+    }
+
+    #[test]
+    fn chown_tree_nofollow_updates_tree_and_rejects_symlinks() {
+        let dir = TempDir::new("chown-tree");
+        let sub = dir.0.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let plain = sub.join("plain.txt");
+        let script = sub.join("run.sh");
+        fs::write(&plain, b"hi").unwrap();
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // SAFETY: geteuid/getegid are always safe POSIX getters.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        chown_tree_nofollow_reject_symlinks(&dir.0, uid, gid, 0o750).unwrap();
+        assert_eq!(fs::metadata(&sub).unwrap().permissions().mode() & 0o777, 0o750);
+        assert_eq!(fs::metadata(&plain).unwrap().permissions().mode() & 0o777, 0o660);
+        assert_eq!(fs::metadata(&script).unwrap().permissions().mode() & 0o777, 0o770);
+
+        // Introducing a symlink anywhere inside the tree MUST fail closed with InvalidData.
+        symlink("/etc/hosts", sub.join("escape")).unwrap();
+        let err = chown_tree_nofollow_reject_symlinks(&dir.0, uid, gid, 0o750).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn net_up_and_parsers_work() {
+        let offline = "PROCESSORS=4\nMEMORY=4\nNETWORK=none\nADDRESS=\nGATEWAY=\nTAP=\nNET_ARG=\n";
+        assert!(net_up_commands(5, offline).is_empty());
+
+        let online = "PROCESSORS=4\nMEMORY=4\nNETWORK=internet\nADDRESS=10.231.0.22\nGATEWAY=10.231.0.21\nTAP=lab5\nNET_ARG=--net tap=lab5,mac=02:00:00:00:00:02\n";
+        assert_eq!(net_up_commands(5, online).len(), 4);
+
+        assert!((parse_loadavg("1.25 0.90 0.50 2/300 12345\n").unwrap() - 1.25).abs() < 1e-9);
+        let meminfo = "MemTotal:       65536000 kB\nMemAvailable:   45088768 kB\n";
+        assert_eq!(parse_meminfo_free_gb(meminfo).unwrap(), 43);
+        assert_eq!(calc_disk_percent(100, 50, 45), 53);
+        assert_eq!(parse_memory_events_oom_kill("oom 1\noom_kill 3\n"), Some(3));
+    }
+}

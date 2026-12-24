@@ -1,0 +1,12 @@
+[package]
+name = "lab-collect"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rules.workspace = true
+lab-primitives.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+libc.workspace = true

@@ -10,7 +10,7 @@ let
 in pkgs.testers.runNixOSTest {
   name = "equivalence";
   nodes.box = { pkgs, ... }: {
-    imports = [ "${system}/hosts/minis/computers.nix" ./mac.nix ];
+    imports = [ "${system}/hosts/minis/computers.nix" "${system}/tests/mac.nix" ];
     virtualisation = { memorySize = 5120; cores = 4; emptyDiskImages = [ 4096 ]; fileSystems."/srv/lab" = { device = "/dev/vdb"; fsType = "btrfs"; autoFormat = true; }; };
     boot.supportedFilesystems = [ "btrfs" ];
     environment.etc = { "plan.json".source = write "plan.json" experiment.computers; "first.json".source = write "first.json" { inherit (experiment.computers) control; }; };

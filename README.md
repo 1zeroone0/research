@@ -1,36 +1,38 @@
 # Research
 
-What a computation leaves behind can be kept as data, a summary, code, a changed environment or changed weights. **How interchangeable are those places, and when is each worth its cost?**
+I study how learned computation organizes computation itself.
 
-Two levels, studied side by side:
+A judgment from one computation can persist as context, data, code, an environment, or weights. The question is when prior judgment becomes a reusable primitive for later work, and how to keep it observable and revisable when its assumptions change.
 
-- **Many computations.** Agents built on frontier models, each disposable, building on what earlier ones left behind.
-- **One computation.** Inkling 2 Mini Base, a learned model small enough to open up. Can it learn to compose the environment it computes in, including where to keep what it works out?
+This repository spans two settings:
 
-Both come down to one comparison: the same computation in a plain environment and in one shaped by earlier work, before and after training on it.
+- Frontier models acting over persisted state and tools inside virtual computers, alone or in parallel.
+- Inkling 2 Mini from Thinking Machines Lab. Base is the open pretrained checkpoint used for inspection, intervention, and training in these environments. Post is the released post-trained checkpoint used as a reference.
 
-The computer the work runs on is part of the question, so it lives here too, as code. **A computer is the boundary,** a virtual machine with its own kernel. Agents in one computer share all of its state and can read each other's conversations. Two computers share nothing observable, so many run at once.
+Experiments fork from a common state, vary declared fields, and compare outcome, cost, and revisability.
 
-Two machines act as one. The Minisforum (Linux) makes the computers and runs the agents, which think outside a computer and act only inside it. The Mac holds Inkling and runs one job on it at a time. Control goes one way, from the Mac.
+## Where to Look
 
-| Folder | Holds |
+| Path | What to inspect |
 |---|---|
-| `system/` | The computer: each host's setup, the programs, and their proofs and tests. It decides what is allowed and records what happened. |
-| `lib/` | Code that more than one experiment uses. It is how an experiment asks the system for something, and it grants no authority of its own. |
-| `experiments/` | One folder per question: the plan, the code and the result. |
+| `experiments/` | Nix plans, predictions, sanitized results, and `check.py` / `score.py` per experiment. |
+| `lib/` | Pure-value experiment definitions in `default.nix` and instrumented Inkling runners in `inkling/`. |
+| `system/` | Host configs, split Cargo workspace in `crates/` (`rules`, `primitives`, `engine`, `host`, `guest`, `collector`), Verus proofs in `crates/rules/`, and adversarial tests in `tests/`. |
 
-`data/` is on disk but never in Git: weights, runs and history.
+## Stack
 
-## How an experiment works
+Two physical machines act as one. A Linux host runs disposable virtual computers; a Mac runs Inkling jobs and controls the Linux host one way.
 
-1. Write the plan as code, and record its fingerprint before anything runs.
-2. Vary declared fields of one computer. Nothing else may differ between the computers being compared.
-3. Compare what followed, counting the cost of producing, storing and using whatever was inherited. Sample each computer more than once, to know how much it varies by itself.
-4. Publish the plan and the result together, after every run that depends on them has ended.
+- **Nix and NixOS:** host builds and experiment specs
+- **KVM and Cloud Hypervisor:** one VM and kernel per computer
+- **Btrfs:** copy-on-write forks and snapshots
+- **Rust and Verus:** `lab-host`, `lab-guest`, and `lab-collect` binaries, formal proofs in `crates/rules/`, and deterministic simulation in `crates/engine/`
+- **eBPF:** compiled CO-RE kernel tracing (`trace.bpf.c` and `libbpf`)
+- **MLX and Python:** Apple Silicon Inkling runs
 
-Every run records what was specified, what was permitted, what occurred and what survived. What made the difference comes only from comparing.
+## Reading an Experiment
 
-A computer is a value in Nix, and an experiment is a set of them. This one asks what a second agent makes of what the first left behind, with and without its conversation:
+Computers are Nix values defined in [lib/default.nix](lib/default.nix). Fork a state, vary one field, and compare across samples:
 
 ```nix
 with import ../../lib;
@@ -46,27 +48,22 @@ in {
 }
 ```
 
-```sh
-system/hosts/mac/run.sh NAME      # print the plan and what it could cost at most
-system/hosts/mac/run.sh NAME go   # hand it to the Minisforum, which carries it out even if the Mac is off
-system/hosts/mac/waves.py NAME... # several at once, one group of computers at a time, waiting whenever a subscription runs low
-system/hosts/mac/work.py          # how hard both machines worked today, for how long, and on what
-```
+## Running Checks
 
-The experiment, its computers, Inkling, the subscriptions and the machines are along the top of every tab in Rex. `system/hosts/mac/bar.lua` draws them and `facts.py` beside it reads them; `~/.config/rex/init.lua` turns it on.
-
-A plan can stop anywhere and carry on: after a crash, a power cut, or being sent again. A request that was cut off is never repeated, because it may have happened. One failure ends that computer and those that would have inherited from it, and nothing else.
-
-## Check the system
-
-A check is an experiment on the checker: it has to accept the real system, accept one built differently, and reject each broken one for its own reason. Every bug found becomes a broken one.
+Runs on any machine with Rust and Verus:
 
 ```sh
 cd system
-cargo test --release      # the request log, cut at every byte; the runner, through every history of a small plan
-python3 tests/runner.py   # breaks the runner in twelve ways; the test above must reject each for its own reason
-python3 tests/inkling.py  # an Inkling script trying to reach more than its input and the weights, on the Mac
-python3 tests/clis.py     # the three real CLIs, signed in: each can act only through its computer
-cargo clean -p lab-core && cargo verus verify   # the proofs, always from scratch: a cached run prints nothing
-tests/run.sh              # in throwaway virtual machines on the Minisforum: breaking out, and telling two equal computers apart
+cargo test --release --workspace
+cargo test --release -p lab-engine --test mutants
+cargo clean -p rules && cargo verus verify -p rules
+```
+
+Requires the Mac and Linux KVM lab:
+
+```sh
+system/hosts/mac/run.sh NAME        # print plan fingerprint and max cost
+system/hosts/mac/run.sh NAME go     # run on the Linux host
+cd system && tests/run.sh           # VM breakout and equal-computer checks
+cd system && python3 tests/inkling.py
 ```

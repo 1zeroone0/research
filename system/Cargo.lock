@@ -109,14 +109,56 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "lab-core"
+name = "lab-collect"
+version = "0.1.0"
+dependencies = [
+ "lab-primitives",
+ "libc",
+ "rules",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "lab-engine"
+version = "0.1.0"
+dependencies = [
+ "lab-primitives",
+ "libc",
+ "rules",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "lab-guest"
+version = "0.1.0"
+dependencies = [
+ "lab-primitives",
+ "libc",
+ "serde_json",
+ "vsock",
+]
+
+[[package]]
+name = "lab-host"
+version = "0.1.0"
+dependencies = [
+ "lab-engine",
+ "lab-primitives",
+ "libc",
+ "rules",
+ "serde_json",
+]
+
+[[package]]
+name = "lab-primitives"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rules",
  "serde_json",
  "sha2",
- "vsock",
- "vstd",
 ]
 
 [[package]]
@@ -169,6 +211,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
+]
+
+[[package]]
+name = "rules"
+version = "0.1.0"
+dependencies = [
+ "vstd",
 ]
 
 [[package]]

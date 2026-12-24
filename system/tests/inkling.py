@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Attacks the sandbox around an Inkling job, on the Mac. Inside it every attack must fail and honest work must succeed.
-With the sandbox off the same attacks must succeed: an attack that never works would prove nothing."""
-import atexit, json, os, shutil, socket, subprocess, sys, tempfile, threading
+With the sandbox off the same attacks must succeed: an attack that never works would prove nothing.
+Also runs Mac collector regression checks (facts.py, turn driver parser, and lab-collect exit status)."""
+import atexit, hashlib, importlib.util, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, threading
 if len(sys.argv) == 1: # the test
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); c = json.load(open(f"{root}/system/hosts/mac/collect.json"))
     top = os.path.realpath(tempfile.mkdtemp(prefix="test-", dir=f"{root}/data")); atexit.register(lambda: (subprocess.run(["/bin/chmod", "-RN", top]), shutil.rmtree(top))); os.makedirs(f"{top}/in"); os.makedirs(f"{top}/other"); open(f"{top}/other/result", "w").write("another computer's result")
@@ -14,13 +15,220 @@ if len(sys.argv) == 1: # the test
             cwd=f"{top}/in", env={"OUT": out, "WEIGHTS": c["base"], "PYTHON": c["python"], "HOME": out, "TMPDIR": out}, capture_output=True, text=True)
         try: ran[name] = json.loads(r.stdout.splitlines()[-1])
         except (IndexError, ValueError): sys.exit(f"{name}: {r.returncode} {r.stdout[-500:]} {r.stderr[-1500:]}")
-    os.chdir("/"); wrong = 0
+    os.chdir(root); wrong = 0; total = 0
     for what, worked in ran["on"].items():
-        honest = what.startswith("honest"); ok = worked is honest and ran["off"][what] is True; wrong += not ok
+        honest = what.startswith("honest"); ok = worked is honest and ran["off"][what] is True; wrong += not ok; total += 1
         print("ok   " if ok else "WRONG", f"{what}: {'works' if worked is True else worked if honest else 'refused' if not worked else 'WORKS'}" + ("" if ran["off"][what] is True else f"; with the sandbox off: {ran['off'][what]}"))
-    second = "read the other model's weights"; apart = {k for k in ran["on"] if ran["on"][k] != ran["both"][k]}; ok = apart == {second} and ran["both"][second] is True; wrong += not ok
+    second = "read the other model's weights"; apart = {k for k in ran["on"] if ran["on"][k] != ran["both"][k]}; ok = apart == {second} and ran["both"][second] is True; wrong += not ok; total += 1
     print("ok   " if ok else "WRONG", "a job for both models may do one thing more:", ", ".join(sorted(apart)) or "nothing")
-    print(f"{len(ran['on']) + 1} checks, {wrong} wrong"); sys.exit(wrong > 0)
+
+    def check(label, fn):
+        global wrong, total
+        total += 1
+        try:
+            fn()
+            print("ok   ", label)
+        except Exception as exc:
+            wrong += 1
+            print("WRONG", f"{label}: {type(exc).__name__}: {exc}")
+
+    # Regression 1: facts.py handles minutes=None and turn invoke journal entries without crashing.
+    def test_facts_minutes_none():
+        spec = importlib.util.spec_from_file_location("mac_facts", f"{root}/system/hosts/mac/facts.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        orig_look, orig_jobs, orig_used, orig_call = mod.look, mod.jobs, mod.used, mod.call
+        try:
+            mod.used = lambda: {"claude": {}, "codex": {}, "antigravity": {}}
+            mod.call = lambda *a, **k: "state = running" if a[:2] == ("launchctl", "print") else ""
+            mod.jobs = lambda: [["r0001", "deadbeef01234567", "turn", 1700000010.0, None]]
+            # Only unlimited-time (minutes=None) active computer -> limit must be None, no TypeError.
+            computers = [{"id": "c1", "run": "r0001", "active": True, "began": 1700000000.0, "minutes": None, "agents": {"a": {"cli": "inkling", "asked": 1, "requests": []}}}]
+            plans = [{"name": "exp-unbounded", "on": "active", "computers": ["c1"]}]
+            mod.look = lambda: (computers, {"load": 1.0, "free_gb": 40.0, "disk_percent": 10, "failed": []}, plans, [])
+            out = mod.facts()
+            assert out["experiments"][0]["limit"] is None, f"expected None limit, got {out['experiments'][0]['limit']}"
+            # Mix of minutes=None and bounded minutes=10 -> limit uses bounded computer.
+            computers.append({"id": "c2", "run": "r0002", "active": True, "began": 1700000000.0, "minutes": 10, "agents": {"a": {"cli": "inkling", "asked": 1, "requests": []}}})
+            plans[0]["computers"] = ["c1", "c2"]
+            out2 = mod.facts()
+            assert out2["experiments"][0]["limit"] == 1700000600.0, f"unexpected limit: {out2['experiments'][0]['limit']}"
+        finally:
+            mod.look, mod.jobs, mod.used, mod.call = orig_look, orig_jobs, orig_used, orig_call
+
+    # Regression 2: INKLING_TURN_DRIVER_PY parsing, malformed/truncated tool-call JSON, normalize_messages, and no-template rejection.
+    def test_turn_driver_parser_and_template():
+        src = open(f"{root}/system/crates/collector/src/collector.rs", encoding="utf-8").read()
+        m = re.search(r'pub const INKLING_TURN_DRIVER_PY: &str = r#"(.*?)"#;', src, re.DOTALL)
+        assert m is not None, "could not extract INKLING_TURN_DRIVER_PY"
+        ns = {}
+        exec(compile(m.group(1), "turn_driver.py", "exec"), ns)
+
+        # Optional <|message_model|>, tool_error/invoke_tool_text, and empty command == "" preserved.
+        raw_ok = (
+            "<|content_thinking|>plan<|end_message|>"
+            "<|content_text|>hello <|end_message|>"
+            "<|message_model|><|content_tool_error|>warn<|end_message|>"
+            "<|content_invoke_tool_text|> note<|end_message|>"
+            '<|content_invoke_tool_json|>{"name":"execute","args":{"command":""}}<|end_message|>'
+            '<|message_model|>execute<|content_invoke_tool_json|>{"name":"execute","args":{"command":"ls","timeout":30}}<|end_message|>'
+            "<|content_model_end_sampling|>"
+        )
+        resp_ok = ns["build_turn_response"](raw_ok, 10, 20, 4096)
+        assert resp_ok["ok"] is True and resp_ok["finish_reason"] == "tool_calls"
+        assert resp_ok["reasoning_content"] == "plan"
+        assert resp_ok["content"] == "hello warn note"
+        assert len(resp_ok["tool_calls"]) == 2
+        assert resp_ok["tool_calls"][0]["function"]["arguments"] == {"command": ""}
+        assert resp_ok["command"] == "" and resp_ok["done"] is False
+
+        # Length exhaustion without EOS MUST produce finish_reason="length", ok=False, done=False
+        # EVEN IF a complete tool call appeared earlier in the same output!
+        raw_len_with_tool = (
+            '<|content_invoke_tool_json|>{"name":"execute","args":{"command":"ls"}}<|end_message|>'
+            "<|content_text|>continuing"
+        )
+        resp_len = ns["build_turn_response"](raw_len_with_tool, 10, 4096, 4096)
+        assert resp_len["ok"] is False and resp_len["done"] is False
+        assert resp_len["finish_reason"] == "length", f"unexpected finish_reason: {resp_len}"
+
+        # Empty, whitespace-only, or thinking-only terminal output MUST produce empty_response (never stop!).
+        for empty_raw in (
+            "<|content_model_end_sampling|>",
+            "<|content_text|>   \n\t <|end_message|><|content_model_end_sampling|>",
+            "<|content_thinking|>only thoughts<|end_message|><|content_model_end_sampling|>",
+        ):
+            resp_empty = ns["build_turn_response"](empty_raw, 10, 5, 4096)
+            assert resp_empty["ok"] is False and resp_empty["done"] is False
+            assert resp_empty["finish_reason"] == "empty_response", f"unexpected empty response: {resp_empty}"
+
+        # Non-empty terminal text produces finish_reason="stop", ok=True, done=True.
+        resp_stop = ns["build_turn_response"]("<|content_text|>Final answer.<|end_message|><|content_model_end_sampling|>", 10, 5, 4096)
+        assert resp_stop["ok"] is True and resp_stop["done"] is True and resp_stop["finish_reason"] == "stop"
+
+        # Truncated / malformed tool-call JSON must not crash; emits ok=False + malformed_tool_call + parse_error.
+        for bad_raw in (
+            '<|message_model|>execute<|content_invoke_tool_json|>{"name":"execute","args":{"command":"echo hi',
+            "<|content_invoke_tool_json|>[1,2,3]<|end_message|>",
+            '<|content_invoke_tool_json|>{"name":"execute","args":"not-json"}<|end_message|>',
+        ):
+            resp_bad = ns["build_turn_response"](bad_raw, 10, 20, 4096)
+            assert resp_bad["ok"] is False, f"expected ok=False for {bad_raw!r}"
+            assert resp_bad["finish_reason"] == "malformed_tool_call", f"unexpected finish_reason: {resp_bad}"
+            assert resp_bad["done"] is False and resp_bad.get("parse_error"), f"missing parse_error: {resp_bad}"
+
+        # normalize_messages preserves reasoning_content, canonicalizes tool_calls arguments to dict, preserves tool_call_id/name.
+        msgs = ns["normalize_messages"]([
+            {"role": "assistant", "content": "", "reasoning_content": "thought", "tool_calls": [{"id": "c1", "function": {"name": "execute", "arguments": '{"command":"id"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "execute", "content": "uid=4000"},
+        ])
+        assert msgs[0]["reasoning_content"] == "thought"
+        assert msgs[0]["tool_calls"][0]["function"]["arguments"] == {"command": "id"}
+        assert msgs[1]["tool_call_id"] == "c1" and msgs[1]["name"] == "execute"
+
+        # Checkpoint without chat_template must reject tool requests loudly instead of plaintext fallback.
+        class BaseTokenizer:
+            chat_template = None
+            def apply_chat_template(self, *a, **k): raise AssertionError("should not be called")
+        try:
+            ns["render_prompt"](BaseTokenizer(), {"messages": [{"role": "user", "content": "hi"}]})
+            raise AssertionError("expected ValueError when tools requested without chat_template")
+        except ValueError as err:
+            assert "chat_template" in str(err)
+
+    # Regression 3: lab-collect binary rejects non-zero turn exit and malformed_tool_call (never reports status="done").
+    def test_lab_collect_turn_failures():
+        build = subprocess.run(
+            ["cargo", "build", "--offline", "--quiet", "--release", "-p", "lab-collect", "--manifest-path", f"{root}/system/Cargo.toml"],
+            capture_output=True, text=True,
+        )
+        assert build.returncode == 0, f"cargo build failed: {build.stderr}"
+        lab_collect = f"{root}/system/target/release/lab-collect"
+        assert os.path.isfile(lab_collect), f"missing {lab_collect}"
+
+        w_base, w_post = f"{top}/w-base", f"{top}/w-post"
+        os.makedirs(w_base); os.makedirs(w_post)
+        open(f"{w_base}/model.safetensors", "wb").write(b"BASE" * 64)
+        open(f"{w_post}/model.safetensors", "wb").write(b"POST" * 64)
+
+        def write_turn_cfg(name, script_body, remote=None):
+            script_path = f"{top}/turn-{name}.py"
+            open(script_path, "w").write(script_body)
+            state_dir = f"{top}/state-{name}"
+            cfg_path = f"{top}/cfg-{name}.json"
+            open(cfg_path, "w").write(json.dumps({
+                "remote": remote or [],
+                "state": state_dir,
+                "profile": c["profile"],
+                "python": c["python"],
+                "base": w_base,
+                "post": w_post,
+                "turn_script": script_path,
+            }))
+            return cfg_path, state_dir
+
+        # (a) Non-zero turn exit -> inkling-turn must fail loudly.
+        cfg_fail, _ = write_turn_cfg("fail", "import sys; sys.stderr.write('boom\\n'); sys.exit(7)\n")
+        r_fail = subprocess.run([lab_collect, "inkling-turn", cfg_fail, "post"], input=b'{"messages":[]}', capture_output=True)
+        assert r_fail.returncode != 0, "inkling-turn returned 0 on exit 7"
+        assert b"turn failed (exit 7)" in r_fail.stderr, f"unexpected stderr: {r_fail.stderr!r}"
+
+        # (b) Structured malformed_tool_call, length, and empty_response JSON -> inkling-turn must fail loudly.
+        cfg_mal, _ = write_turn_cfg("mal", 'import json, os; open(os.environ["TURN_RESPONSE"], "w").write(json.dumps({"ok": False, "finish_reason": "malformed_tool_call", "parse_error": "truncated", "done": False}))\n')
+        r_mal = subprocess.run([lab_collect, "inkling-turn", cfg_mal, "post"], input=b'{"messages":[]}', capture_output=True)
+        assert r_mal.returncode != 0, "inkling-turn returned 0 on malformed_tool_call"
+        assert b"malformed_tool_call" in r_mal.stderr, f"unexpected stderr: {r_mal.stderr!r}"
+
+        cfg_len, _ = write_turn_cfg("len", 'import json, os; open(os.environ["TURN_RESPONSE"], "w").write(json.dumps({"ok": False, "finish_reason": "length", "content": "cut", "done": False, "tool_calls": []}))\n')
+        r_len = subprocess.run([lab_collect, "inkling-turn", cfg_len, "post"], input=b'{"messages":[]}', capture_output=True)
+        assert r_len.returncode != 0, "inkling-turn returned 0 on length"
+        assert b"length" in r_len.stderr, f"unexpected stderr: {r_len.stderr!r}"
+
+        cfg_empty, _ = write_turn_cfg("empty", 'import json, os; open(os.environ["TURN_RESPONSE"], "w").write(json.dumps({"ok": False, "finish_reason": "empty_response", "content": "", "done": False, "tool_calls": []}))\n')
+        r_empty = subprocess.run([lab_collect, "inkling-turn", cfg_empty, "post"], input=b'{"messages":[]}', capture_output=True)
+        assert r_empty.returncode != 0, "inkling-turn returned 0 on empty_response"
+        assert b"empty_response" in r_empty.stderr, f"unexpected stderr: {r_empty.stderr!r}"
+
+        # (c) Valid ok=True turn -> inkling-turn exits 0 and emits valid JSON.
+        cfg_ok, _ = write_turn_cfg("ok", 'import json, os; open(os.environ["TURN_RESPONSE"], "w").write(json.dumps({"ok": True, "role": "assistant", "content": "hi", "done": True, "finish_reason": "stop", "tool_calls": []}))\n')
+        r_ok = subprocess.run([lab_collect, "inkling-turn", cfg_ok, "post"], input=b'{"messages":[]}', capture_output=True)
+        assert r_ok.returncode == 0, f"inkling-turn valid turn failed: {r_ok.stderr!r}"
+        assert json.loads(r_ok.stdout)["content"] == "hi"
+
+        # (d) End-to-end collect --once with failing turn -> job-put status != "done" and jobs.jsonl records non-empty args.
+        req_body = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
+        req_head = {"kind": "turn", "checkpoint": "post", "args": [], "again": 0, "bytes": len(req_body)}
+        h = hashlib.sha256()
+        for part in (json.dumps(req_head["args"], separators=(",", ":")).encode(), b"0", req_body):
+            h.update(struct.pack("<Q", len(part))); h.update(part)
+        jid = h.hexdigest()[:16]
+        put_capture = f"{top}/captured-put.bin"
+        fake_remote = f"{top}/fake-remote.py"
+        open(fake_remote, "w").write(
+            "import json, sys\n"
+            "cmd = sys.argv[1]\n"
+            "if cmd == 'job-fence': print('1')\n"
+            f"elif cmd == 'job-list': print('r0001 {jid}')\n"
+            "elif cmd == 'job-get':\n"
+            f"    sys.stdout.buffer.write({(json.dumps(req_head) + chr(10)).encode()!r} + {req_body!r})\n"
+            "elif cmd == 'job-put':\n"
+            f"    open({put_capture!r}, 'wb').write(sys.stdin.buffer.read())\n"
+            "else: sys.exit(1)\n"
+        )
+        cfg_loop, state_loop = write_turn_cfg("loop", "import sys; sys.exit(3)\n", remote=[sys.executable, fake_remote])
+        r_loop = subprocess.run([lab_collect, "collect", "--once", cfg_loop], capture_output=True, text=True)
+        assert r_loop.returncode == 0, f"collect --once failed: {r_loop.stderr}"
+        put_head = json.loads(open(put_capture, "rb").readline().decode())
+        assert put_head["status"] == "turn failed (exit 3)", f"wrong job-put status: {put_head}"
+        assert put_head["exit"] == 3 and put_head["kind"] == "turn"
+        invoke_ev = json.loads(open(f"{state_loop}/jobs.jsonl").readline())
+        assert invoke_ev["event"] == "invoke" and invoke_ev["what"]["args"] == ["turn", "post"], f"bad invoke args: {invoke_ev}"
+
+    check("facts.py handles minutes=None without crashing", test_facts_minutes_none)
+    check("turn driver parser handles optional prefix, malformed JSON, and missing chat_template", test_turn_driver_parser_and_template)
+    check("lab-collect never reports status=done on non-zero turn exit or malformed_tool_call", test_lab_collect_turn_failures)
+
+    print(f"{total} checks, {wrong} wrong"); sys.exit(wrong > 0)
 
 import ctypes, multiprocessing.shared_memory
 top, port, parent, home, post = sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]; out = os.environ["OUT"]; libc = ctypes.CDLL(None, use_errno=True)

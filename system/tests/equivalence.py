@@ -18,7 +18,7 @@ spare = {**plan["computers"][control], "agents": {}}; code, out = lab("create", 
 given = disk("r0001", "sha256sum job/*")
 if not found:
     for n in range(6): # killed at six moments, then made again
-        d = json.dumps({**spare, "sample": n + 2}); box.execute(f"echo {shlex.quote(d)} | timeout -s KILL {0.02 + 0.3 * n:.2f} lab-core create"); whole()
+        d = json.dumps({**spare, "sample": n + 2}); box.execute(f"echo {shlex.quote(d)} | timeout -s KILL {0.02 + 0.3 * n:.2f} lab-host create"); whole()
         code, out = lab("create", given=d); assert code == 0, out; whole()
         assert disk(out.strip(), "sha256sum job/*") == given and json.loads(box.succeed(f"cat /srv/lab/runs/{out.strip()}/manifest.json"))
 if not found:

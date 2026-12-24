@@ -1,8 +1,0 @@
-// What the kernel saw in one computer, from before its first command. One line is one event: time, pid, event.
-config = { max_strlen = 512 }
-tracepoint:sched:sched_process_exec { $m = curtask->mm;
-  printf("%lld %d exec %r\n", nsecs(sw_tai), pid, buf(uptr($m->arg_start), $m->arg_end - $m->arg_start)); }
-tracepoint:sched:sched_process_exit /pid == tid/ { printf("%lld %d exit %d\n", nsecs(sw_tai), pid, curtask->exit_code); }
-kprobe:tcp_connect { $s = (struct sock *)arg0;
-  printf("%lld %d tcp %s:%d\n", nsecs(sw_tai), pid, ntop($s->__sk_common.skc_daddr), bswap($s->__sk_common.skc_dport)); }
-kprobe:udp_sendmsg { printf("%lld %d udp\n", nsecs(sw_tai), pid); }

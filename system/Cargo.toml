@@ -1,28 +1,28 @@
-[package]
-name = "lab-core"
+[workspace]
+resolver = "2"
+members = [
+    "crates/rules",
+    "crates/primitives",
+    "crates/engine",
+    "crates/host",
+    "crates/guest",
+    "crates/collector",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 publish = false
 
-[package.metadata.verus]
-verify = true
-
-[lib]
-name = "rules"
-path = "src/rules.rs"
-
-[[bin]]
-name = "lab-core"
-path = "src/main.rs"
-
-[dependencies]
+[workspace.dependencies]
 vstd = "=0.0.0-2026-10-18-0147"
 serde_json = "1"
 libc = "0.2"
 sha2 = "0.10"
-
-[target.'cfg(target_os = "linux")'.dependencies]
 vsock = "0.5"
+rules = { path = "crates/rules" }
+lab-primitives = { path = "crates/primitives" }
+lab-engine = { path = "crates/engine" }
 
 [profile.release]
 panic = "abort"

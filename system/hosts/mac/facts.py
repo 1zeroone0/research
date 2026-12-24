@@ -59,7 +59,10 @@ def jobs(): # what the collector wrote down: [run, input, what was asked, began,
     for l in lines:
         try: e = json.loads(l)
         except ValueError: continue # its last line may be half written
-        if e["event"] == "invoke": found.append([f"r{e['caller']:04}", e["input"][:16], e["what"]["args"][0], e["time"], None])
+        if e["event"] == "invoke":
+            what = e.get("what") if isinstance(e.get("what"), dict) else {}
+            args = what.get("args") if isinstance(what.get("args"), list) and what.get("args") else [what.get("checkpoint") or what.get("kind") or "job"]
+            found.append([f"r{e['caller']:04}", e["input"][:16], args[0], e["time"], None])
         elif found and found[-1][4] is None: found[-1][4] = e["time"] - found[-1][3]
     return found
 
@@ -81,7 +84,7 @@ def facts():
         own = [by[i] for i in p["computers"] if i in by]; agents = [one(c, v) for c in own for v in c["agents"].values()]; runs = {c["run"] for c in own}; on = p["on"] == "active"
         if p["on"] == "failed" or not on and any(c["active"] for c in own): needs.append(f"{p['name']} stopped before its end")
         shown.append({"name": p["name"].replace("-", " "), "state": "error" if any(a["state"] == "error" for a in agents) or p["on"] == "failed" else "working" if on else "done", "on": on, "agents": agents, "finished": sum(a["finished"] for a in agents), "of": sum(a["of"] for a in agents),
-            "coming": len(p["computers"]) - len(own), "began": min((c["began"] for c in own if c["began"]), default=None), "limit": max((c["began"] + 60 * c["minutes"] for c in own if c["active"] and c["began"]), default=None),
+            "coming": len(p["computers"]) - len(own), "began": min((c["began"] for c in own if c["began"]), default=None), "limit": max((c["began"] + 60 * c["minutes"] for c in own if c["active"] and c["began"] and c["minutes"] is not None), default=None),
             "ended": None if on else max((j[3] + (j[4] or 0) for j in done if j[0] in runs), default=None)})
     shown.sort(key=lambda p: p["began"] or 0, reverse=True); disk = shutil.disk_usage("/"); full = round(100 - 100 * disk.free / disk.total)
     if full > 85: needs.append(f"mac's disk is {full}% full")
@@ -92,5 +95,6 @@ def facts():
         "mac": {"gpu": int(gpu[1]) if gpu else None, "cpu": min(100, round(100 * os.getloadavg()[0] / os.cpu_count())), "memory": 100 - int(free) if free else None},
         "minisforum": {"cpu": min(100, round(100 * machine["load"] / MINISFORUM_THREADS)), "memory": round(100 - 100 * machine["free_gb"] / MINISFORUM_GB)} if machine else {}}
 
-if sys.argv[1:] == ["used"]: read_used()
-else: print(json.dumps(facts()))
+if __name__ == "__main__":
+    if sys.argv[1:] == ["used"]: read_used()
+    else: print(json.dumps(facts()))

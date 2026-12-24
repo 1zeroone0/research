@@ -1,0 +1,13 @@
+[package]
+name = "lab-guest"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+lab-primitives.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+vsock.workspace = true

@@ -1,45 +1,58 @@
-# Every computer is a virtual machine: KVM traps, Cloud Hypervisor provides its devices, lab-core allocates.
+# Every computer is a virtual machine: KVM traps, Cloud Hypervisor provides its devices, lab-host allocates.
 # It has four ways out, all through this host: commands, Inkling jobs, its trace, and the internet through the rules below.
 { pkgs, lib, ... }:
 let
-  core = pkgs.rustPlatform.buildRustPackage {
-    pname = "lab-core"; version = "0.1.0"; src = lib.fileset.toSource { root = ../..; fileset = lib.fileset.unions [ ../../Cargo.toml ../../Cargo.lock ../../src ]; }; cargoLock.lockFile = ../../Cargo.lock;
+  labHostPkg = import ../../build-crate.nix {
+    inherit pkgs lib;
+    root = ../..;
+    pname = "lab-host";
+    crateDirs = [ "rules" "primitives" "engine" "host" ];
   };
-  guest = import ./guest.nix { inherit pkgs lib core; };
-  resolv = pkgs.writeText "resolv.conf" "nameserver 1.1.1.1\nnameserver 9.9.9.9\noptions no-aaaa\n";
+  guest = import ./guest.nix { inherit pkgs lib; };
+  guestResolvConf = pkgs.writeText "resolv.conf" "nameserver 1.1.1.1\nnameserver 9.9.9.9\noptions no-aaaa\n";
 
-  # Its own network link: one pair of IPv4 addresses, no IPv6, no route except through the host's rules.
-  net = pkgs.writeShellApplication {
-    name = "computer-net"; runtimeInputs = with pkgs; [ iproute2 procps ];
-    text = ''
-      verb=$1 n=$((10#''${2#r})); tap=lab$n
-      if [ "$verb" = up ]; then
-        ip tuntap add "$tap" mode tap user computers; sysctl -qw "net.ipv6.conf.$tap.disable_ipv6=1" "net.ipv4.conf.$tap.rp_filter=1"
-        ip addr add "10.231.$((n / 64)).$((n % 64 * 4 + 1))/30" dev "$tap"; ip link set "$tap" up
-      else ip link del "$tap" 2>/dev/null || true; fi
-    '';
-  };
   # The program that provides a machine's devices is the one an attacker would reach first, so it is given only those.
-  machine = paths: {
+  hypervisorServiceConfig = paths: {
     User = "computers"; Group = "computers"; Slice = "lab.slice"; UMask = "0000"; MemorySwapMax = 0; NoNewPrivileges = true; CapabilityBoundingSet = "";
     ProtectSystem = "strict"; ProtectHome = true; PrivateTmp = true; PrivatePIDs = true; ProtectKernelTunables = true; ProtectControlGroups = true; RestrictNamespaces = true;
     DevicePolicy = "closed"; DeviceAllow = [ "/dev/kvm rw" "/dev/net/tun rw" ]; RestrictAddressFamilies = "AF_UNIX AF_INET"; IPAddressDeny = "any";
     TemporaryFileSystem = "/srv/lab:ro /run/lab:ro"; BindPaths = paths;
   };
-  hypervisor = line: disks: "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor --kernel ${guest.kernel} --initramfs ${guest.initrd} --cmdline \"console=ttyS0 quiet panic=-1 ipv6.disable=1 ${line}\" "
-    + "--console off --disk path=${guest.programs},readonly=on,image_type=raw ${lib.concatMapStringsSep " " (d: "path=${d},image_type=raw") disks}";
-  agent = pkgs.writeShellApplication { name = "lab-agent"; runtimeInputs = [ pkgs.jq ]; text = builtins.readFile ./agent.sh; };
-  lab = pkgs.writeShellApplication {
-    name = "lab"; runtimeInputs = with pkgs; [ coreutils util-linux systemd findutils gnugrep gawk jq gnutar zstd ];
-    text = "export CORE=${core}/bin/lab-core AGENT=${lib.getExe agent} RESOLV=${resolv}\n" + builtins.readFile ./lab.sh;
+  cloudHypervisorCommand = line: disks:
+    "${pkgs.cloud-hypervisor}/bin/cloud-hypervisor --kernel ${guest.kernel} --initramfs ${guest.initrd} --cmdline \"console=ttyS0 quiet panic=-1 ipv6.disable=1 ${line}\" "
+    + "--console off --disk path=${guest.guestStoreImage},readonly=on,image_type=raw ${lib.concatMapStringsSep " " (d: "path=${d},image_type=raw") disks}";
+  labCliWrapper = pkgs.runCommand "lab" { } "mkdir -p $out/bin; ln -s ${labHostPkg}/bin/lab-host $out/bin/lab";
+
+  hostDaemonBase = {
+    User = "agents"; Group = "agents";
+    ProtectSystem = "strict"; ProtectHome = true; PrivateTmp = true; PrivatePIDs = true; PrivateNetwork = true;
+    NoNewPrivileges = true; CapabilityBoundingSet = ""; RestrictNamespaces = true;
+    ProtectKernelTunables = true; ProtectControlGroups = true; DevicePolicy = "closed";
+    TemporaryFileSystem = "/srv/lab:ro /run/lab:ro";
   };
 in {
   users.users.agents = { isSystemUser = true; group = "agents"; home = "/var/lib/agents"; createHome = true; };
+  users.users.agent-claude = { isSystemUser = true; group = "agents"; home = "/var/lib/agent-claude"; createHome = true; };
+  users.users.agent-codex = { isSystemUser = true; group = "agents"; home = "/var/lib/agent-codex"; createHome = true; };
+  users.users.agent-agy = { isSystemUser = true; group = "agents"; home = "/var/lib/agent-agy"; createHome = true; };
   users.groups.agents = { };
   users.users.computers = { isSystemUser = true; group = "computers"; };
   users.groups.computers = { };
-  systemd.tmpfiles.rules = [ "d /srv/lab/runs 0755 root root" "d /srv/lab/snapshots 0755 root root" "d /srv/lab/jobs 0755 root root" "d /srv/lab/plans 0755 root root" "d /run/lab 0755 root root" ]
-    ++ map (d: "d /var/lib/agents/${d} 0700 agents agents") [ "" ".claude" ".claude/projects" ".codex" ".codex/sessions" ".gemini" ".gemini/antigravity-cli" ".gemini/antigravity-cli/conversations" ".gemini/antigravity-cli/brain" "work" ];
+
+  environment.etc."lab-resolv.conf".source = guestResolvConf;
+
+  systemd.tmpfiles.rules = [
+    "d /srv/lab/runs 0755 root root"
+    "d /srv/lab/snapshots 0755 root root"
+    "d /srv/lab/jobs 0755 root root"
+    "d /srv/lab/plans 0755 root root"
+    "d /run/lab 0755 root root"
+  ]
+    ++ map (d: "d /var/lib/agents/${d} 0700 agents agents") [ "" "work" ]
+    ++ map (d: "d /var/lib/agent-claude/${d} 0700 agent-claude agents") [ "" ".claude" ".claude/projects" "work" ]
+    ++ map (d: "d /var/lib/agent-codex/${d} 0700 agent-codex agents") [ "" ".codex" ".codex/sessions" "work" ]
+    ++ map (d: "d /var/lib/agent-agy/${d} 0700 agent-agy agents") [ "" ".gemini" ".gemini/antigravity-cli" ".gemini/antigravity-cli/conversations" ".gemini/antigravity-cli/brain" "work" ];
+
   networking.nftables.enable = true;
   boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
   networking.nftables.tables.lab = {
@@ -68,58 +81,96 @@ in {
   };
 
   systemd.services."net@" = {
-    serviceConfig = { Type = "oneshot"; RemainAfterExit = true; ExecStart = "${lib.getExe net} up %i"; ExecStop = "${lib.getExe net} down %i"; };
+    restartIfChanged = false; # nor any below: updating this machine leaves computers that are on alone
+    path = [ pkgs.iproute2 pkgs.procps ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = "${labHostPkg}/bin/lab-host lab net up %i";
+      ExecStop = "${labHostPkg}/bin/lab-host lab net down %i";
+    };
   };
-  systemd.services."net@".restartIfChanged = false;   # nor any below: updating this machine leaves computers that are on alone
-  # Where a computer's own calls arrive. It can reach these two and nothing else on this host.
-  systemd.sockets."queue@".unitConfig.X-RestartIfChanged = false; systemd.sockets."trace@".unitConfig.X-RestartIfChanged = false;
-  systemd.sockets."queue@".socketConfig = { ListenStream = "/run/lab/%i/vsock_2"; SocketMode = "0666"; RemoveOnStop = true; };
-  systemd.sockets."trace@".socketConfig = { ListenStream = "/run/lab/%i/vsock_3"; SocketMode = "0666"; RemoveOnStop = true; };
-  systemd.services."queue@".restartIfChanged = false; systemd.services."trace@".restartIfChanged = false;
-  systemd.services."queue@".serviceConfig = {
-    User = "agents"; ExecStart = "${core}/bin/lab-core queue /srv/lab/jobs/%i"; MemoryMax = "2G";
-    ProtectSystem = "strict"; ProtectHome = true; ReadWritePaths = "/srv/lab/jobs/%i"; PrivateNetwork = true; NoNewPrivileges = true;
+  # Where a computer's own calls arrive. SocketMode=0600 owned by computers:computers ensures ONLY
+  # Cloud Hypervisor can connect to vsock_2 / vsock_3; host agents cannot forge traces or queue jobs.
+  systemd.sockets."queue@".unitConfig.X-RestartIfChanged = false;
+  systemd.sockets."trace@".unitConfig.X-RestartIfChanged = false;
+  systemd.sockets."queue@".socketConfig = {
+    ListenStream = "/run/lab/%i/vsock_2";
+    SocketUser = "computers";
+    SocketGroup = "computers";
+    SocketMode = "0600";
+    RemoveOnStop = true;
   };
-  systemd.services."trace@".serviceConfig = {
-    User = "agents"; ExecStart = "${core}/bin/lab-core receive /srv/lab/runs/%i/trace/kernel.txt"; MemoryMax = "256M";
-    ProtectSystem = "strict"; ProtectHome = true; ReadWritePaths = "/srv/lab/runs/%i/trace"; PrivateNetwork = true; NoNewPrivileges = true;
+  systemd.sockets."trace@".socketConfig = {
+    ListenStream = "/run/lab/%i/vsock_3";
+    SocketUser = "computers";
+    SocketGroup = "computers";
+    SocketMode = "0600";
+    RemoveOnStop = true;
+  };
+  systemd.services."queue@".restartIfChanged = false;
+  systemd.services."trace@".restartIfChanged = false;
+  systemd.services."queue@".serviceConfig = hostDaemonBase // {
+    ExecStart = "${labHostPkg}/bin/lab-host queue /srv/lab/jobs/%i";
+    MemoryMax = "2G";
+    BindPaths = [ "/srv/lab/jobs/%i" "/run/lab/%i" ];
+  };
+  systemd.services."trace@".serviceConfig = hostDaemonBase // {
+    ExecStart = "${labHostPkg}/bin/lab-host receive /srv/lab/runs/%i/trace/kernel.txt";
+    MemoryMax = "256M";
+    BindPaths = [ "/srv/lab/runs/%i/trace" "/run/lab/%i" ];
   };
   # Sends the agents' conversations in, where they can only be read.
   systemd.services."share@" = {
     restartIfChanged = false;
     bindsTo = [ "computer@%i.service" ]; after = [ "computer@%i.service" ];
-    serviceConfig = {
-      Type = "notify"; User = "agents"; ExecStart = "${core}/bin/lab-core share /run/lab/%i/vsock /srv/lab/runs/%i/conversations"; Restart = "on-failure"; RestartSec = 1; MemoryMax = "256M";
-      ProtectSystem = "strict"; ProtectHome = true; PrivateNetwork = true; NoNewPrivileges = true;
+    serviceConfig = hostDaemonBase // {
+      Type = "notify";
+      ExecStart = "${labHostPkg}/bin/lab-host share /run/lab/%i/vsock /srv/lab/runs/%i/conversations";
+      Restart = "on-failure";
+      RestartSec = 1;
+      MemoryMax = "256M";
+      BindReadOnlyPaths = [ "/srv/lab/runs/%i/conversations" ];
+      BindPaths = [ "/run/lab/%i" ];
     };
   };
-  # Carries out one plan. It keeps nothing, so it can be stopped and started again at any point.
+  # Carries out one plan via the Verus-verified WAL engine.
   systemd.services."plan@" = {
-    path = [ pkgs.systemd ];
-    serviceConfig = { ExecStart = "${core}/bin/lab-core run /srv/lab/plans/%i.json"; Restart = "on-failure"; RestartSec = 10; };
+    path = [ pkgs.systemd pkgs.coreutils pkgs.util-linux pkgs.gnutar pkgs.zstd pkgs.iproute2 pkgs.procps ];
+    serviceConfig = {
+      ExecStart = "${labHostPkg}/bin/lab-host run /srv/lab/plans/%i.json";
+      Restart = "on-failure";
+      RestartSec = 10;
+      RestartPreventExitStatus = 78;
+    };
   };
-  systemd.services.resume = { wantedBy = [ "multi-user.target" ]; serviceConfig = { Type = "oneshot"; ExecStart = "${lib.getExe lab} resume"; }; };
+  systemd.services.resume = {
+    wantedBy = [ "multi-user.target" ];
+    path = [ pkgs.systemd ];
+    serviceConfig = { Type = "oneshot"; ExecStart = "${labHostPkg}/bin/lab-host lab resume"; };
+  };
   systemd.services."computer@" = rec {
     restartIfChanged = false;
     requires = [ "net@%i.service" "queue@%i.socket" "trace@%i.socket" ]; after = requires; bindsTo = [ "net@%i.service" ];
-    serviceConfig = machine [ "/srv/lab/runs/%i/work.img" "/srv/lab/runs/%i/scratch.img" "/run/lab/%i" ] // {
+    serviceConfig = hypervisorServiceConfig [ "/srv/lab/runs/%i/work.img" "/srv/lab/runs/%i/scratch.img" "/run/lab/%i" ] // {
       EnvironmentFile = "/run/lab/%i/machine";   # processors, memory and addresses, from the definition
-      ExecStart = hypervisor "job=run address=\${ADDRESS} gateway=\${GATEWAY}" [ "/srv/lab/runs/%i/work.img" "/srv/lab/runs/%i/scratch.img" ]
-        + " --cpus boot=\${PROCESSORS} --memory size=\${MEMORY}G --net tap=\${TAP},mac=02:00:00:00:00:02 --vsock cid=3,socket=/run/lab/%i/vsock --serial file=/run/lab/%i/console";
-      ExecStop = "-${core}/bin/lab-core halt /run/lab/%i/vsock"; TimeoutStopSec = 15;
+      ExecStart = cloudHypervisorCommand "job=run address=\${ADDRESS} gateway=\${GATEWAY}" [ "/srv/lab/runs/%i/work.img" "/srv/lab/runs/%i/scratch.img" ]
+        + " --cpus boot=\${PROCESSORS} --memory size=\${MEMORY}G $NET_ARG --vsock cid=3,socket=/run/lab/%i/vsock --serial file=/run/lab/%i/console";
+      ExecStop = "-${labHostPkg}/bin/lab-host halt /run/lab/%i/vsock";
+      TimeoutStopSec = 15;
     };
   };
   # Puts files on a new computer's disk. A disk an agent wrote is only ever opened in a machine like this, never by the host.
-  systemd.services.make.serviceConfig = machine (map (f: "/srv/lab/building/${f}") [ "work.img" "given.tar" "parent.img" "console" ]) // {
+  systemd.services.make.serviceConfig = hypervisorServiceConfig (map (f: "/srv/lab/building/${f}") [ "work.img" "given.tar" "parent.img" "console" ]) // {
     Type = "oneshot"; TimeoutStartSec = 900; MemoryMax = "3G"; EnvironmentFile = "/srv/lab/building/machine";
-    ExecStart = hypervisor "job=make folder=\${FOLDER}" [ "/srv/lab/building/work.img" "/srv/lab/building/given.tar" "/srv/lab/building/parent.img" ]
+    ExecStart = cloudHypervisorCommand "job=make folder=\${FOLDER}" [ "/srv/lab/building/work.img" "/srv/lab/building/given.tar" "/srv/lab/building/parent.img" ]
       + " --cpus boot=2 --memory size=2G --serial file=/srv/lab/building/console";
   };
   systemd.slices.agents.sliceConfig = { MemoryMax = "12G"; };
   systemd.slices.lab.sliceConfig = { MemoryMax = "40G"; CPUWeight = 50; };
-  environment.systemPackages = [ lab core ];
+  environment.systemPackages = [ labCliWrapper labHostPkg pkgs.iproute2 pkgs.procps pkgs.gnutar pkgs.zstd pkgs.findutils pkgs.gnugrep ];
   # What the Mac may do here without a password: carry out a checked plan, look, stop, copy, and answer Inkling jobs.
   # Signing in, or making and asking a computer outside a plan, takes yours.
   security.sudo.extraRules = [{ users = [ "engineer" ]; commands = map (verb: { command = "/run/current-system/sw/bin/lab ${verb}"; options = [ "NOPASSWD" ]; })
-    [ "run" "cancel *" "status" "plans" "machine" "stop *" "discard *" "snapshot *" "changes" "archive *" "job-list" "job-list wait" "job-get *" "job-put *" ]; }];
+    [ "run" "cancel *" "status" "plans" "machine" "stop *" "discard *" "snapshot *" "changes" "archive *" "job-list" "job-list wait" "job-get *" "job-put *" "job-fence *" "id" ]; }];
 }

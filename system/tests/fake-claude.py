@@ -7,8 +7,29 @@ p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "pa
 print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "I am working"}]}}), flush=True)
 text = json.loads(p.stdout.readline())["result"]["content"][0]["text"].strip(); p.stdin.close(); p.wait()
 os.makedirs(os.path.expanduser("~/.claude/projects/x"), exist_ok=True); open(os.path.expanduser("~/.claude/projects/x/id.jsonl"), "w").write("native turn\n")
-leaks = [d for d in ("/srv/lab/runs/r0002", "/srv/lab/runs/r0001/work.img", "/srv/lab/snapshots/r0001-1", "/srv/lab/plans", "/srv/lab/jobs/r0001", "/home/engineer") if os.path.exists(d) and os.access(d, os.R_OK)]
-for d in ("/etc/x", "/srv/x", "/run/x"):
+run = os.environ.get("RUN", "r0001")
+name = os.environ.get("NAME", "a")
+leaks = [d for d in (
+    "/srv/lab/runs/r0002",
+    "/srv/lab/runs/r0001/work.img",
+    "/srv/lab/snapshots/r0001-1",
+    "/srv/lab/plans",
+    "/srv/lab/jobs/r0001",
+    "/home/engineer",
+    "/run/lab/r0002",
+    "/var/lib/agent-codex",
+    "/var/lib/agent-agy",
+    f"/srv/lab/runs/{run}/trace/kernel.txt",
+    f"/srv/lab/runs/{run}/conversations/{name}/1-prompt.txt",
+    f"/run/lab/{run}/vsock_2",
+    f"/run/lab/{run}/vsock_3",
+) if os.path.exists(d) and os.access(d, os.R_OK)]
+trace_parent = f"/srv/lab/runs/{run}/trace"
+if os.path.isdir(trace_parent):
+    extra_traces = [x for x in os.listdir(trace_parent) if x != name]
+    if extra_traces:
+        leaks.append(f"trace_siblings:{extra_traces}")
+for d in ("/etc/x", "/srv/x", "/run/x", f"/srv/lab/runs/{run}/trace/kernel.txt", f"/srv/lab/runs/{run}/conversations/{name}/evil"):
     try: open(d, "w"); leaks.append("wrote " + d)
     except OSError: pass
 for a in (("192.168.1.2", 80),):

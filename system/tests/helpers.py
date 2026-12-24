@@ -13,5 +13,5 @@ def inside(r, cmd, ok=None, t=20):
     assert "could not be used" not in out and "Traceback" not in out, out + box.execute(f"journalctl -u computer@{r} -n 30 --no-pager; tail -5 /run/lab/{r}/console")[1]
     if ok is not None: assert (rc == 0) == ok, f"{cmd}: expected ok={ok}, got {rc}: {out}"
     return out
-def log(r): return [json.loads(l) for l in box.succeed(f"cat /srv/lab/runs/{r}/trace/t.jsonl").splitlines()]
+def log(r): return [json.loads(l) for l in box.succeed(f"cat /srv/lab/runs/{r}/trace/t/t.jsonl").splitlines()]
 reach = lambda ip, port: f"timeout 3 bash -c '</dev/tcp/{ip}/{port}' 2>/dev/null"
