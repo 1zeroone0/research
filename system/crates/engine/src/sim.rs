@@ -1,9 +1,10 @@
-//! Single-threaded seeded Deterministic Simulation Testing (DST) harness driving the exact
+//! Seeded Deterministic Simulation Testing (DST) harness driving the exact
 //! production `Engine<SimWalStore, SimHost, VecMetricsSink>` (real `PlanWal`, real `rules::PlanCore`).
 //!
 //! Guarantees:
 //! - 100% deterministic: SplitMix64 PRNG, `BinaryHeap<Reverse<(u64, u64, SimEvent)>>`,
-//!   `BTreeMap`/`BTreeSet` only, zero `HashMap`/`HashSet`, zero `SystemTime`/`Instant`, zero threads.
+//!   `BTreeMap`/`BTreeSet` only, zero `HashMap`/`HashSet`, zero `SystemTime`/`Instant`, and one
+//!   thread per simulation. Large batches run independent simulations on several threads.
 //! - Independent `SimOracle` recomputes every safety invariant from scratch after every event
 //!   without trusting `PlanCore` counters, and verifies bounded liveness once faults stop.
 //! - Every failure prints a copy-pasteable reproducer (`LAB_SIM_SCENARIO` + `LAB_SIM_SEED`).
@@ -18,6 +19,10 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     env, io,
+    panic::{self, AssertUnwindSafe},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::Duration,
 };
 
 const ALL_POOLS: [Pool; 5] = [
@@ -3047,11 +3052,59 @@ fn run_scenario(scenario: Scenario, seed: u64) -> SimOracle {
     Simulator::new(scenario, seed).run()
 }
 
+/// Below this many seeds per thread, a sweep stays on the calling thread.
+const MIN_SEEDS_PER_THREAD: u64 = 256;
+
+/// Runs seeds `derive_batch_seed(base_seed, 0..count)`, across threads when the batch is large.
+/// Whatever the thread count, a failing batch panics with the failure of its lowest failing index.
 fn run_seed_batch(scenario: Scenario, base_seed: u64, count: u64) {
-    for i in 0..count {
-        let seed = derive_batch_seed(base_seed, i);
-        let _ = run_scenario(scenario, seed);
+    let run_index = |i: u64| {
+        let _ = run_scenario(scenario, derive_batch_seed(base_seed, i));
+    };
+    let cores = thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    let threads = cores.min(count / MIN_SEEDS_PER_THREAD);
+    if threads <= 1 {
+        (0..count).for_each(run_index);
+        return;
     }
+    if let Some(i) = lowest_failing_index(count, threads, run_index) {
+        let seed = derive_batch_seed(base_seed, i);
+        eprintln!(
+            "lowest failing index {i} of {count}: scenario={} seed=0x{seed:016x}; replaying it",
+            scenario.name()
+        );
+        run_index(i);
+        panic!(
+            "scenario={} seed=0x{seed:016x} failed in the sweep but passed when replayed",
+            scenario.name()
+        );
+    }
+}
+
+/// Calls `run_index` on each of `0..count` across `threads` and returns the lowest index that
+/// panicked. Indices are claimed in order and a claimed index below the lowest known failure
+/// always runs, so the answer does not depend on scheduling.
+fn lowest_failing_index(
+    count: u64,
+    threads: u64,
+    run_index: impl Fn(u64) + Sync,
+) -> Option<u64> {
+    let next = AtomicU64::new(0);
+    let lowest_failed = AtomicU64::new(u64::MAX);
+    thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= count || i > lowest_failed.load(Ordering::SeqCst) {
+                    return;
+                }
+                if panic::catch_unwind(AssertUnwindSafe(|| run_index(i))).is_err() {
+                    lowest_failed.fetch_min(i, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    Some(lowest_failed.into_inner()).filter(|&i| i != u64::MAX)
 }
 
 fn parse_seed_str(s: &str) -> u64 {
@@ -3872,6 +3925,30 @@ fn chaos_all_7_seeds() {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(200);
     run_seed_batch(Scenario::ChaosAll7, 0x9009_0001, count);
+}
+
+#[test]
+fn parallel_sweep_runs_every_index_once_and_reports_the_lowest_failure() {
+    for (count, threads) in [(0, 4), (1, 4), (3, 4), (1003, 4), (1000, 8), (10, 1)] {
+        let runs: Vec<AtomicU64> = (0..count).map(|_| AtomicU64::new(0)).collect();
+        let failed = lowest_failing_index(count, threads, |i| {
+            runs[i as usize].fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(failed, None);
+        assert!(
+            runs.iter().all(|r| r.load(Ordering::SeqCst) == 1),
+            "count={count} threads={threads}: an index was dropped or repeated"
+        );
+    }
+    // Later indices fail first; the last index fails alone.
+    let failed = lowest_failing_index(1003, 8, |i| {
+        if i == 401 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(i < 401, "index {i}");
+    });
+    assert_eq!(failed, Some(401));
+    assert_eq!(lowest_failing_index(1003, 8, |i| assert_ne!(i, 1002)), Some(1002));
 }
 
 #[test]
