@@ -23,7 +23,7 @@ Experiments fork from a common state, vary declared fields, and compare outcome,
 
 Two physical machines act as one. A Linux host runs disposable virtual computers; a Mac runs Inkling jobs and controls the Linux host one way.
 
-- **Nix and NixOS:** host builds and experiment specs
+- **Nix and NixOS:** pure experiment values, causal dependencies, and reproducible builds
 - **KVM and Cloud Hypervisor:** one VM and kernel per computer
 - **Btrfs:** copy-on-write forks and snapshots
 - **Rust and Verus:** `lab-host`, `lab-guest`, and `lab-collect` binaries, formal proofs in `crates/rules/`, and deterministic simulation in `crates/engine/`
