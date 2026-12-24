@@ -899,10 +899,81 @@ fn collect_safetensors(
     Ok(())
 }
 
+/// SHA-256 for multi-gigabyte weight files. On macOS this calls libSystem's CommonCrypto, which uses
+/// the CPU's SHA instructions; the `sha2` crate does so on aarch64 only with the extra `sha2-asm` crate.
+#[cfg(target_os = "macos")]
+mod bulk_sha256 {
+    /// `CC_SHA256_CTX` from `<CommonCrypto/CommonDigest.h>`: `count[2]`, `hash[8]`, `wbuf[16]`.
+    #[repr(C)]
+    struct Context {
+        count: [u32; 2],
+        hash: [u32; 8],
+        wbuf: [u32; 16],
+    }
+
+    extern "C" {
+        fn CC_SHA256_Init(c: *mut Context) -> libc::c_int;
+        fn CC_SHA256_Update(c: *mut Context, data: *const libc::c_void, len: u32) -> libc::c_int;
+        fn CC_SHA256_Final(md: *mut u8, c: *mut Context) -> libc::c_int;
+    }
+
+    pub struct BulkSha256(Context);
+
+    impl BulkSha256 {
+        pub fn new() -> Self {
+            let mut c = Context { count: [0; 2], hash: [0; 8], wbuf: [0; 16] };
+            // SAFETY: `c` is a live, exclusively borrowed context with the C layout.
+            let ok = unsafe { CC_SHA256_Init(&mut c) };
+            assert_eq!(ok, 1, "CC_SHA256_Init failed");
+            Self(c)
+        }
+
+        pub fn update(&mut self, data: &[u8]) {
+            for part in data.chunks(1 << 30) {
+                // SAFETY: `self.0` was initialized in `new`; `part` is readable for `part.len()`,
+                // which `chunks` bounds below `u32::MAX`.
+                let ok = unsafe {
+                    CC_SHA256_Update(&mut self.0, part.as_ptr().cast(), part.len() as u32)
+                };
+                assert_eq!(ok, 1, "CC_SHA256_Update failed");
+            }
+        }
+
+        pub fn finalize(mut self) -> [u8; 32] {
+            let mut digest = [0u8; 32];
+            // SAFETY: `digest` holds CC_SHA256_DIGEST_LENGTH (32) bytes; the context is consumed.
+            let ok = unsafe { CC_SHA256_Final(digest.as_mut_ptr(), &mut self.0) };
+            assert_eq!(ok, 1, "CC_SHA256_Final failed");
+            digest
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod bulk_sha256 {
+    use sha2::{Digest, Sha256};
+
+    pub struct BulkSha256(Sha256);
+
+    impl BulkSha256 {
+        pub fn new() -> Self {
+            Self(Sha256::new())
+        }
+
+        pub fn update(&mut self, data: &[u8]) {
+            self.0.update(data);
+        }
+
+        pub fn finalize(self) -> [u8; 32] {
+            self.0.finalize().into()
+        }
+    }
+}
+
 fn hash_file_chunked(path: &Path, expected_size: u64, buf: &mut [u8]) -> io::Result<[u8; 32]> {
     assert!(!buf.is_empty(), "hash buffer must be non-empty");
     let mut f = File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = bulk_sha256::BulkSha256::new();
     let mut total = 0u64;
     loop {
         let n = f.read(buf)?;
@@ -920,7 +991,7 @@ fn hash_file_chunked(path: &Path, expected_size: u64, buf: &mut [u8]) -> io::Res
             path.display()
         )));
     }
-    Ok(hasher.finalize().into())
+    Ok(hasher.finalize())
 }
 
 /// Computes deterministic chunked SHA-256 digests over every configured checkpoint whose path is
@@ -2442,6 +2513,31 @@ mod tests {
     fn finish_tar(mut entries: Vec<u8>) -> Vec<u8> {
         entries.extend_from_slice(&[0u8; 1024]);
         entries
+    }
+
+    #[test]
+    fn bulk_sha256_matches_the_sha2_crate_at_every_block_boundary() {
+        // FIPS 180-4 "abc" vector, so agreement with `sha2` can't hide a shared mistake.
+        let mut abc = bulk_sha256::BulkSha256::new();
+        abc.update(b"abc");
+        assert_eq!(
+            encode_hex(&abc.finalize()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        for len in (0..=260).chain([4095, 4096, 4097, 65_535, 99_999]) {
+            for step in [1usize, 7, 63, 64, 65, 4096] {
+                if len > 4097 && step < 63 {
+                    continue;
+                }
+                let mut h = bulk_sha256::BulkSha256::new();
+                for part in data[..len].chunks(step) {
+                    h.update(part);
+                }
+                let expected: [u8; 32] = Sha256::digest(&data[..len]).into();
+                assert_eq!(h.finalize(), expected, "len {len} step {step}");
+            }
+        }
     }
 
     #[test]
