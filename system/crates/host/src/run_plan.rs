@@ -12,7 +12,7 @@
 //! - Charges real conservative measured/reserved cost on completion & failure.
 
 use crate::{
-    computer::{self, ComputerRun, RequestState},
+    computer::{self, ComputerRun, RequestState, RunIndex},
     lab,
 };
 use lab_engine::engine::{
@@ -362,6 +362,7 @@ pub struct SystemdHost {
     last_terminal_failures: BTreeMap<(usize, u64), String>,
     failed_asks: BTreeSet<(usize, String)>,
     saw_no_room: bool,
+    index: RunIndex,
 }
 
 impl SystemdHost {
@@ -378,7 +379,13 @@ impl SystemdHost {
             last_terminal_failures: BTreeMap::new(),
             failed_asks: BTreeSet::new(),
             saw_no_room: false,
+            index: RunIndex::default(),
         }
+    }
+
+    /// Scans every run, reparsing only manifests that changed since this plan's last scan.
+    pub fn list_runs(&mut self) -> io::Result<BTreeMap<String, ComputerRun>> {
+        self.index.scan()
     }
 
     pub fn take_saw_no_room(&mut self) -> bool {
@@ -394,7 +401,7 @@ impl HostAdapter for SystemdHost {
     fn probe_state(&mut self, plan_id: &str) -> io::Result<HostSnapshot> {
         let mut snap = HostSnapshot::default();
         self.last_terminal_failures.clear();
-        let runs = computer::list_runs()?;
+        let runs = self.list_runs()?;
 
         for (node, cid) in self.plan.computer_ids.iter().enumerate() {
             let Some(c) = runs.get(cid) else { continue };
@@ -463,7 +470,10 @@ impl HostAdapter for SystemdHost {
     ) -> io::Result<String> {
         self.known_attempts.insert(node, (attempt, worker_epoch));
         let cid = computer_id(def);
-        let run_name = computer::create_run(Cursor::new(def.to_string().into_bytes()))?;
+        let run_name = computer::create_run_indexed(
+            Cursor::new(def.to_string().into_bytes()),
+            &mut self.index,
+        )?;
         let c = computer::inspect_run(&run_name)?;
 
         // Read-only reuse of an already-completed immutable content-addressed run (even if
@@ -647,7 +657,7 @@ pub fn run_plan(plan_path: &str) -> io::Result<()> {
             .collect();
 
         if !active_nodes.is_empty() {
-            let all_runs = computer::list_runs()?;
+            let all_runs = engine.host_mut().list_runs()?;
             let plan_id = engine.plan().plan_id.clone();
             let mut any_settled = false;
 
@@ -955,7 +965,7 @@ mod tests {
         let c = ComputerRun {
             run: "r0001".to_owned(),
             active: false,
-            definition: def.clone(),
+            definition: def.clone().into(),
             agents: BTreeMap::from([("a".to_owned(), vec![RequestState::Finished])]),
         };
         let limited = detect_rate_limited_pools(&dir.0, "r0001", &c);

@@ -30,10 +30,11 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{OpenOptionsExt, PermissionsExt},
+        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
 };
 
 pub fn state_path(path: &str) -> PathBuf {
@@ -110,7 +111,7 @@ pub enum RequestState {
 pub struct ComputerRun {
     pub run: String,
     pub active: bool,
-    pub definition: Value,
+    pub definition: Arc<Value>,
     pub agents: BTreeMap<String, Vec<RequestState>>,
 }
 
@@ -176,12 +177,36 @@ pub fn inspect_run_with_units(
     run: &str,
     active_units: &BTreeSet<String>,
 ) -> io::Result<ComputerRun> {
-    let dir = state_path("runs").join(run);
-    let mut manifest_bytes = Vec::new();
-    open_regular_nofollow(&dir.join("manifest.json"))?.read_to_end(&mut manifest_bytes)?;
-    let m: Value = serde_json::from_slice(&manifest_bytes)?;
+    inspect_run_in(&state_path("runs"), run, active_units)
+}
+
+fn inspect_run_in(
+    runs_dir: &Path,
+    run: &str,
+    active_units: &BTreeSet<String>,
+) -> io::Result<ComputerRun> {
+    let dir = runs_dir.join(run);
+    let mut manifest = open_regular_nofollow(&dir.join("manifest.json"))?;
+    let definition = Arc::new(read_manifest_definition(&mut manifest)?);
+    Ok(observe_run(&dir, run, definition, active_units))
+}
+
+fn read_manifest_definition(manifest: &mut File) -> io::Result<Value> {
+    let mut bytes = Vec::new();
+    manifest.read_to_end(&mut bytes)?;
+    let mut m: Value = serde_json::from_slice(&bytes)?;
+    Ok(m["definition"].take())
+}
+
+/// Reads everything about a run that can change after its creation. Never cached.
+fn observe_run(
+    dir: &Path,
+    run: &str,
+    definition: Arc<Value>,
+    active_units: &BTreeSet<String>,
+) -> ComputerRun {
     let mut agents = BTreeMap::new();
-    for a in m["definition"]["agents"]
+    for a in definition["agents"]
         .as_object()
         .into_iter()
         .flatten()
@@ -206,34 +231,105 @@ pub fn inspect_run_with_units(
         }
         agents.insert(a.clone(), requests);
     }
-    Ok(ComputerRun {
+    ComputerRun {
         run: run.into(),
         active: active_units.contains(&format!("computer@{run}")),
-        definition: m["definition"].clone(),
+        definition,
         agents,
-    })
+    }
 }
 
-/// Lists every non-discarded computer run, keyed by content-addressed `computer_id`.
-pub fn list_runs() -> io::Result<BTreeMap<String, ComputerRun>> {
-    let mut found = BTreeMap::new();
-    let active_units = list_active_systemd_units()?;
-    for entry in fs::read_dir(state_path("runs"))? {
-        let entry = entry?;
-        if entry.path().join("discarded").exists() {
-            continue;
-        }
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| io_error("not a run"))?;
-        if !is_valid_run_name(&name) {
-            continue;
-        }
-        let c = inspect_run_with_units(&name, &active_units)?;
-        found.insert(computer_id(&c.definition), c);
+/// Identity of an open manifest. Any replacement, rename or in-place write changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ManifestIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl ManifestIdentity {
+    fn of(manifest: &File) -> io::Result<Self> {
+        let m = manifest.metadata()?;
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            size: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        })
     }
-    Ok(found)
+}
+
+struct IndexedManifest {
+    identity: ManifestIdentity,
+    computer_id: String,
+    definition: Arc<Value>,
+}
+
+/// Remembers parsed manifests between scans, because history is long and a manifest is written once.
+///
+/// Holds only what `manifest.json` says. Every scan reopens each manifest with `O_NOFOLLOW` and
+/// reparses it unless its identity is unchanged; discards, requests, exits and units are always read
+/// afresh. Bounded by the runs seen in the last scan.
+#[derive(Default)]
+pub struct RunIndex {
+    manifests: BTreeMap<String, IndexedManifest>,
+}
+
+impl RunIndex {
+    /// Lists every non-discarded computer run, keyed by content-addressed `computer_id`.
+    pub fn scan(&mut self) -> io::Result<BTreeMap<String, ComputerRun>> {
+        self.scan_in(&state_path("runs"), &list_active_systemd_units()?)
+    }
+
+    fn scan_in(
+        &mut self,
+        runs_dir: &Path,
+        active_units: &BTreeSet<String>,
+    ) -> io::Result<BTreeMap<String, ComputerRun>> {
+        let mut found = BTreeMap::new();
+        // Entries move across only when seen again, so runs that are gone are forgotten.
+        let mut known = std::mem::take(&mut self.manifests);
+        for entry in fs::read_dir(runs_dir)? {
+            let entry = entry?;
+            let dir = entry.path();
+            if dir.join("discarded").exists() {
+                continue;
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| io_error("not a run"))?;
+            if !is_valid_run_name(&name) {
+                continue;
+            }
+            let mut file = open_regular_nofollow(&dir.join("manifest.json"))?;
+            // Taken before reading: a write during the read makes the next scan reparse.
+            let identity = ManifestIdentity::of(&file)?;
+            let manifest = match known.remove(&name) {
+                Some(m) if m.identity == identity => m,
+                _ => {
+                    let definition = Arc::new(read_manifest_definition(&mut file)?);
+                    IndexedManifest {
+                        identity,
+                        computer_id: computer_id(&definition),
+                        definition,
+                    }
+                }
+            };
+            let c = observe_run(&dir, &name, Arc::clone(&manifest.definition), active_units);
+            found.insert(manifest.computer_id.clone(), c);
+            self.manifests.insert(name, manifest);
+        }
+        Ok(found)
+    }
+}
+
+/// Lists every non-discarded computer run once, keyed by content-addressed `computer_id`.
+pub fn list_runs() -> io::Result<BTreeMap<String, ComputerRun>> {
+    RunIndex::default().scan()
 }
 
 pub fn slice_memory_max_mb(slice: &str) -> io::Result<u64> {
@@ -250,18 +346,21 @@ pub fn slice_memory_max_mb(slice: &str) -> io::Result<u64> {
     Ok(max >> 20)
 }
 
-/// Returns how many MiB remain unpromised in `slice` across all currently active computers.
-pub fn slice_available_memory_mb(
-    slice: &str,
-    each: impl Fn(&Value) -> u64,
-) -> io::Result<u64> {
-    let max_mb = slice_memory_max_mb(slice)?;
-    let promised: u64 = list_runs()?
-        .values()
-        .filter(|c| c.active)
-        .map(|c| each(&c.definition))
-        .sum();
-    Ok(max_mb.saturating_sub(promised))
+/// MiB promised to the computers that are on, in `lab.slice` and `agents.slice`.
+/// Reads only the active runs, and refuses to guess when one of them has no readable manifest.
+fn promised_memory_mb(runs_dir: &Path, active_units: &BTreeSet<String>) -> io::Result<(u64, u64)> {
+    let (mut vm_mb, mut agents_mb) = (0u64, 0u64);
+    for run in active_units
+        .iter()
+        .filter_map(|u| u.strip_prefix("computer@"))
+        .filter(|run| is_valid_run_name(run))
+    {
+        let c = inspect_run_in(runs_dir, run, active_units)
+            .map_err(|e| io_error(format!("{run} is on but its memory is not known: {e}")))?;
+        vm_mb = vm_mb.saturating_add(vm_memory_budget_mb(&c.definition));
+        agents_mb = agents_mb.saturating_add(agent_cli_memory_budget_mb(&c.definition));
+    }
+    Ok((vm_mb, agents_mb))
 }
 
 /// Aggregates recorded `trace/used-*.json` cgroup usage across every start of a computer.
@@ -553,12 +652,17 @@ fn inherit_conversations_from(old: &Path, new: &Path, d: &Value) -> io::Result<(
 
 /// Creates a computer atomically from its JSON definition; idempotent by content-addressed ID.
 pub fn create_run(input: impl Read) -> io::Result<String> {
+    create_run_indexed(input, &mut RunIndex::default())
+}
+
+/// `create_run` for a caller that scans repeatedly and keeps its `index`.
+pub fn create_run_indexed(input: impl Read, index: &mut RunIndex) -> io::Result<String> {
     let mut given = String::new();
     input.take(MAX_DEFINITION_BYTES).read_to_string(&mut given)?;
     let d: Value = serde_json::from_str(&given)?;
     validate_definition(&d)?;
     let _lock = acquire_lab_lock()?;
-    let known = list_runs()?;
+    let known = index.scan()?;
     if let Some(c) = known.get(&computer_id(&d)) {
         return Ok(c.run.clone());
     }
@@ -738,14 +842,17 @@ fn grant_agents_vsock_access(_run_dir: &Path) -> io::Result<()> {
 /// Starts a computer VM when slice memory budgets permit. Returns `Ok(false)` when full.
 pub fn start_run(run_name: &str) -> io::Result<bool> {
     let _lock = acquire_lab_lock()?;
-    let c = inspect_run(run_name)?;
+    let active_units = list_active_systemd_units()?;
+    let c = inspect_run_with_units(run_name, &active_units)?;
     if c.active {
         return Ok(true);
     }
+    // The lab lock is held, so no other computer can start between this count and our start.
+    let (vm_promised, agents_promised) = promised_memory_mb(&state_path("runs"), &active_units)?;
     if vm_memory_budget_mb(&c.definition)
-        > slice_available_memory_mb("lab.slice", vm_memory_budget_mb)?
+        > slice_memory_max_mb("lab.slice")?.saturating_sub(vm_promised)
         || agent_cli_memory_budget_mb(&c.definition)
-            > slice_available_memory_mb("agents.slice", agent_cli_memory_budget_mb)?
+            > slice_memory_max_mb("agents.slice")?.saturating_sub(agents_promised)
     {
         return Ok(false);
     }
@@ -1009,5 +1116,145 @@ mod tests {
         let link = dir.0.join("console-link");
         symlink(&console, &link).unwrap();
         assert!(read_console_tail(&link, 1024).is_err());
+    }
+
+    /// Writes a run as `create_run` leaves it: one shell agent that was asked once.
+    fn write_run(runs: &Path, run: &str, memory: u64, exit: Option<&str>) {
+        let dir = runs.join(run);
+        fs::create_dir_all(dir.join("conversations/a")).unwrap();
+        fs::create_dir_all(dir.join("trace/a")).unwrap();
+        let definition = json!({
+            "memory": memory,
+            "agents": {"a": {"cli": "claude", "requests": [run]}},
+        });
+        fs::write(dir.join("manifest.json"), json!({"definition": definition}).to_string()).unwrap();
+        fs::write(dir.join("conversations/a/1-prompt.txt"), run).unwrap();
+        if let Some(code) = exit {
+            fs::write(dir.join("trace/a/a-1.exit"), code).unwrap();
+        }
+    }
+
+    fn units(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| (*n).to_owned()).collect()
+    }
+
+    /// What an index that has already scanned says now, by run name; checked against a fresh one.
+    fn rescan(
+        index: &mut RunIndex,
+        runs: &Path,
+        on: &BTreeSet<String>,
+    ) -> BTreeMap<String, ComputerRun> {
+        let by_run = |found: BTreeMap<String, ComputerRun>| -> BTreeMap<String, ComputerRun> {
+            found.into_values().map(|c| (c.run.clone(), c)).collect()
+        };
+        let warm = index.scan_in(runs, on).unwrap();
+        let fresh = RunIndex::default().scan_in(runs, on).unwrap();
+        assert_eq!(format!("{warm:?}"), format!("{fresh:?}"));
+        by_run(warm)
+    }
+
+    #[test]
+    fn run_index_sees_every_change_after_its_first_scan() {
+        let tmp = TempDir::new("index-changes");
+        let runs = &tmp.0;
+        for (run, exit) in [("r0001", Some("0")), ("r0002", None), ("r0003", Some("0"))] {
+            write_run(runs, run, 1, exit);
+        }
+        let mut index = RunIndex::default();
+        let on = units(&["computer@r0002", "agent-r0002-a-1"]);
+        let first = rescan(&mut index, runs, &on);
+        assert!(first["r0002"].active);
+        assert_eq!(first["r0002"].agents["a"], [RequestState::Running]);
+
+        // A unit that went off without leaving an exit code.
+        let off = units(&[]);
+        let now = rescan(&mut index, runs, &off);
+        assert!(!now["r0002"].active);
+        assert_eq!(now["r0002"].agents["a"], [RequestState::Unknown]);
+
+        // An exit file that appeared, then changed.
+        for (code, state) in [("0", RequestState::Finished), ("7", RequestState::Failed(7))] {
+            fs::write(runs.join("r0002/trace/a/a-1.exit"), code).unwrap();
+            assert_eq!(rescan(&mut index, runs, &off)["r0002"].agents["a"], [state]);
+        }
+
+        // A new request.
+        fs::write(runs.join("r0001/conversations/a/2-prompt.txt"), "more").unwrap();
+        assert_eq!(rescan(&mut index, runs, &off)["r0001"].agents["a"].len(), 2);
+
+        // A discarded run, whose manifest is then forgotten.
+        fs::write(runs.join("r0003/discarded"), "").unwrap();
+        assert!(!rescan(&mut index, runs, &off).contains_key("r0003"));
+        assert_eq!(index.manifests.len(), 2);
+
+        // A run that is gone.
+        fs::remove_dir_all(runs.join("r0001")).unwrap();
+        assert_eq!(rescan(&mut index, runs, &off).len(), 1);
+        assert_eq!(index.manifests.len(), 1);
+    }
+
+    #[test]
+    fn run_index_rereads_changed_manifests_and_rejects_symlinks() {
+        let tmp = TempDir::new("index-manifests");
+        let runs = &tmp.0;
+        write_run(runs, "r0001", 1, None);
+        let manifest = runs.join("r0001/manifest.json");
+        let mut index = RunIndex::default();
+        let memory = |index: &mut RunIndex| {
+            rescan(index, runs, &units(&[]))["r0001"].definition["memory"].clone()
+        };
+        assert_eq!(memory(&mut index), 1);
+        let original = fs::metadata(&manifest).unwrap();
+        let edited = |n: u64| {
+            let text = fs::read_to_string(&manifest).unwrap();
+            let old = text.split("\"memory\":").nth(1).unwrap()[..1].to_owned();
+            text.replace(&format!("\"memory\":{old}"), &format!("\"memory\":{n}"))
+        };
+        let restore_mtime = |path: &Path| {
+            let f = OpenOptions::new().write(true).open(path).unwrap();
+            f.set_modified(original.modified().unwrap()).unwrap();
+        };
+
+        // Same inode, same size, same mtime: only ctime tells.
+        fs::write(&manifest, edited(2)).unwrap();
+        restore_mtime(&manifest);
+        let now = fs::metadata(&manifest).unwrap();
+        assert_eq!((now.ino(), now.size()), (original.ino(), original.size()));
+        assert_eq!(now.modified().unwrap(), original.modified().unwrap());
+        assert_eq!(memory(&mut index), 2);
+
+        // Another file renamed over it.
+        let other = runs.join("r0001/other");
+        fs::write(&other, edited(3)).unwrap();
+        restore_mtime(&other);
+        fs::rename(&other, &manifest).unwrap();
+        assert_eq!(memory(&mut index), 3);
+
+        // A symlink to the very file that is remembered.
+        fs::rename(&manifest, &other).unwrap();
+        symlink(&other, &manifest).unwrap();
+        assert!(index.scan_in(runs, &units(&[])).is_err());
+    }
+
+    #[test]
+    fn promised_memory_counts_every_computer_that_is_on() {
+        let tmp = TempDir::new("promised");
+        let runs = &tmp.0;
+        for (run, memory) in [("r0001", 1), ("r0002", 2), ("r0003", 4), ("r0004", 8)] {
+            write_run(runs, run, memory, None);
+        }
+        // Memory is held until the unit is off, whatever is said about the run.
+        fs::write(runs.join("r0002/discarded"), "").unwrap();
+        let on = units(&["computer@r0001", "computer@r0002", "computer@r0003", "agent-r0004-a-1"]);
+        let each = |gb: u64| vm_memory_budget_mb(&json!({"memory": gb}));
+        let cli = agent_cli_memory_budget_mb(&json!({"agents": {"a": {"cli": "claude"}}}));
+        assert_eq!(
+            promised_memory_mb(runs, &on).unwrap(),
+            (each(1) + each(2) + each(4), 3 * cli)
+        );
+        assert_eq!(promised_memory_mb(runs, &units(&[])).unwrap(), (0, 0));
+
+        fs::remove_file(runs.join("r0003/manifest.json")).unwrap();
+        assert!(promised_memory_mb(runs, &on).is_err());
     }
 }
