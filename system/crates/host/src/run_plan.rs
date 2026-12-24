@@ -12,7 +12,7 @@
 //! - Charges real conservative measured/reserved cost on completion & failure.
 
 use crate::{
-    computer::{self, ComputerRun, RequestState, RunIndex},
+    computer::{self, ComputerRun, RunIndex},
     lab,
 };
 use lab_engine::engine::{
@@ -26,7 +26,7 @@ use lab_primitives::{
         create_new_nofollow, exec_checked, fsync_dir, invalid_data_error, io_error,
         open_regular_nofollow, unix_timestamp_ms, write_file_atomic,
     },
-    schema::{agent_cli_memory_budget_mb, computer_id, vm_memory_budget_mb},
+    schema::{agent_cli_memory_budget_mb, computer_id, vm_memory_budget_mb, RequestState},
 };
 use rules::{NodeSpec, NodeState, Pool, PoolCounts};
 use serde_json::{json, Value};

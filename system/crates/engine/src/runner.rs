@@ -5,21 +5,13 @@
 
 use lab_primitives::{
     io::io_error,
-    schema::{computer_id, validate_definition},
+    schema::{computer_id, validate_definition, RequestState},
 };
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
 };
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum RequestState {
-    Running,
-    Finished,
-    Failed(i64),
-    Unknown,
-}
 
 pub struct Planned {
     pub id: String,

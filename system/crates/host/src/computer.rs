@@ -19,7 +19,7 @@ use lab_primitives::{
     schema::{
         agent_cli_memory_budget_mb, build_exclude_file, computer_id, disk_size_bytes,
         format_agent_environment_summary, format_machine_env, format_systemd_limits_conf,
-        validate_definition, validate_exclude_list, vm_memory_budget_mb,
+        validate_definition, validate_exclude_list, vm_memory_budget_mb, RequestState,
     },
     validate::{is_valid_run_name, parse_run_number},
 };
@@ -97,14 +97,6 @@ pub fn acquire_lab_lock() -> io::Result<File> {
         }
         return Err(err);
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum RequestState {
-    Running,
-    Finished,
-    Failed(i64),
-    Unknown,
 }
 
 #[derive(Clone, Debug)]

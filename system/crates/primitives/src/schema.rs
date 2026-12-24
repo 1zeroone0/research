@@ -22,6 +22,17 @@ pub fn computer_id(definition: &Value) -> String {
     encode_hex(&Sha256::digest(definition.to_string().as_bytes())[..8])
 }
 
+/// What is known of one request asked of an agent. The runner sees no more than this, so an
+/// outcome that was cut off is `Unknown` and is never asked again.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum RequestState {
+    Running,
+    Finished,
+    /// Exit status of the agent's CLI, never 0.
+    Failed(i64),
+    Unknown,
+}
+
 /// VM memory budget in MiB (`memory` GiB + `VM_DEVICE_OVERHEAD_MB`).
 pub fn vm_memory_budget_mb(definition: &Value) -> u64 {
     definition["memory"]
