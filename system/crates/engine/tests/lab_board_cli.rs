@@ -137,6 +137,11 @@ fn lab_board_cli_concurrent_processes_watch_retry_get_close_and_verify() {
                 let v = parse_strict_json(std::str::from_utf8(&out).unwrap().trim()).unwrap();
                 assert_eq!(v["ok"], true);
                 assert_eq!(v["key"].as_u64(), Some(k));
+                assert_eq!(v["bytes"].as_u64(), Some(payload.len() as u64));
+                assert_eq!(
+                    v["sha256"].as_str(),
+                    Some(encode_hex(Sha256::digest(&payload).as_slice()).as_str())
+                );
             }));
         }
     }
@@ -153,6 +158,11 @@ fn lab_board_cli_concurrent_processes_watch_retry_get_close_and_verify() {
             let v = parse_strict_json(std::str::from_utf8(&out).unwrap().trim()).unwrap();
             assert_eq!(v["ok"], true);
             assert_eq!(v["key"].as_u64(), Some(1));
+            assert_eq!(v["bytes"].as_u64(), Some(payload.len() as u64));
+            assert_eq!(
+                v["sha256"].as_str(),
+                Some(encode_hex(Sha256::digest(payload).as_slice()).as_str())
+            );
         }));
     }
     for h in handles {
@@ -179,7 +189,7 @@ fn lab_board_cli_concurrent_processes_watch_retry_get_close_and_verify() {
     fs::write(&msg_file, derived_body).unwrap();
     let expected_derived_key = derived_post_key("neon", derived_body);
     let derived_sha = encode_hex(Sha256::digest(derived_body).as_slice());
-    expected_bodies.insert(derived_sha, derived_body.to_vec());
+    expected_bodies.insert(derived_sha.clone(), derived_body.to_vec());
 
     let (rc_d1, out_d1, err_d1) = run_cli(
         &[&dir, "neon", "post", "neon", msg_file.to_str().unwrap()],
@@ -188,6 +198,8 @@ fn lab_board_cli_concurrent_processes_watch_retry_get_close_and_verify() {
     assert_eq!(rc_d1, 0, "derived key post failed: {err_d1}");
     let dv1 = parse_strict_json(std::str::from_utf8(&out_d1).unwrap().trim()).unwrap();
     assert_eq!(dv1["key"].as_u64(), Some(expected_derived_key));
+    assert_eq!(dv1["bytes"].as_u64(), Some(derived_body.len() as u64));
+    assert_eq!(dv1["sha256"].as_str(), Some(derived_sha.as_str()));
 
     let (rc_d2, out_d2, _) = run_cli(
         &[&dir, "neon", "post", "neon", msg_file.to_str().unwrap()],
@@ -196,6 +208,8 @@ fn lab_board_cli_concurrent_processes_watch_retry_get_close_and_verify() {
     assert_eq!(rc_d2, 0);
     let dv2 = parse_strict_json(std::str::from_utf8(&out_d2).unwrap().trim()).unwrap();
     assert_eq!(dv2["key"].as_u64(), Some(expected_derived_key));
+    assert_eq!(dv2["bytes"].as_u64(), Some(derived_body.len() as u64));
+    assert_eq!(dv2["sha256"].as_str(), Some(derived_sha.as_str()));
 
     // 6. Conflicting payload under existing key 1 must fail with `conflict`!
     let (rc_conf, out_conf, _) = run_cli(
@@ -256,6 +270,7 @@ fn lab_board_cli_concurrent_processes_watch_retry_get_close_and_verify() {
     let (rc_r, out_r, err_r) = run_cli(&[&dir, "astra", "read", "--after", "0"], None);
     assert_eq!(rc_r, 0, "read failed: {err_r}");
     let rv = parse_strict_json(std::str::from_utf8(&out_r).unwrap().trim()).unwrap();
+    assert!(rv.get("bytes").is_none(), "read CLI JSON should omit wire frame bytes:0: {rv}");
     let entries = rv["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 9, "expected exactly 9 deduplicated entries: {rv}");
     for (idx, ent) in entries.iter().enumerate() {

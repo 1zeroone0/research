@@ -13,7 +13,7 @@ use lab_primitives::{
         derived_post_key, is_valid_board_name, to_canonical_json, BoardBindings, BoardWireRequest,
         CallResultRecord, TrustDomain,
     },
-    hash::{decode_hex_32, encode_hex},
+    hash::{decode_hex_32, encode_hex, sha256},
     io::{invalid_data_error, io_error},
 };
 use rules::board::{CloseReason, MAX_BODY_BYTES};
@@ -223,11 +223,22 @@ fn run(args: &[String]) -> io::Result<i32> {
             let mut wal = BoardWal::open_local_in_dir(Path::new(dir))?;
             let disp = wal.handle_wire_frame(member, &hdr, &wire_body)?;
             drop(wal); // explicitly release flock before writing stdout
-            io::stdout().write_all(&disp.reply_header)?;
-            io::stdout().flush()?;
             match disp.result {
-                CallResultRecord::Fresh { .. } | CallResultRecord::Retry { .. } => Ok(0),
-                _ => Ok(EXIT_ERROR),
+                CallResultRecord::Fresh { .. } | CallResultRecord::Retry { .. } => {
+                    let out = to_canonical_json(&json!({
+                        "ok": true,
+                        "key": key,
+                        "bytes": declared_bytes,
+                        "sha256": encode_hex(&sha256(&wire_body)),
+                    }))?;
+                    println!("{out}");
+                    Ok(0)
+                }
+                _ => {
+                    io::stdout().write_all(&disp.reply_header)?;
+                    io::stdout().flush()?;
+                    Ok(EXIT_ERROR)
+                }
             }
         }
         [dir, member, "read", ..] => {
@@ -239,11 +250,23 @@ fn run(args: &[String]) -> io::Result<i32> {
             let mut wal = BoardWal::open_local_in_dir(Path::new(dir))?;
             let disp = wal.handle_wire_frame(member, &hdr, b"")?;
             drop(wal);
-            io::stdout().write_all(&disp.reply_header)?;
-            io::stdout().flush()?;
             match disp.result {
-                CallResultRecord::Read { .. } => Ok(0),
-                _ => Ok(EXIT_ERROR),
+                CallResultRecord::Read { .. } => {
+                    let mut out = io::stdout().lock();
+                    if let Some(rest) = disp.reply_header.strip_prefix(b"{\"bytes\":0,") {
+                        out.write_all(b"{")?;
+                        out.write_all(rest)?;
+                    } else {
+                        out.write_all(&disp.reply_header)?;
+                    }
+                    out.flush()?;
+                    Ok(0)
+                }
+                _ => {
+                    io::stdout().write_all(&disp.reply_header)?;
+                    io::stdout().flush()?;
+                    Ok(EXIT_ERROR)
+                }
             }
         }
         [dir, member, "get", idx_s, rest @ ..] => {
