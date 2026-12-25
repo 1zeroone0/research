@@ -19,13 +19,20 @@ def answers(script, questions, *names): # from the Inkling replies of the measur
 def score(f, truth): return {q: (h - l) + 10 * max(l - truth[q], truth[q] - h, 0) for q, (l, h) in f.items()}
 def boot(d, n=20000): d = np.asarray(d, float); r = np.random.default_rng(22); m = d[r.integers(0, len(d), (n, len(d)))].mean(1); return f'{d.mean():+.3f} [{np.quantile(m, .025):+.3f}, {np.quantile(m, .975):+.3f}]'
 status = {c['id']: c for c in json.loads(out(*SSH, LAB + 'status'))}; MEASURED = {status[i]['run'] for i in plan('base-or-post')['computers'] if i in status}
+def own(text, a, shared): # what this agent forecast. Agents also print shortened copies, which are skipped, and in a shared computer each other's
+    fs = {}
+    for path, f in re.findall(r'FORECAST (\S+) (\{[^{}]*\})', text):
+        try: f = json.loads(f)
+        except ValueError: continue
+        if not shared or Path(path).parent == Path('/work')/a: fs[Path(path).name] = f
+    return fs
 def read(p): # [(group, what, run, {agent: {file: forecast}}, {agent: tokens}, how many times it opened a connection)]
     for g, v in sorted(p['names'].items()):
         for what, i in sorted(v.items()):
             if i not in status: print('never ran:', g, what); continue
             run = status[i]['run']; k = kept(run, r'\./trace/[a-z0-9]+\.jsonl', r'\./trace/kernel\.txt', r'\./conversations/[a-z0-9]+/\d+\.jsonl'); fs, ts = {}, {}
             for a, d in p['computers'][i]['agents'].items():
-                text = k.get(f'trace/{a}.jsonl', '').replace('\\"', '"'); fs[a] = {Path(m[1]).name: json.loads(m[2]) for m in re.finditer(r'FORECAST (\S+) (\{.*?\})', text)}
+                text = k.get(f'trace/{a}.jsonl', '').replace('\\"', '"'); fs[a] = own(text, a, len(p['computers'][i]['agents']) > 1)
                 ts[a] = [tokens(k.get(f'conversations/{a}/{n}.jsonl', '')) for n in range(1, len(d['requests']) + 1)]
             yield g, what, run, fs, ts, len(set(re.findall(r' tcp (\S+)', k.get('trace/kernel.txt', ''))))
 def inheritance():
