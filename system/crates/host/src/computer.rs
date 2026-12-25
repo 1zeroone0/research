@@ -224,7 +224,7 @@ pub fn is_run_complete(run: &ComputerRun) -> bool {
 }
 
 /// Typed specification returned by `prepare_agent_request` for `lab ask`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AgentRequestSpec {
     pub cli: String,
     pub model: String,
@@ -232,6 +232,11 @@ pub struct AgentRequestSpec {
     pub continues: bool,
     pub minutes: Option<u64>,
     pub about: String,
+    pub sample: u64,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub seed: Option<u64>,
 }
 
 /// Queries systemd once for every active or reloading `computer@*`, `agent-*` and `share@*` unit.
@@ -811,7 +816,19 @@ fn copy_dir_cow(src: &Path, dst: &Path) -> io::Result<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        exec_checked("cp", ["-a", path_to_str(src)?, path_to_str(dst)?])
+        fs::create_dir(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                copy_dir_cow(&from, &to)?;
+            } else if kind.is_file() {
+                fs::copy(&from, &to)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1478,6 +1495,11 @@ fn prepare_agent_request_in(
         continues,
         minutes: d["minutes"].as_u64(),
         about,
+        sample: d["sample"].as_u64().unwrap_or(1),
+        temperature: a.get("temperature").and_then(Value::as_f64),
+        top_p: a.get("top_p").and_then(Value::as_f64),
+        max_tokens: a.get("max_tokens").and_then(Value::as_u64),
+        seed: a.get("seed").and_then(Value::as_u64),
     })
 }
 
@@ -1799,6 +1821,63 @@ mod tests {
         run.agents.insert("first".to_owned(), vec![RequestState::Finished]);
         let req2 = prepare_agent_request_in(&runs_dir, "r0002", "first", 2, &run, true).unwrap();
         assert!(req2.continues, "n > 1 within the same run must still continue");
+    }
+
+    #[test]
+    fn prepare_agent_request_threads_sample_and_optional_inkling_sampling_fields() {
+        let dir = TempDir::new("sampling-spec");
+        let runs_dir = dir.0.join("runs");
+        fs::create_dir_all(runs_dir.join("r0001/conversations")).unwrap();
+        let def = json!({
+            "processors": 4,
+            "memory": 4,
+            "disk": 20,
+            "minutes": null,
+            "network": "none",
+            "inkling": 0,
+            "inherits": null,
+            "conversation": false,
+            "work": {},
+            "sample": 3,
+            "agents": {
+                "i": {
+                    "cli": "inkling",
+                    "model": "base",
+                    "effort": "none",
+                    "requests": ["solve"],
+                    "temperature": 0.6,
+                    "top_p": 0.95,
+                    "max_tokens": 1024,
+                    "seed": 99
+                },
+                "d": {
+                    "cli": "inkling",
+                    "model": "base",
+                    "effort": "none",
+                    "requests": ["solve"]
+                }
+            }
+        });
+        let run = ComputerRun {
+            run: "r0001".to_owned(),
+            active: true,
+            share_active: true,
+            definition: Arc::new(def),
+            agents: BTreeMap::from([("i".to_owned(), vec![]), ("d".to_owned(), vec![])]),
+        };
+        let sampled = prepare_agent_request_in(&runs_dir, "r0001", "i", 1, &run, true).unwrap();
+        assert_eq!(sampled.sample, 3);
+        assert_eq!(sampled.temperature, Some(0.6));
+        assert_eq!(sampled.top_p, Some(0.95));
+        assert_eq!(sampled.max_tokens, Some(1024));
+        assert_eq!(sampled.seed, Some(99));
+
+        let default = prepare_agent_request_in(&runs_dir, "r0001", "d", 1, &run, true).unwrap();
+        assert_eq!(default.sample, 3);
+        assert_eq!(default.temperature, None);
+        assert_eq!(default.top_p, None);
+        assert_eq!(default.max_tokens, None);
+        assert_eq!(default.seed, None);
     }
 
     #[test]

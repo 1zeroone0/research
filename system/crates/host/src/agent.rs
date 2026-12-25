@@ -14,7 +14,7 @@ use crate::daemons::{invoke_guest_command, sync_guest_work_disk};
 use lab_primitives::{
     constants::{DEFAULT_CORE_BIN, LAB_RUNTIME_ROOT, LAB_STATE_ROOT, MAX_JOB_RESULT_BYTES},
     frame::{job_content_hash, read_frame_bounded, write_frame},
-    hash::encode_hex,
+    hash::{encode_hex, sha256_length_prefixed},
     io::{
         fsync_dir, invalid_data_error, io_error, open_regular_nofollow, write_file_atomic,
         write_file_atomic_with,
@@ -57,7 +57,7 @@ fn exit_status_code(status: ExitStatus) -> i32 {
 }
 
 /// Typed runtime configuration for `lab-host agent`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct AgentConfig {
     pub run: String,
     pub agent_name: String,
@@ -72,6 +72,11 @@ pub struct AgentConfig {
     pub vsock_path: String,
     pub jobs_root: PathBuf,
     pub max_inkling_turns: usize,
+    pub sample: u64,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub seed: Option<u64>,
 }
 
 impl AgentConfig {
@@ -128,6 +133,61 @@ impl AgentConfig {
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(DEFAULT_MAX_INKLING_TURNS)
             .clamp(1, 256);
+        let sample = match env::var("SAMPLE") {
+            Ok(s) if !s.is_empty() => {
+                let parsed = s
+                    .parse::<u64>()
+                    .map_err(|_| io_error(format!("invalid SAMPLE: {s}")))?;
+                if parsed == 0 {
+                    return Err(io_error("SAMPLE must be >= 1"));
+                }
+                parsed
+            }
+            _ => 1,
+        };
+        let temperature = match env::var("INKLING_TEMPERATURE") {
+            Ok(s) if !s.is_empty() => {
+                let parsed = s
+                    .parse::<f64>()
+                    .map_err(|_| io_error(format!("invalid INKLING_TEMPERATURE: {s}")))?;
+                if !parsed.is_finite() || !(0.0..=2.0).contains(&parsed) {
+                    return Err(io_error(format!("INKLING_TEMPERATURE out of range: {s}")));
+                }
+                Some(parsed)
+            }
+            _ => None,
+        };
+        let top_p = match env::var("INKLING_TOP_P") {
+            Ok(s) if !s.is_empty() => {
+                let parsed = s
+                    .parse::<f64>()
+                    .map_err(|_| io_error(format!("invalid INKLING_TOP_P: {s}")))?;
+                if !parsed.is_finite() || !(parsed > 0.0 && parsed <= 1.0) {
+                    return Err(io_error(format!("INKLING_TOP_P out of range: {s}")));
+                }
+                Some(parsed)
+            }
+            _ => None,
+        };
+        let max_tokens = match env::var("INKLING_MAX_TOKENS") {
+            Ok(s) if !s.is_empty() => {
+                let parsed = s
+                    .parse::<u64>()
+                    .map_err(|_| io_error(format!("invalid INKLING_MAX_TOKENS: {s}")))?;
+                if !(1..=16_384).contains(&parsed) {
+                    return Err(io_error(format!("INKLING_MAX_TOKENS out of range: {s}")));
+                }
+                Some(parsed)
+            }
+            _ => None,
+        };
+        let seed = match env::var("INKLING_SEED") {
+            Ok(s) if !s.is_empty() => Some(
+                s.parse::<u64>()
+                    .map_err(|_| io_error(format!("invalid INKLING_SEED: {s}")))?,
+            ),
+            _ => None,
+        };
 
         Ok(Self {
             run,
@@ -143,6 +203,11 @@ impl AgentConfig {
             vsock_path,
             jobs_root,
             max_inkling_turns,
+            sample,
+            temperature,
+            top_p,
+            max_tokens,
+            seed,
         })
     }
 
@@ -691,12 +756,30 @@ pub fn build_agy_args(cfg: &AgentConfig, prompt: &str) -> Vec<String> {
     args
 }
 
+/// Derives a deterministic non-negative seed for stochastic sampling (`temperature > 0`) when
+/// no explicit `seed` was given, varying cleanly across `(sample, agent, request_index, turn)`.
+pub fn derive_inkling_turn_seed(
+    sample: u64,
+    agent: &str,
+    request_index: usize,
+    turn: usize,
+) -> u64 {
+    let digest = sha256_length_prefixed(&[
+        b"inkling-turn-seed-v1",
+        &sample.to_le_bytes(),
+        agent.as_bytes(),
+        &(request_index as u64).to_le_bytes(),
+        &(turn as u64).to_le_bytes(),
+    ]);
+    u64::from_le_bytes(digest[..8].try_into().unwrap()) & 0x7fff_ffff_ffff_ffff
+}
+
 pub fn build_inkling_turn_job(
     cfg: &AgentConfig,
     turn: usize,
     messages: &[Value],
 ) -> io::Result<(String, Value, Vec<u8>)> {
-    let payload = json!({
+    let mut payload = json!({
         "kind": "turn",
         "checkpoint": cfg.model,
         "effort": cfg.effort,
@@ -705,6 +788,23 @@ pub fn build_inkling_turn_job(
         "turn": turn,
         "messages": messages,
     });
+    if let Some(t) = cfg.temperature {
+        payload["temperature"] = json!(t);
+    }
+    if let Some(p) = cfg.top_p {
+        payload["top_p"] = json!(p);
+    }
+    if let Some(m) = cfg.max_tokens {
+        payload["max_tokens"] = json!(m);
+    }
+    let effective_seed = cfg.seed.or_else(|| {
+        cfg.temperature.filter(|&t| t > 0.0).map(|_| {
+            derive_inkling_turn_seed(cfg.sample, &cfg.agent_name, cfg.request_index, turn)
+        })
+    });
+    if let Some(s) = effective_seed {
+        payload["seed"] = json!(s);
+    }
     let body = serde_json::to_vec(&payload)?;
     let head = json!({
         "kind": "turn",
@@ -1006,6 +1106,39 @@ fn parse_inkling_tool_calls(payload: &Value, turn: usize) -> Result<Vec<ParsedTo
     Ok(parsed)
 }
 
+fn normalize_inkling_usage(raw: Option<&Value>) -> (Value, Option<(u64, u64, u64)>) {
+    let Some(obj) = raw.and_then(Value::as_object) else {
+        return (Value::Null, None);
+    };
+    let input = obj
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("prompt_tokens").and_then(Value::as_u64));
+    let output = obj
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("completion_tokens").and_then(Value::as_u64));
+    let cached = obj
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("cached_input_tokens").and_then(Value::as_u64))
+        .unwrap_or(0);
+    if input.is_none() && output.is_none() && cached == 0 {
+        return (Value::Object(obj.clone()), None);
+    }
+    let in_tok = input.unwrap_or(0);
+    let out_tok = output.unwrap_or(0);
+    let mut normalized = obj.clone();
+    normalized.insert("input_tokens".to_owned(), json!(in_tok));
+    normalized.insert("output_tokens".to_owned(), json!(out_tok));
+    normalized.insert("prompt_tokens".to_owned(), json!(in_tok));
+    normalized.insert("completion_tokens".to_owned(), json!(out_tok));
+    if cached > 0 {
+        normalized.insert("cache_read_input_tokens".to_owned(), json!(cached));
+    }
+    (Value::Object(normalized), Some((in_tok, out_tok, cached)))
+}
+
 /// Runs an Inkling agent turn loop over `/srv/lab/jobs/{run}` using `invoke_guest_command`.
 pub fn run_inkling_agent_loop(
     cfg: &AgentConfig,
@@ -1086,6 +1219,14 @@ where
     }
 
     let mut last_text = String::new();
+    let mut total_input_tokens: u64 = 0;
+    let mut total_output_tokens: u64 = 0;
+    let mut total_cached_tokens: u64 = 0;
+    let mut saw_usage = false;
+    let mut total_ms: u64 = 0;
+    let mut saw_ms = false;
+    let mut last_weights_sha256 = Value::Null;
+
     for turn in 1..=cfg.max_inkling_turns {
         let (job_id, head, body) = build_inkling_turn_job(cfg, turn, &messages)?;
         let req_path = jobs_dir.join(format!("{job_id}.request"));
@@ -1101,6 +1242,19 @@ where
         let (reply_head, reply_body) =
             read_frame_bounded(open_regular_nofollow(&reply_path)?, MAX_JOB_RESULT_BYTES)?;
 
+        let turn_ms = reply_head.get("ms").and_then(Value::as_u64);
+        if let Some(ms) = turn_ms {
+            total_ms = total_ms.saturating_add(ms);
+            saw_ms = true;
+        }
+        let header_weights = reply_head
+            .get("weights_sha256")
+            .cloned()
+            .unwrap_or(Value::Null);
+        if !header_weights.is_null() {
+            last_weights_sha256 = header_weights.clone();
+        }
+
         let status = reply_head["status"].as_str().unwrap_or("");
         let exit_code = reply_head.get("exit").and_then(Value::as_i64);
         if !matches!(status, "done" | "ok") || exit_code != Some(0) || reply_body.is_empty() {
@@ -1108,8 +1262,25 @@ where
                 "inkling turn job failed: status={status:?} exit={exit_code:?} body_bytes={}",
                 reply_body.len()
             );
+            let parsed_raw = serde_json::from_slice::<Value>(&reply_body).ok();
+            let raw_output = parsed_raw
+                .as_ref()
+                .and_then(|v| v.get("raw_output"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let (turn_usage, _) =
+                normalize_inkling_usage(parsed_raw.as_ref().and_then(|v| v.get("usage")));
             write_jsonl_event(
-                &json!({"type": "error", "turn": turn, "error": reason}),
+                &json!({
+                    "type": "error",
+                    "turn": turn,
+                    "job_id": job_id,
+                    "weights_sha256": header_weights,
+                    "ms": turn_ms,
+                    "raw_output": raw_output,
+                    "usage": turn_usage,
+                    "error": reason,
+                }),
                 &mut out,
             )?;
             return Ok((1, false, Some(reason)));
@@ -1120,7 +1291,14 @@ where
             Ok(_) => {
                 let reason = "inkling turn reply body is not a JSON object".to_owned();
                 write_jsonl_event(
-                    &json!({"type": "error", "turn": turn, "error": reason}),
+                    &json!({
+                        "type": "error",
+                        "turn": turn,
+                        "job_id": job_id,
+                        "weights_sha256": header_weights,
+                        "ms": turn_ms,
+                        "error": reason,
+                    }),
                     &mut out,
                 )?;
                 return Ok((1, false, Some(reason)));
@@ -1128,17 +1306,57 @@ where
             Err(e) => {
                 let reason = format!("inkling turn reply body invalid JSON: {e}");
                 write_jsonl_event(
-                    &json!({"type": "error", "turn": turn, "error": reason}),
+                    &json!({
+                        "type": "error",
+                        "turn": turn,
+                        "job_id": job_id,
+                        "weights_sha256": header_weights,
+                        "ms": turn_ms,
+                        "error": reason,
+                    }),
                     &mut out,
                 )?;
                 return Ok((1, false, Some(reason)));
             }
         };
 
+        let weights_sha256 = if !header_weights.is_null() {
+            header_weights
+        } else {
+            let from_body = payload
+                .get("weights_sha256")
+                .cloned()
+                .unwrap_or(Value::Null);
+            if !from_body.is_null() {
+                last_weights_sha256 = from_body.clone();
+            }
+            from_body
+        };
+        let raw_output = payload
+            .get("raw_output")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let (usage, usage_counts) = normalize_inkling_usage(payload.get("usage"));
+        if let Some((in_tok, out_tok, cached_tok)) = usage_counts {
+            total_input_tokens = total_input_tokens.saturating_add(in_tok);
+            total_output_tokens = total_output_tokens.saturating_add(out_tok);
+            total_cached_tokens = total_cached_tokens.saturating_add(cached_tok);
+            saw_usage = true;
+        }
+
         if let Some(err_val) = payload.get("error").filter(|v| !v.is_null()) {
             let reason = format!("inkling turn returned error: {err_val}");
             write_jsonl_event(
-                &json!({"type": "error", "turn": turn, "error": reason}),
+                &json!({
+                    "type": "error",
+                    "turn": turn,
+                    "job_id": job_id,
+                    "weights_sha256": weights_sha256,
+                    "ms": turn_ms,
+                    "raw_output": raw_output,
+                    "usage": usage,
+                    "error": reason,
+                }),
                 &mut out,
             )?;
             return Ok((1, false, Some(reason)));
@@ -1155,7 +1373,6 @@ where
             .and_then(Value::as_str)
             .map(str::to_owned);
         let finish_reason = payload.get("finish_reason").and_then(Value::as_str);
-        let usage = payload.get("usage").cloned().unwrap_or(Value::Null);
 
         // Reject ok=false and non-executable finish reasons BEFORE executing any tool calls
         // or accepting terminal stop.
@@ -1178,6 +1395,11 @@ where
                 &json!({
                     "type": "error",
                     "turn": turn,
+                    "job_id": job_id,
+                    "weights_sha256": weights_sha256,
+                    "ms": turn_ms,
+                    "raw_output": raw_output,
+                    "usage": usage,
                     "finish_reason": finish_reason,
                     "error": reason,
                 }),
@@ -1194,7 +1416,16 @@ where
             Ok(calls) => calls,
             Err(reason) => {
                 write_jsonl_event(
-                    &json!({"type": "error", "turn": turn, "error": reason}),
+                    &json!({
+                        "type": "error",
+                        "turn": turn,
+                        "job_id": job_id,
+                        "weights_sha256": weights_sha256,
+                        "ms": turn_ms,
+                        "raw_output": raw_output,
+                        "usage": usage,
+                        "error": reason,
+                    }),
                     &mut out,
                 )?;
                 return Ok((1, false, Some(reason)));
@@ -1219,6 +1450,10 @@ where
                 &json!({
                     "type": "assistant",
                     "turn": turn,
+                    "job_id": job_id,
+                    "weights_sha256": weights_sha256,
+                    "ms": turn_ms,
+                    "raw_output": raw_output,
                     "text": assistant_text,
                     "content": assistant_text,
                     "reasoning_content": reasoning_content,
@@ -1276,6 +1511,10 @@ where
                 &json!({
                     "type": "assistant",
                     "turn": turn,
+                    "job_id": job_id,
+                    "weights_sha256": weights_sha256,
+                    "ms": turn_ms,
+                    "raw_output": raw_output,
                     "text": assistant_text,
                     "content": assistant_text,
                     "reasoning_content": reasoning_content,
@@ -1295,6 +1534,11 @@ where
                         &json!({
                             "type": "error",
                             "turn": turn,
+                            "job_id": job_id,
+                            "weights_sha256": weights_sha256,
+                            "ms": turn_ms,
+                            "raw_output": raw_output,
+                            "usage": usage,
                             "finish_reason": finish_reason,
                             "error": reason,
                         }),
@@ -1302,6 +1546,20 @@ where
                     )?;
                     return Ok((1, false, Some(reason)));
                 }
+                let result_usage = if saw_usage {
+                    let mut u = json!({
+                        "input_tokens": total_input_tokens,
+                        "output_tokens": total_output_tokens,
+                        "prompt_tokens": total_input_tokens,
+                        "completion_tokens": total_output_tokens,
+                    });
+                    if total_cached_tokens > 0 {
+                        u["cache_read_input_tokens"] = json!(total_cached_tokens);
+                    }
+                    u
+                } else {
+                    Value::Null
+                };
                 write_jsonl_event(
                     &json!({
                         "type": "result",
@@ -1309,6 +1567,9 @@ where
                         "finished": true,
                         "finish_reason": finish_reason.unwrap_or("stop"),
                         "text": last_text,
+                        "ms": if saw_ms { json!(total_ms) } else { Value::Null },
+                        "weights_sha256": last_weights_sha256,
+                        "usage": result_usage,
                     }),
                     &mut out,
                 )?;
@@ -1322,6 +1583,11 @@ where
                     &json!({
                         "type": "error",
                         "turn": turn,
+                        "job_id": job_id,
+                        "weights_sha256": weights_sha256,
+                        "ms": turn_ms,
+                        "raw_output": raw_output,
+                        "usage": usage,
                         "finish_reason": finish_reason,
                         "error": reason,
                     }),
@@ -1387,7 +1653,7 @@ pub fn run_agent() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lab_primitives::{hash::sha256_length_prefixed, journal::JournalAdmission};
+    use lab_primitives::journal::JournalAdmission;
     use std::fs::File;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1427,6 +1693,11 @@ mod tests {
             vsock_path: "/run/lab/r0001/vsock".to_owned(),
             jobs_root: PathBuf::from("/srv/lab/jobs"),
             max_inkling_turns: 8,
+            sample: 1,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            seed: None,
         }
     }
 
@@ -1554,12 +1825,14 @@ mod tests {
         fs::create_dir_all(cfg.inkling_history_path().parent().unwrap()).unwrap();
         fs::create_dir_all(cfg.jobs_dir()).unwrap();
 
-        // Turn 1: two tool calls (including empty command `""`) + reasoning_content.
-        // Turn 2: clean finish_reason="stop".
+        // Turn 1: two tool calls (including empty command `""`) + reasoning_content + metadata/usage.
+        // Turn 2: clean finish_reason="stop" + metadata/usage.
         let turn1 = serde_json::to_vec(&json!({
             "content": "running two tools",
             "reasoning_content": "plan: step 1 and step 2",
+            "raw_output": "<|content_thinking|>plan: step 1 and step 2<|end_message|><|content_text|>running two tools<|end_message|>",
             "finish_reason": "tool_calls",
+            "usage": {"prompt_tokens": 120, "completion_tokens": 35},
             "tool_calls": [
                 {"id": "call_a", "type": "function", "function": {"name": "execute", "arguments": {"command": "echo one"}}},
                 {"id": "call_b", "type": "function", "function": {"name": "execute", "arguments": {"command": ""}}}
@@ -1569,16 +1842,19 @@ mod tests {
         let turn2 = serde_json::to_vec(&json!({
             "content": "all done",
             "reasoning_content": "verified both outputs",
+            "raw_output": "<|content_text|>all done<|end_message|><|content_model_end_sampling|>",
             "finish_reason": "stop",
+            "usage": {"prompt_tokens": 210, "completion_tokens": 45},
             "tool_calls": []
         }))
         .unwrap();
 
+        let weights_map = json!({"base": "deadbeef"});
         let worker = spawn_turn_worker(
             cfg.jobs_dir(),
             vec![
-                (json!({"status": "done", "exit": 0}), turn1),
-                (json!({"status": "done", "exit": 0}), turn2),
+                (json!({"status": "done", "exit": 0, "ms": 340, "weights_sha256": weights_map}), turn1),
+                (json!({"status": "done", "exit": 0, "ms": 260, "weights_sha256": weights_map}), turn2),
             ],
         );
 
@@ -1611,6 +1887,30 @@ mod tests {
 
         assert_eq!(outcome, (0, false, None));
         assert_eq!(seen_cmds, vec!["echo one".to_owned(), "".to_owned()]);
+        // Verify JSONL conversation events preserve raw_output, job_id, weights_sha256, ms, and usage!
+        let events: Vec<Value> = String::from_utf8(out_buf)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let assistants: Vec<&Value> = events.iter().filter(|e| e["type"] == "assistant").collect();
+        assert_eq!(assistants.len(), 2);
+        assert!(assistants[0]["job_id"].as_str().is_some_and(|s| s.len() == 16));
+        assert_eq!(assistants[0]["weights_sha256"], weights_map);
+        assert_eq!(assistants[0]["ms"], json!(340));
+        assert!(assistants[0]["raw_output"].as_str().unwrap().contains("running two tools"));
+        assert_eq!(assistants[0]["usage"]["input_tokens"], json!(120));
+        assert_eq!(assistants[0]["usage"]["output_tokens"], json!(35));
+        assert_eq!(assistants[1]["ms"], json!(260));
+        assert!(assistants[1]["raw_output"].as_str().unwrap().contains("all done"));
+        let result_ev = events.last().unwrap();
+        assert_eq!(result_ev["type"], json!("result"));
+        assert_eq!(result_ev["ms"], json!(600));
+        assert_eq!(result_ev["weights_sha256"], weights_map);
+        assert_eq!(result_ev["usage"]["input_tokens"], json!(330));
+        assert_eq!(result_ev["usage"]["output_tokens"], json!(80));
+        assert_eq!(result_ev["usage"]["prompt_tokens"], json!(330));
+        assert_eq!(result_ev["usage"]["completion_tokens"], json!(80));
         // Zero `.guest` markers written by host inkling turns!
         assert!(!fs::read_dir(cfg.jobs_dir())
             .unwrap()
@@ -1824,5 +2124,67 @@ mod tests {
         .unwrap();
         w8.join().unwrap();
         assert_ne!(code, 0);
+    }
+
+    #[test]
+    fn build_inkling_turn_job_preserves_default_determinism_and_threads_sampling_and_seeds() {
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+
+        // Default: omits sampling/seed keys so temperature defaults to deterministic 0.0.
+        let default_cfg = sample_cfg("inkling", false);
+        let (id1, _, body1) = build_inkling_turn_job(&default_cfg, 1, &msgs).unwrap();
+        let p1: Value = serde_json::from_slice(&body1).unwrap();
+        assert!(p1.get("temperature").is_none());
+        assert!(p1.get("top_p").is_none());
+        assert!(p1.get("max_tokens").is_none());
+        assert!(p1.get("seed").is_none());
+
+        // Same default config repeats identically.
+        let (id1_again, _, body1_again) = build_inkling_turn_job(&default_cfg, 1, &msgs).unwrap();
+        assert_eq!(id1, id1_again);
+        assert_eq!(body1, body1_again);
+
+        // Explicit sampling + explicit seed threaded directly.
+        let mut explicit = sample_cfg("inkling", false);
+        explicit.temperature = Some(0.7);
+        explicit.top_p = Some(0.9);
+        explicit.max_tokens = Some(2048);
+        explicit.seed = Some(42);
+        let (_, _, body_exp) = build_inkling_turn_job(&explicit, 1, &msgs).unwrap();
+        let p_exp: Value = serde_json::from_slice(&body_exp).unwrap();
+        assert_eq!(p_exp["temperature"], json!(0.7));
+        assert_eq!(p_exp["top_p"], json!(0.9));
+        assert_eq!(p_exp["max_tokens"], json!(2048));
+        assert_eq!(p_exp["seed"], json!(42));
+
+        // temperature > 0.0 without explicit seed derives deterministic per-sample/request/turn seed!
+        let mut sample1 = sample_cfg("inkling", false);
+        sample1.sample = 1;
+        sample1.temperature = Some(0.8);
+        let mut sample2 = sample1.clone();
+        sample2.sample = 2;
+
+        let (id_s1, _, body_s1) = build_inkling_turn_job(&sample1, 1, &msgs).unwrap();
+        let (id_s1_rep, _, body_s1_rep) = build_inkling_turn_job(&sample1, 1, &msgs).unwrap();
+        let (id_s2, _, body_s2) = build_inkling_turn_job(&sample2, 1, &msgs).unwrap();
+        let (_, _, body_s1_t2) = build_inkling_turn_job(&sample1, 2, &msgs).unwrap();
+
+        let p_s1: Value = serde_json::from_slice(&body_s1).unwrap();
+        let p_s2: Value = serde_json::from_slice(&body_s2).unwrap();
+        let p_s1_t2: Value = serde_json::from_slice(&body_s1_t2).unwrap();
+        assert_eq!(id_s1, id_s1_rep);
+        assert_eq!(body_s1, body_s1_rep);
+        assert!(p_s1["seed"].as_u64().is_some());
+        assert_ne!(p_s1["seed"], p_s2["seed"], "different samples must derive distinct seeds");
+        assert_ne!(p_s1["seed"], p_s1_t2["seed"], "different turns must derive distinct seeds");
+        assert_ne!(id_s1, id_s2, "different samples must hash to distinct job IDs");
+
+        // temperature == 0.0 without explicit seed omits seed (greedy determinism).
+        let mut greedy = sample_cfg("inkling", false);
+        greedy.temperature = Some(0.0);
+        let (_, _, body_greedy) = build_inkling_turn_job(&greedy, 1, &msgs).unwrap();
+        let p_greedy: Value = serde_json::from_slice(&body_greedy).unwrap();
+        assert_eq!(p_greedy["temperature"], json!(0.0));
+        assert!(p_greedy.get("seed").is_none());
     }
 }

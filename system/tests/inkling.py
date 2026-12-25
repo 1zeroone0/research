@@ -108,9 +108,19 @@ if len(sys.argv) == 1: # the test
             assert resp_empty["ok"] is False and resp_empty["done"] is False
             assert resp_empty["finish_reason"] == "empty_response", f"unexpected empty response: {resp_empty}"
 
-        # Non-empty terminal text produces finish_reason="stop", ok=True, done=True.
+        # Non-empty terminal text produces finish_reason="stop", ok=True, done=True, and standard usage keys.
         resp_stop = ns["build_turn_response"]("<|content_text|>Final answer.<|end_message|><|content_model_end_sampling|>", 10, 5, 4096)
         assert resp_stop["ok"] is True and resp_stop["done"] is True and resp_stop["finish_reason"] == "stop"
+        assert resp_stop["usage"] == {"input_tokens": 10, "output_tokens": 5, "prompt_tokens": 10, "completion_tokens": 5}, resp_stop["usage"]
+
+        # parse_generation_params defaults to deterministic temperature=0.0 and threads explicit sampling/seed.
+        assert ns["parse_generation_params"]({}) == {"seed": None, "max_tokens": 4096, "temperature": 0.0, "top_p": 1.0}
+        assert ns["parse_generation_params"]({"temperature": 0.7, "top_p": 0.9, "max_tokens": 512, "seed": 42}) == {
+            "seed": 42, "max_tokens": 512, "temperature": 0.7, "top_p": 0.9
+        }
+        assert ns["parse_generation_params"]({"temperature": None, "top_p": None, "max_tokens": None, "seed": None}) == {
+            "seed": None, "max_tokens": 4096, "temperature": 0.0, "top_p": 1.0
+        }
 
         # Truncated / malformed tool-call JSON must not crash; emits ok=False + malformed_tool_call + parse_error.
         for bad_raw in (

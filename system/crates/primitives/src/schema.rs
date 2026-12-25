@@ -175,16 +175,51 @@ fn validate_agent(name: &str, agent: &Value) -> io::Result<()> {
     let fields = agent
         .as_object()
         .ok_or_else(|| io_error("an agent is a set of fields"))?;
-    if fields.len() != 4
-        || ["cli", "effort", "model", "requests"]
-            .iter()
-            .any(|f| !fields.contains_key(*f))
+    const REQUIRED: [&str; 4] = ["cli", "effort", "model", "requests"];
+    const OPTIONAL: [&str; 4] = ["temperature", "top_p", "max_tokens", "seed"];
+    if REQUIRED.iter().any(|f| !fields.contains_key(*f))
+        || fields
+            .keys()
+            .any(|k| !REQUIRED.contains(&k.as_str()) && !OPTIONAL.contains(&k.as_str()))
     {
         return wrong("it has a cli, a model, an effort and requests");
     }
     let Some(cli) = agent["cli"].as_str().filter(|c| SUPPORTED_CLIS.contains(c)) else {
         return wrong("no such CLI");
     };
+    let has_sampling_fields = OPTIONAL.iter().any(|f| fields.contains_key(*f));
+    if has_sampling_fields && cli != "inkling" {
+        return wrong("temperature, top_p, max_tokens and seed are only supported for cli=inkling");
+    }
+    if let Some(temp) = fields.get("temperature") {
+        let valid = temp
+            .as_f64()
+            .is_some_and(|t| t.is_finite() && (0.0..=2.0).contains(&t));
+        if !valid {
+            return wrong("temperature must be a finite number from 0 to 2");
+        }
+    }
+    if let Some(top_p) = fields.get("top_p") {
+        let valid = top_p
+            .as_f64()
+            .is_some_and(|p| p.is_finite() && p > 0.0 && p <= 1.0);
+        if !valid {
+            return wrong("top_p must be a finite number in (0, 1]");
+        }
+    }
+    if let Some(max_tokens) = fields.get("max_tokens") {
+        let valid = max_tokens
+            .as_u64()
+            .is_some_and(|n| (1..=16_384).contains(&n));
+        if !valid {
+            return wrong("max_tokens must be an integer from 1 to 16384");
+        }
+    }
+    if let Some(seed) = fields.get("seed") {
+        if seed.as_u64().is_none() {
+            return wrong("seed must be a non-negative integer");
+        }
+    }
     let Some(model) = agent["model"].as_str() else {
         return wrong("model is not a name");
     };
@@ -528,6 +563,75 @@ mod tests {
             "folder": "left_1-a"
         });
         assert!(validate_definition(&dash_folder).is_ok());
+    }
+
+    #[test]
+    fn validate_definition_checks_optional_inkling_sampling_and_seed_fields() {
+        let mut base_d = valid_def();
+        base_d["agents"] = json!({
+            "i": { "cli": "inkling", "model": "base", "effort": "none", "requests": ["hi"] }
+        });
+        validate_definition(&base_d).unwrap();
+        let default_id = computer_id(&base_d);
+
+        // Optional sampling & seed fields accepted for cli=inkling and alter computer_id.
+        let mut sampled = base_d.clone();
+        sampled["agents"]["i"]["temperature"] = json!(0.7);
+        sampled["agents"]["i"]["top_p"] = json!(0.9);
+        sampled["agents"]["i"]["max_tokens"] = json!(2048);
+        sampled["agents"]["i"]["seed"] = json!(42);
+        validate_definition(&sampled).unwrap();
+        assert_ne!(computer_id(&sampled), default_id);
+
+        // Boundary values accepted (temperature=0, 2.0, top_p=1.0, max_tokens=1, 16384, seed=0).
+        let mut edge = base_d.clone();
+        edge["agents"]["i"]["temperature"] = json!(0);
+        edge["agents"]["i"]["top_p"] = json!(1.0);
+        edge["agents"]["i"]["max_tokens"] = json!(16_384);
+        edge["agents"]["i"]["seed"] = json!(0);
+        validate_definition(&edge).unwrap();
+
+        // Out-of-range or wrong-type optional fields rejected.
+        for (field, bad_val) in [
+            ("temperature", json!(-0.1)),
+            ("temperature", json!(2.5)),
+            ("temperature", json!(null)),
+            ("temperature", json!("0.5")),
+            ("top_p", json!(0.0)),
+            ("top_p", json!(-0.5)),
+            ("top_p", json!(1.1)),
+            ("max_tokens", json!(0)),
+            ("max_tokens", json!(16_385)),
+            ("max_tokens", json!(100.5)),
+            ("seed", json!(-1)),
+            ("seed", json!(1.5)),
+            ("seed", json!("42")),
+            ("unknown_knob", json!(1)),
+        ] {
+            let mut bad = base_d.clone();
+            bad["agents"]["i"][field] = bad_val.clone();
+            assert!(
+                validate_definition(&bad).is_err(),
+                "expected rejection for {field}={bad_val}"
+            );
+        }
+
+        // Sampling/seed fields on non-inkling CLIs are rejected (never silently ignored).
+        for (cli, model, effort) in [
+            ("shell", "none", "none"),
+            ("claude", "claude-opus-5-6", "high"),
+            ("codex", "gpt-6.3-astra", "high"),
+            ("agy", "gemini", "high"),
+        ] {
+            let mut bad = valid_def();
+            bad["agents"] = json!({
+                "a": { "cli": cli, "model": model, "effort": effort, "requests": ["hi"], "temperature": 0.7 }
+            });
+            assert!(
+                validate_definition(&bad).is_err(),
+                "expected sampling fields rejected for cli={cli}"
+            );
+        }
     }
 
     #[test]

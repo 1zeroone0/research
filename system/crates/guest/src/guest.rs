@@ -288,6 +288,19 @@ fn is_safe_cli_path(p: &str) -> bool {
     !p.is_empty() && p.len() <= 4096 && !p.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
+fn is_valid_model_spec(which: &str) -> bool {
+    if which == "both" {
+        return true;
+    }
+    if let Some(pair_rest) = which.strip_prefix("pair:") {
+        let Some((a, b)) = pair_rest.split_once(':') else {
+            return false;
+        };
+        return !b.contains(':') && is_valid_checkpoint_name(a) && is_valid_checkpoint_name(b);
+    }
+    is_valid_checkpoint_name(which)
+}
+
 /// Parses and validates `model [--again N] INPUT_DIR OUTPUT_DIR MODEL SCRIPT [ARGS...]`.
 pub(crate) fn parse_model_cli_args(args: &[String]) -> io::Result<ModelCliArgs<'_>> {
     let (again, rest_args) = match args {
@@ -299,8 +312,8 @@ pub(crate) fn parse_model_cli_args(args: &[String]) -> io::Result<ModelCliArgs<'
     let [dir, out, which, script, rest @ ..] = rest_args else {
         return Err(io_error(
             "usage: model [--again N] INPUT_DIR OUTPUT_DIR MODEL SCRIPT [ARGS...]\n\
-Runs SCRIPT from INPUT_DIR on the Mac. MODEL is a configured checkpoint name (e.g. base, post, both, or any checkpoint configured on the collector). \
-The script reads its files from $IN, weights from $WEIGHTS, and writes up to 4 MB to $OUT. For both, $WEIGHTS is Base and $OTHER is Post.\n\
+Runs SCRIPT from INPUT_DIR on the Mac. MODEL is a configured checkpoint name (e.g. base, post, both, pair:<ckptA>:<ckptB>, or any checkpoint configured on the collector). \
+The script reads its files from $IN, weights from $WEIGHTS, and writes up to 4 MB to $OUT. For both, $WEIGHTS is Base and $OTHER is Post; for pair:<ckptA>:<ckptB>, $WEIGHTS is <ckptA> and $OTHER is <ckptB>.\n\
 The same input returns the same result. Use --again N to compute it once more.",
         ));
     };
@@ -310,7 +323,7 @@ The same input returns the same result. Use --again N to compute it once more.",
     if !is_safe_cli_path(out) {
         return Err(io_error("invalid output directory path"));
     }
-    if which.is_empty() || (which != "both" && !is_valid_checkpoint_name(which)) {
+    if !is_valid_model_spec(which) {
         return Err(io_error(format!("invalid model checkpoint name: {which}")));
     }
     let clean_script = script.strip_prefix("./").unwrap_or(script);
@@ -1520,9 +1533,48 @@ mod tests {
         assert_eq!(parsed2.which, "both");
         assert_eq!(parsed2.script, "sub/job.py");
 
-        // Reject invalid checkpoint or path-traversing script.
-        let bad_ckpt: Vec<String> = ["in", "out", "none", "s.py"].into_iter().map(String::from).collect();
-        assert!(parse_model_cli_args(&bad_ckpt).is_err());
+        // Valid pair:<ckptA>:<ckptB> forms accepted.
+        for valid_pair in [
+            "pair:base:post",
+            "pair:exp01-step500:base",
+            "pair:run_1.v2:run_2.v3",
+            "pair:base:base",
+        ] {
+            let pair_args: Vec<String> = ["in", "out", valid_pair, "cmp.py"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let parsed_pair = parse_model_cli_args(&pair_args).unwrap();
+            assert_eq!(parsed_pair.which, valid_pair);
+            assert_eq!(parsed_pair.script, "cmp.py");
+        }
+
+        // Reject invalid checkpoint, malformed/traversing pair:, or path-traversing script.
+        for bad_model in [
+            "none",
+            "pair:",
+            "pair:base",
+            "pair:base:",
+            "pair::post",
+            "pair:base:post:extra",
+            "pair:base:../evil",
+            "pair:../evil:post",
+            "pair:base:none",
+            "pair:base:both",
+            "pair:Upper:post",
+            "pair:-flag:post",
+            "pair:a..b:post",
+            "pair:a/b:post",
+        ] {
+            let bad_ckpt: Vec<String> = ["in", "out", bad_model, "s.py"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert!(
+                parse_model_cli_args(&bad_ckpt).is_err(),
+                "expected rejection for model={bad_model:?}"
+            );
+        }
 
         let bad_script: Vec<String> = ["in", "out", "base", "../evil.py"].into_iter().map(String::from).collect();
         assert!(parse_model_cli_args(&bad_script).is_err());

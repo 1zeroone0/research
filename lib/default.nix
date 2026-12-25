@@ -22,15 +22,18 @@ let
     model = "none"; effort = "none";   # every other CLI has to name its model (and effort, or "none" for inkling), so a run can't change with a CLI's own default
     requests = [ ];         # given one at a time, each after the last has finished
   };
-  mergeCheckedAttrs = entityLabel: defaults: overrides:
-    let unknownKeys = filter (field: !(defaults ? ${field})) (attrNames overrides);
+  optionalAgentFields = {
+    temperature = null; top_p = null; max_tokens = null; seed = null;   # optional inkling sampling/seed parameters; omitted when unspecified so default computer IDs stay unchanged
+  };
+  mergeCheckedAttrs = entityLabel: defaults: optional: overrides:
+    let unknownKeys = filter (field: !(defaults ? ${field} || optional ? ${field})) (attrNames overrides);
     in if unknownKeys == [ ] then defaults // overrides else throw "${entityLabel} has no '${head unknownKeys}'";
 in rec {
   id = value: builtins.substring 0 16 (builtins.hashString "sha256" (builtins.toJSON value));
 
   computer = overrides:
-    let merged = mergeCheckedAttrs "a computer" defaultComputer overrides;
-    in merged // { agents = mapAttrs (_: mergeCheckedAttrs "an agent" defaultAgent) merged.agents; };
+    let merged = mergeCheckedAttrs "a computer" defaultComputer { } overrides;
+    in merged // { agents = mapAttrs (_: mergeCheckedAttrs "an agent" defaultAgent optionalAgentFields) merged.agents; };
 
   # The state of a computer once it has run. Named by the computer, not by the result.
   state = baseComputer: folder: { computer = id baseComputer; inherit folder; };

@@ -621,6 +621,21 @@ pub fn build_agent_systemd_args(p: &AgentUnitParams<'_>) -> Vec<String> {
         format!("--setenv=EFFORT={}", p.spec.effort),
         format!("--setenv=CONTINUE={continues}"),
         format!("--setenv=ABOUT={}", p.spec.about),
+        format!("--setenv=SAMPLE={}", p.spec.sample),
+    ]);
+    if let Some(t) = p.spec.temperature {
+        args.push(format!("--setenv=INKLING_TEMPERATURE={t}"));
+    }
+    if let Some(tp) = p.spec.top_p {
+        args.push(format!("--setenv=INKLING_TOP_P={tp}"));
+    }
+    if let Some(mt) = p.spec.max_tokens {
+        args.push(format!("--setenv=INKLING_MAX_TOKENS={mt}"));
+    }
+    if let Some(seed) = p.spec.seed {
+        args.push(format!("--setenv=INKLING_SEED={seed}"));
+    }
+    args.extend([
         "--setenv=DISABLE_AUTOUPDATER=1".to_owned(),
         "--setenv=MCP_TOOL_TIMEOUT=3700000".to_owned(),
         "--".to_owned(),
@@ -1741,6 +1756,11 @@ mod tests {
             continues,
             minutes,
             about: "It has 4 processors. There is no internet.".to_owned(),
+            sample: 1,
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            seed: None,
         }
     }
 
@@ -1815,7 +1835,7 @@ mod tests {
         assert!(sh_args.contains(&"--property=PrivateNetwork=yes".to_owned()));
         assert!(sh_args.contains(&"--property=RestrictAddressFamilies=AF_UNIX".to_owned()));
 
-        let inkling_spec = test_spec("inkling", false, None);
+        let mut inkling_spec = test_spec("inkling", false, None);
         let ink_args = build_agent_systemd_args(&AgentUnitParams {
             run: "r0007",
             agent: "i",
@@ -1829,6 +1849,29 @@ mod tests {
         assert!(ink_args.contains(&"--property=PrivateNetwork=yes".to_owned()));
         assert!(ink_args.contains(&"--property=BindPaths=/srv/lab/jobs/r0007:/srv/lab/jobs/r0007".to_owned()));
         assert!(ink_args.contains(&"--property=BindPaths=/srv/lab/runs/r0007/conversations/i/native/inkling:/srv/lab/runs/r0007/conversations/i/native/inkling".to_owned()));
+        assert!(ink_args.contains(&"--setenv=SAMPLE=1".to_owned()));
+        assert!(!ink_args.iter().any(|a| a.starts_with("--setenv=INKLING_TEMPERATURE=")));
+
+        inkling_spec.sample = 4;
+        inkling_spec.temperature = Some(0.7);
+        inkling_spec.top_p = Some(0.9);
+        inkling_spec.max_tokens = Some(2048);
+        inkling_spec.seed = Some(42);
+        let sampled_args = build_agent_systemd_args(&AgentUnitParams {
+            run: "r0007",
+            agent: "i",
+            n: 1,
+            spec: &inkling_spec,
+            identity: cli_identity("inkling").unwrap(),
+            numeric_uid: 990,
+            core_bin: DEFAULT_CORE_BIN,
+            resolv_path: DEFAULT_RESOLV_CONF,
+        });
+        assert!(sampled_args.contains(&"--setenv=SAMPLE=4".to_owned()));
+        assert!(sampled_args.contains(&"--setenv=INKLING_TEMPERATURE=0.7".to_owned()));
+        assert!(sampled_args.contains(&"--setenv=INKLING_TOP_P=0.9".to_owned()));
+        assert!(sampled_args.contains(&"--setenv=INKLING_MAX_TOKENS=2048".to_owned()));
+        assert!(sampled_args.contains(&"--setenv=INKLING_SEED=42".to_owned()));
     }
 
     #[test]

@@ -1647,6 +1647,8 @@ def build_turn_response(
         "finish_reason": finish_reason,
         "raw_output": raw_text,
         "usage": {
+            "input_tokens": prompt_tokens,
+            "output_tokens": completion_tokens,
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
         },
@@ -1660,16 +1662,34 @@ def build_turn_response(
     return resp
 
 
+def parse_generation_params(req: dict):
+    raw_seed = req.get("seed")
+    seed = None if raw_seed is None else int(raw_seed)
+    raw_max = req.get("max_tokens")
+    max_tokens = max(1, min(int(4096 if raw_max is None else raw_max), 16384))
+    raw_temp = req.get("temperature")
+    temperature = float(0.0 if raw_temp is None else raw_temp)
+    raw_top_p = req.get("top_p")
+    top_p = float(1.0 if raw_top_p is None else raw_top_p)
+    return {
+        "seed": seed,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "top_p": top_p,
+    }
+
+
 def generate_turn(weights_dir: str, req: dict):
     import mlx.core as mx
 
-    seed = req.get("seed")
+    params = parse_generation_params(req)
+    seed = params["seed"]
     if seed is not None:
-        mx.random.seed(int(seed))
+        mx.random.seed(seed)
 
-    max_tokens = max(1, min(int(req.get("max_tokens", 4096)), 16384))
-    temperature = float(req.get("temperature", 0.0))
-    top_p = float(req.get("top_p", 1.0))
+    max_tokens = params["max_tokens"]
+    temperature = params["temperature"]
+    top_p = params["top_p"]
 
     raw_text = None
     prompt_tokens = 0
@@ -3510,6 +3530,13 @@ mod tests {
             "content": "all done",
             "done": true,
             "finish_reason": "stop",
+            "raw_output": "<|content_text|>all done<|end_message|><|content_model_end_sampling|>",
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 4,
+                "prompt_tokens": 12,
+                "completion_tokens": 4,
+            },
             "tool_calls": [],
         });
         fs::write(&resp_path, ok_resp.to_string()).unwrap();
@@ -3524,6 +3551,12 @@ mod tests {
         );
         assert_eq!(h["status"], json!("done"));
         assert_eq!(h["exit"], json!(0));
-        assert_eq!(serde_json::from_slice::<Value>(&b).unwrap(), ok_resp);
+        assert_eq!(h["ms"], json!(12));
+        let parsed_ok: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(parsed_ok, ok_resp);
+        assert_eq!(parsed_ok["usage"]["input_tokens"], json!(12));
+        assert_eq!(parsed_ok["usage"]["output_tokens"], json!(4));
+        assert!(INKLING_TURN_DRIVER_PY.contains("def parse_generation_params"));
+        assert!(INKLING_TURN_DRIVER_PY.contains("\"input_tokens\": prompt_tokens"));
     }
 }
