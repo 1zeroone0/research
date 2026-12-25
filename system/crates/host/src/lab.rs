@@ -4,6 +4,7 @@
 use crate::{
     computer::{self, AgentRequestSpec},
     daemons::copy_quiesced_run,
+    run_plan::is_owned_by_other_plan,
 };
 use lab_engine::engine::persist_plan_json;
 use lab_primitives::{
@@ -819,6 +820,12 @@ pub fn record_cgroup_usage(run: &str) -> io::Result<()> {
     write_file_atomic(&path, payload.as_bytes())
 }
 
+/// Whether a computer was started and not stopped since: `start_run` makes `/run/lab/{run}` before
+/// any of its units is on, and `stop_run` removes it after all of them are off.
+pub fn has_runtime_dir(run: &str) -> bool {
+    Path::new(LAB_RUNTIME_ROOT).join(run).exists()
+}
+
 pub fn stop_run(run: &str) -> io::Result<()> {
     require_run_exists(run)?;
     let _ = record_cgroup_usage(run);
@@ -899,14 +906,15 @@ fn cmd_cancel(plan: &str) -> io::Result<()> {
     let Some(computers) = plan_val["computers"].as_object() else {
         return Ok(());
     };
-    let all = computer::list_runs()?;
-    let active_runs: Vec<String> = all
-        .into_iter()
-        .filter(|(id, c)| c.active && computers.contains_key(id))
-        .map(|(_, c)| c.run)
-        .collect();
-    for r in active_runs {
-        stop_run(&r)?;
+    for (id, c) in computer::list_runs()? {
+        // A computer whose start was cut off isn't active yet, but systemd may still be starting it.
+        let is_started = c.active || has_runtime_dir(&c.run);
+        if computers.contains_key(&id)
+            && is_started
+            && !is_owned_by_other_plan(Path::new(LAB_STATE_ROOT), &c.run, plan)?
+        {
+            stop_run(&c.run)?;
+        }
     }
     Ok(())
 }
@@ -1073,11 +1081,15 @@ pub fn launch_agent_request(run: &str, agent: &str, n: usize) -> io::Result<()> 
 
 fn cmd_ask(run: &str, agent: &str, n_str: &str) -> io::Result<()> {
     let n = parse_request_index(n_str).ok_or_else(|| io_error("not a request"))?;
+    require_run_exists(run)?;
+    computer::wait_while_starting(run)?;
     launch_agent_request(run, agent, n)
 }
 
 fn cmd_discard(run: &str) -> io::Result<()> {
     require_run_exists(run)?;
+    // Or a plan could start it between its stop and the marker, after which nobody looks at it.
+    let _lock = computer::acquire_lab_lock()?;
     stop_run(run)?;
     let run_dir = Path::new(LAB_STATE_ROOT).join("runs").join(run);
     let marker = run_dir.join("discarded");
@@ -1089,6 +1101,17 @@ fn cmd_discard(run: &str) -> io::Result<()> {
         .open(&marker)?;
     f.sync_all()?;
     fsync_dir(&run_dir)
+}
+
+/// Copies a run, held still if it is on. Caller holds the lab lock, so it can't be started meanwhile,
+/// but it may still be booting: then its disk is in use before its guest can hold it.
+fn copy_run(run: &str, to: &str) -> io::Result<()> {
+    computer::wait_while_starting(run)?;
+    copy_quiesced_run(
+        &format!("{LAB_RUNTIME_ROOT}/{run}/vsock"),
+        &format!("{LAB_STATE_ROOT}/runs/{run}"),
+        to,
+    )
 }
 
 fn cmd_snapshot(run: &str) -> io::Result<()> {
@@ -1109,9 +1132,7 @@ fn cmd_snapshot(run: &str) -> io::Result<()> {
     let tmp_dir = snaps_dir.join(format!(".{snap_name}.tmp.{}.{seq}", std::process::id()));
     let mut guard = RemoveDirGuard::new(tmp_dir.clone());
 
-    let sock = format!("{LAB_RUNTIME_ROOT}/{run}/vsock");
-    let from = format!("{LAB_STATE_ROOT}/runs/{run}");
-    copy_quiesced_run(&sock, &from, path_to_str(&tmp_dir)?)?;
+    copy_run(run, path_to_str(&tmp_dir)?)?;
     fsync_dir(&tmp_dir)?;
     fs::rename(&tmp_dir, snaps_dir.join(&snap_name))?;
     guard.disarm();
@@ -1178,12 +1199,10 @@ fn cmd_archive(run: &str) -> io::Result<()> {
         .join("snapshots")
         .join(format!(".{run}.archive.{}.{seq}", std::process::id()));
     let _guard = RemoveDirGuard::new(tmp.clone());
-    let sock = format!("{LAB_RUNTIME_ROOT}/{run}/vsock");
-    let from = format!("{LAB_STATE_ROOT}/runs/{run}");
     let to = path_to_str(&tmp)?;
     {
         let _lock = computer::acquire_lab_lock()?;
-        copy_quiesced_run(&sock, &from, to)?;
+        copy_run(run, to)?;
     }
     let status = Command::new("tar")
         .args(["-C", to, "--sparse", "--zstd", "-cf", "-", "."])
@@ -1578,7 +1597,7 @@ fn cmd_machine() -> io::Result<()> {
             "trace@*",
             "share@*",
             "plan@*",
-            "make.service",
+            "make@*",
         ])
         .output()?;
     if !out.status.success() {

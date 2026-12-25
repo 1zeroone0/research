@@ -53,6 +53,12 @@ if len(sys.argv) == 1: # the test
             plans[0]["computers"] = ["c1", "c2"]
             out2 = mod.facts()
             assert out2["experiments"][0]["limit"] == 1700000600.0, f"unexpected limit: {out2['experiments'][0]['limit']}"
+            # A computer that is off and was asked nothing is starting while its plan is on, and ended early after that.
+            computers[1]["active"] = False
+            seen = lambda: (lambda f: (f["experiments"][0]["agents"][1]["place"], [n for n in f["needs"] if "r0002" in n]))(mod.facts())
+            assert seen() == ("starting", []), seen()
+            plans[0]["on"] = "inactive"
+            assert seen() == ("ended early", ["r0002 inkling: ended early"]), seen()
         finally:
             mod.look, mod.jobs, mod.used, mod.call = orig_look, orig_jobs, orig_used, orig_call
 

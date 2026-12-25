@@ -6,6 +6,11 @@
 //! - Inherited `conversations/` trees reject any symlink before copying and before moving `native/`.
 //! - Per-agent trace files live under isolated `runs/{run}/trace/{agent}/` subdirectories.
 //! - `/srv/lab/next` fails closed on corrupt contents instead of resetting run IDs to 1.
+//! - Several computers are made and booted at once. Of a launch, the lab lock covers only what
+//!   computers share: run IDs, one run per computer ID, a parent's disk while it is copied, and the
+//!   promise of memory. It is also held to record and start a request, for `lab status`, and while a
+//!   run is snapshotted, archived or discarded. It is not held while a disk is filled or a guest boots.
+//! - `start_run` starts nothing until systemd itself reports the memory and processor limits.
 //! - `start_run` grants `0660 computers:agents` on `vsock` via pinned `O_PATH | O_NOFOLLOW`
 //!   socket-inode verification (zero symlink TOCTOU) and reads `console` via `O_NOFOLLOW`.
 
@@ -19,7 +24,8 @@ use lab_primitives::{
     schema::{
         agent_cli_memory_budget_mb, build_exclude_file, computer_id, disk_size_bytes,
         format_agent_environment_summary, format_machine_env, format_systemd_limits_conf,
-        validate_definition, validate_exclude_list, vm_memory_budget_mb, RequestState,
+        systemd_limits, validate_definition, validate_exclude_list, vm_memory_budget_mb,
+        RequestState, SYSTEMD_LIMIT_PROPERTIES,
     },
     validate::{is_valid_run_name, parse_run_number},
 };
@@ -30,12 +36,23 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{chown, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::Command,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
+
+/// Computers that can be put together at once. `make.slice` in `computers.nix` has room for as many.
+pub const BUILD_SLOTS: usize = 8;
+const BUILD_SLOT_POLL: Duration = Duration::from_millis(50);
+const GUEST_BOOT_TIMEOUT: Duration = Duration::from_secs(30);
+const GUEST_BOOT_POLL: Duration = Duration::from_millis(50);
+/// How often a guest that doesn't answer yet is checked for having died. Every launch would ask
+/// systemd, which is what launches wait for.
+const GUEST_DEATH_POLL: Duration = Duration::from_secs(1);
 
 pub fn state_path(path: &str) -> PathBuf {
     Path::new(LAB_STATE_ROOT).join(path)
@@ -78,24 +95,92 @@ fn chmod_tree_group_rw_reject_symlinks(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Acquires the global `/srv/lab/.lock` exclusive flock (retrying on `EINTR`).
-pub fn acquire_lab_lock() -> io::Result<File> {
+/// Opens `path` and takes its exclusive flock (retrying on `EINTR`), which ends with the file or us.
+/// With `LOCK_NB`, returns `None` when another holds it.
+fn lock_file(path: &Path, flags: libc::c_int) -> io::Result<Option<File>> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(state_path(".lock"))?;
+        .open(path)?;
     loop {
         // SAFETY: `flock` on a valid descriptor owned exclusively by `file`.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | flags) } == 0 {
+            return Ok(Some(file));
         }
         let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EINTR) {
-            continue;
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EWOULDBLOCK) => return Ok(None),
+            _ => return Err(err),
         }
-        return Err(err);
+    }
+}
+
+/// Acquires the global `/srv/lab/.lock` exclusive flock. Every launch needs it, so hold it briefly;
+/// `lab snapshot` and `lab archive` can't, and hold it for as long as they copy.
+pub fn acquire_lab_lock() -> io::Result<File> {
+    lock_file(&state_path(".lock"), 0)?.ok_or_else(|| io_error("a blocking lock was refused"))
+}
+
+/// One of `BUILD_SLOTS` places, `building/{n}`, where a computer is put together by `make@{n}`
+/// before it appears whole in `runs/`. If its holder dies, the next one clears what it left.
+struct BuildSlot {
+    dir: PathBuf,
+    make_unit: String,
+    _lock: File,
+}
+
+impl BuildSlot {
+    /// Waits for a free slot and empties it.
+    fn acquire() -> io::Result<Self> {
+        let building = state_path("building");
+        fs::create_dir_all(&building)?;
+        let (n, _lock) = loop {
+            if let Some(free) = Self::lock_free_slot(&building)? {
+                break free;
+            }
+            thread::sleep(BUILD_SLOT_POLL);
+        };
+        let slot = Self {
+            dir: building.join(n.to_string()),
+            make_unit: format!("make@{n}"),
+            _lock,
+        };
+        if slot.dir.symlink_metadata().is_ok() {
+            // Its last holder was killed, and may have left its machine running on these very files.
+            exec_checked("systemctl", ["stop", &slot.make_unit])?;
+            slot.clear()?;
+        }
+        fs::create_dir(&slot.dir)?;
+        Ok(slot)
+    }
+
+    /// Prefers one that a killed holder left something in, so that nothing stays there for long.
+    fn lock_free_slot(building: &Path) -> io::Result<Option<(usize, File)>> {
+        let has_dir = |n: &usize| building.join(n.to_string()).symlink_metadata().is_ok();
+        let (used, empty): (Vec<usize>, Vec<usize>) = (0..BUILD_SLOTS).partition(has_dir);
+        for n in used.into_iter().chain(empty) {
+            if let Some(lock) = lock_file(&building.join(format!("{n}.lock")), libc::LOCK_NB)? {
+                return Ok(Some((n, lock)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        match fs::remove_dir_all(&self.dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Drop for BuildSlot {
+    /// Does nothing after success: the directory is the run by then. The lock is let go after this.
+    fn drop(&mut self) {
+        let _ = self.clear();
     }
 }
 
@@ -138,30 +223,33 @@ pub struct AgentRequestSpec {
 
 /// Queries systemd once for every active or reloading `computer@*`, `agent-*` and `share@*` unit.
 pub fn list_active_systemd_units() -> io::Result<BTreeSet<String>> {
+    Ok(list_systemd_units("active,reloading", &["computer@*", "agent-*", "share@*"])?
+        .into_keys()
+        .collect())
+}
+
+/// The loaded units that match, each with its active state: "active", "deactivating", ...
+fn list_systemd_units(states: &str, patterns: &[&str]) -> io::Result<BTreeMap<String, String>> {
     let units = Command::new("systemctl")
-        .args([
-            "list-units",
-            "--plain",
-            "--no-legend",
-            "--full",
-            "--state=active,reloading",
-            "computer@*",
-            "agent-*",
-            "share@*",
-        ])
+        .args(["list-units", "--plain", "--no-legend", "--full"])
+        .arg(format!("--state={states}"))
+        .args(patterns)
         .output()?;
     if !units.status.success() {
         return Err(io_error("systemd doesn't say what is on"));
     }
-    Ok(String::from_utf8_lossy(&units.stdout)
-        .lines()
+    Ok(parse_unit_states(&String::from_utf8_lossy(&units.stdout)))
+}
+
+/// Parses `systemctl list-units --plain --no-legend`: UNIT LOAD ACTIVE SUB DESCRIPTION.
+fn parse_unit_states(text: &str) -> BTreeMap<String, String> {
+    text.lines()
         .filter_map(|l| {
-            l.split_whitespace()
-                .next()?
-                .strip_suffix(".service")
-                .map(Into::into)
+            let mut columns = l.split_whitespace();
+            let unit = columns.next()?.strip_suffix(".service")?;
+            Some((unit.to_owned(), columns.nth(1)?.to_owned()))
         })
-        .collect())
+        .collect()
 }
 
 pub fn inspect_run(run: &str) -> io::Result<ComputerRun> {
@@ -264,6 +352,24 @@ struct IndexedManifest {
     definition: Arc<Value>,
 }
 
+impl IndexedManifest {
+    /// Opens the manifest of the run in `dir`, and parses it unless `known` is that very file.
+    fn open(dir: &Path, known: Option<Self>) -> io::Result<Self> {
+        let mut file = open_regular_nofollow(&dir.join("manifest.json"))?;
+        // Taken before reading: a write during the read makes the next scan reparse.
+        let identity = ManifestIdentity::of(&file)?;
+        if let Some(known) = known.filter(|m| m.identity == identity) {
+            return Ok(known);
+        }
+        let definition = Arc::new(read_manifest_definition(&mut file)?);
+        Ok(Self {
+            identity,
+            computer_id: computer_id(&definition),
+            definition,
+        })
+    }
+}
+
 /// Remembers parsed manifests between scans, because history is long and a manifest is written once.
 ///
 /// Holds only what `manifest.json` says. Every scan reopens each manifest with `O_NOFOLLOW` and
@@ -301,25 +407,62 @@ impl RunIndex {
             if !is_valid_run_name(&name) {
                 continue;
             }
-            let mut file = open_regular_nofollow(&dir.join("manifest.json"))?;
-            // Taken before reading: a write during the read makes the next scan reparse.
-            let identity = ManifestIdentity::of(&file)?;
-            let manifest = match known.remove(&name) {
-                Some(m) if m.identity == identity => m,
-                _ => {
-                    let definition = Arc::new(read_manifest_definition(&mut file)?);
-                    IndexedManifest {
-                        identity,
-                        computer_id: computer_id(&definition),
-                        definition,
-                    }
-                }
-            };
+            let manifest = IndexedManifest::open(&dir, known.remove(&name))?;
             let c = observe_run(&dir, &name, Arc::clone(&manifest.definition), active_units);
             found.insert(manifest.computer_id.clone(), c);
             self.manifests.insert(name, manifest);
         }
         Ok(found)
+    }
+
+    /// The name of the run that computer `id` was made as, if it was made and not discarded.
+    ///
+    /// Much cheaper than a scan, because the lab lock is held around it: of the runs already
+    /// remembered it opens only those said to be `id`, and it reads the manifests of new ones.
+    ///
+    /// Any new run without a readable manifest is an error, except `ours`, which the caller is making.
+    pub fn find(&mut self, id: &str, ours: Option<&str>) -> io::Result<Option<String>> {
+        self.find_in(&state_path("runs"), id, ours)
+    }
+
+    fn find_in(
+        &mut self,
+        runs_dir: &Path,
+        id: &str,
+        ours: Option<&str>,
+    ) -> io::Result<Option<String>> {
+        let is_discarded = |name: &str| runs_dir.join(name).join("discarded").exists();
+        for entry in fs::read_dir(runs_dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                return Err(io_error("not a run"));
+            };
+            let is_new = is_valid_run_name(&name) && !self.manifests.contains_key(&name);
+            if is_new && ours != Some(name.as_str()) && !is_discarded(&name) {
+                let manifest = IndexedManifest::open(&entry.path(), None)?;
+                self.manifests.insert(name, manifest);
+            }
+        }
+        let said_to_be: Vec<String> = self
+            .manifests
+            .iter()
+            .filter(|(_, m)| m.computer_id == id)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in said_to_be {
+            let known = self.manifests.remove(&name);
+            let dir = runs_dir.join(&name);
+            if !dir.exists() || is_discarded(&name) {
+                continue;
+            }
+            let manifest = IndexedManifest::open(&dir, known)?;
+            let is_it = manifest.computer_id == id;
+            self.manifests.insert(name.clone(), manifest);
+            if is_it {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -342,16 +485,16 @@ pub fn slice_memory_max_mb(slice: &str) -> io::Result<u64> {
     Ok(max >> 20)
 }
 
-/// MiB promised to the computers that are on, in `lab.slice` and `agents.slice`.
-/// Reads only the active runs, and refuses to guess when one of them has no readable manifest.
-fn promised_memory_mb(runs_dir: &Path, active_units: &BTreeSet<String>) -> io::Result<(u64, u64)> {
+/// MiB promised to the computers in `units`, in `lab.slice` and `agents.slice`.
+/// Reads only their runs, and refuses to guess when one of them has no readable manifest.
+fn promised_memory_mb(runs_dir: &Path, units: &BTreeSet<String>) -> io::Result<(u64, u64)> {
     let (mut vm_mb, mut agents_mb) = (0u64, 0u64);
-    for run in active_units
+    for run in units
         .iter()
         .filter_map(|u| u.strip_prefix("computer@"))
         .filter(|run| is_valid_run_name(run))
     {
-        let c = inspect_run_in(runs_dir, run, active_units)
+        let c = inspect_run_in(runs_dir, run, units)
             .map_err(|e| io_error(format!("{run} is on but its memory is not known: {e}")))?;
         vm_mb = vm_mb.saturating_add(vm_memory_budget_mb(&c.definition));
         agents_mb = agents_mb.saturating_add(agent_cli_memory_budget_mb(&c.definition));
@@ -411,7 +554,8 @@ pub fn extract_last_agent_message(path: &Path) -> Option<String> {
         })
 }
 
-/// Returns structured status for every non-discarded computer run.
+/// Returns structured status for every non-discarded computer run. One is "active" once it can be
+/// used: it has started, and agents may connect to it.
 pub fn collect_runs_status() -> io::Result<Value> {
     let _lock = acquire_lab_lock()?;
     Ok(list_runs()?
@@ -451,7 +595,8 @@ pub fn collect_runs_status() -> io::Result<Value> {
             json!({
                 "id": id,
                 "run": c.run,
-                "active": c.active,
+                "active": c.active
+                    && is_ready(&Path::new(LAB_RUNTIME_ROOT).join(&c.run)).unwrap_or(true),
                 "agents": agents,
                 "minutes": c.definition["minutes"],
                 "memory": c.definition["memory"],
@@ -536,12 +681,13 @@ pub fn allocate_run_id() -> io::Result<String> {
     allocate_run_id_in(&state_path("next"))
 }
 
-/// Provisions `work.img` inside the throwaway `make` VM so the host never mounts untrusted disks.
-pub fn provision_work_disk(
+/// Provisions `work.img` inside a throwaway `make@` VM so the host never mounts untrusted disks.
+/// `parent.img` is already there. `folder` names what to take from it, if anything.
+fn provision_work_disk(
     new: &Path,
+    make_unit: &str,
     files: &Map<String, Value>,
-    old: Option<&Path>,
-    folder: &str,
+    folder: Option<&str>,
     exclude: &[String],
 ) -> io::Result<()> {
     let (given, tar, parent) = (
@@ -552,7 +698,7 @@ pub fn provision_work_disk(
     let work_dir = given.join("work");
     fs::create_dir_all(&work_dir)?;
     stage_work_files(&work_dir, files)?;
-    let exclude_body = build_exclude_file(folder, exclude)?;
+    let exclude_body = build_exclude_file(folder.unwrap_or("."), exclude)?;
     fs::write(given.join("exclude"), exclude_body)?;
     exec_checked(
         "tar",
@@ -569,23 +715,16 @@ pub fn provision_work_disk(
         ],
     )?;
     fs::remove_dir_all(&given)?;
-    match old {
-        Some(p) => exec_checked(
-            "cp",
-            ["--reflink=always", path_to_str(p)?, path_to_str(&parent)?],
-        )?,
-        None => File::create(&parent)?.set_len(1 << 20)?,
-    }
     write_file_atomic(
         &new.join("machine"),
-        format!("FOLDER={}\n", if old.is_some() { folder } else { "" }).as_bytes(),
+        format!("FOLDER={}\n", folder.unwrap_or("")).as_bytes(),
     )?;
     let console = new.join("console");
     File::create(&console)?;
     for f in [&new.join("work.img"), &tar, &parent, &console] {
-        exec_checked("chown", ["computers:computers", path_to_str(f)?])?;
+        give(f, "computers", "computers", 0o600)?;
     }
-    let made = exec_checked("systemctl", ["start", "make"]);
+    let made = exec_checked("systemctl", ["start", make_unit]);
     let said = read_console_tail(&console, 1 << 20).unwrap_or_default();
     if made.is_err() || !said.lines().any(|l| l.trim() == "MADE") {
         return Err(io_error(format!(
@@ -646,64 +785,93 @@ fn inherit_conversations_from(old: &Path, new: &Path, d: &Value) -> io::Result<(
     Ok(())
 }
 
-/// Creates a computer atomically from its JSON definition; idempotent by content-addressed ID.
-pub fn create_run(input: impl Read) -> io::Result<String> {
-    create_run_indexed(input, &mut RunIndex::default())
-}
-
-/// `create_run` for a caller that scans repeatedly and keeps its `index`.
-pub fn create_run_indexed(input: impl Read, index: &mut RunIndex) -> io::Result<String> {
-    let mut given = String::new();
-    input.take(MAX_DEFINITION_BYTES).read_to_string(&mut given)?;
-    let d: Value = serde_json::from_str(&given)?;
-    validate_definition(&d)?;
-    let _lock = acquire_lab_lock()?;
-    let known = index.scan()?;
-    if let Some(c) = known.get(&computer_id(&d)) {
-        return Ok(c.run.clone());
-    }
+/// Finds what a definition inherits: the directory of a computer that has ended, or of a snapshot.
+fn find_parent(
+    d: &Value,
+    find: impl Fn(&str) -> io::Result<Option<String>>,
+) -> io::Result<Option<PathBuf>> {
     let i = &d["inherits"];
-    let parent = match (i["computer"].as_str(), i["snapshot"].as_str()) {
+    match (i["computer"].as_str(), i["snapshot"].as_str()) {
         (Some(p), _) => {
-            let p = known
-                .get(p)
+            let run = find(p)?
                 .ok_or_else(|| io_error("the computer it inherits from does not exist"))?;
-            if p.active || !is_run_complete(p) {
+            let p = inspect_run(&run)?;
+            if p.active || !is_run_complete(&p) {
                 return Err(io_error(format!(
                     "{} has not ended. Inherit from a snapshot of it instead",
                     p.run
                 )));
             }
-            Some(state_path("runs").join(&p.run))
+            // It may still be writing its last files, stopped by someone else. This waits for that.
+            exec_checked("systemctl", ["stop", &format!("computer@{run}")])?;
+            Ok(Some(state_path("runs").join(&p.run)))
         }
-        (_, Some(s)) => Some(state_path("snapshots").join(s))
-            .filter(|p| p.join("manifest.json").exists())
-            .map_or_else(|| Err(io_error(format!("no snapshot {s}"))), |p| Ok(Some(p)))?,
-        _ => None,
+        (_, Some(s)) => {
+            let p = state_path("snapshots").join(s);
+            if !p.join("manifest.json").exists() {
+                return Err(io_error(format!("no snapshot {s}")));
+            }
+            Ok(Some(p))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Creates a computer atomically from its JSON definition; idempotent by content-addressed ID.
+pub fn create_run(input: impl Read) -> io::Result<String> {
+    create_run_indexed(input, &Mutex::new(RunIndex::default()))
+}
+
+/// `create_run` for a caller that scans repeatedly and keeps its `index`.
+///
+/// Its disk is made without the lab lock, so others are made at the same time. The lock is taken
+/// twice: to take a number and copy the parent's disk, and to let the whole computer appear.
+pub fn create_run_indexed(input: impl Read, index: &Mutex<RunIndex>) -> io::Result<String> {
+    let mut given = String::new();
+    input.take(MAX_DEFINITION_BYTES).read_to_string(&mut given)?;
+    let d: Value = serde_json::from_str(&given)?;
+    validate_definition(&d)?;
+    let id = computer_id(&d);
+    let find = |id: &str, ours: Option<&str>| {
+        index.lock().unwrap_or_else(PoisonError::into_inner).find(id, ours)
     };
-    let exclude: Vec<String> = i
+    let exclude: Vec<String> = d["inherits"]
         .get("exclude")
         .map(validate_exclude_list)
         .transpose()?
         .unwrap_or_default();
-    let name = allocate_run_id()?;
-    let new = state_path("building");
-    exec_checked("systemctl", ["stop", "make"])?;
-    if new.exists() {
-        fs::remove_dir_all(&new)?;
-    }
-    fs::create_dir(&new)?;
-    let (disk, folder) = (
-        new.join("work.img"),
-        d["inherits"]["folder"].as_str().unwrap_or("."),
-    );
-    let old = parent.as_ref().map(|p| p.join("work.img"));
+
+    let slot = BuildSlot::acquire()?;
+    let new = slot.dir.clone();
+    let disk = new.join("work.img");
+    let (name, parent, old) = {
+        // Nothing starts while this is held, so a parent that has ended keeps its disk as it is.
+        let _lock = acquire_lab_lock()?;
+        if let Some(run) = find(&id, None)? {
+            return Ok(run);
+        }
+        let parent = find_parent(&d, |parent_id| find(parent_id, None))?;
+        let old = parent.as_ref().map(|p| p.join("work.img"));
+        let parent_copy = new.join("parent.img");
+        match &old {
+            Some(p) => exec_checked(
+                "cp",
+                ["--reflink=always", path_to_str(p)?, path_to_str(&parent_copy)?],
+            )?,
+            None => File::create(&parent_copy)?.set_len(1 << 20)?,
+        }
+        (allocate_run_id()?, parent, old)
+    };
+    let folder = old
+        .as_ref()
+        .map(|_| d["inherits"]["folder"].as_str().unwrap_or("."));
     File::create(&disk)?.set_len(disk_size_bytes(&d))?;
-    provision_work_disk(&new, d["work"].as_object().unwrap(), old.as_deref(), folder, &exclude)?;
+    provision_work_disk(&new, &slot.make_unit, d["work"].as_object().unwrap(), folder, &exclude)?;
     for dir in ["conversations", "trace"] {
         fs::create_dir(new.join(dir))?;
     }
     if d["conversation"] == true {
+        // Every request of an ended computer has finished, so its conversations can't change either.
         inherit_conversations_from(
             &parent.as_ref().unwrap().join("conversations"),
             &new.join("conversations"),
@@ -730,14 +898,12 @@ pub fn create_run_indexed(input: impl Read, index: &mut RunIndex) -> io::Result<
     for agent_name in d["agents"].as_object().into_iter().flatten().map(|(a, _)| a) {
         fs::set_permissions(trace_root.join(agent_name), fs::Permissions::from_mode(0o700))?;
     }
-    exec_checked("chown", ["computers:computers", path_to_str(&disk)?])?;
-    exec_checked("chmod", ["0600", path_to_str(&disk)?])?;
     write_file_atomic(
         &new.join("manifest.json"),
         format!(
             "{}\n",
             json!({
-                "id": computer_id(&d),
+                "id": id,
                 "run": name,
                 "created": unix_timestamp_secs_f64(),
                 "parent": parent.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
@@ -748,23 +914,24 @@ pub fn create_run_indexed(input: impl Read, index: &mut RunIndex) -> io::Result<
         .as_bytes(),
     )?;
     exec_checked("sync", ["-f", LAB_STATE_ROOT])?;
+    let _lock = acquire_lab_lock()?;
+    if let Some(run) = find(&id, Some(&name))? {
+        // Another caller made the same computer meanwhile. There is only ever one.
+        return Ok(run);
+    }
     fs::rename(&new, state_path("runs").join(&name))?;
     fsync_dir(&state_path("runs"))?;
     Ok(name)
 }
 
-/// Grants `computers:agents` `0660` access to `{run_dir}/vsock` without following any symlink.
-/// Pins the socket inode via `openat(dir_fd, "vsock", O_PATH | O_NOFOLLOW | O_CLOEXEC)`, verifies
-/// `S_IFSOCK` and `st_uid == computers`, and mutates only that pinned inode via `AT_EMPTY_PATH`
-/// and `/proc/self/fd/{fd}`.
+/// Pins `{run_dir}/vsock` without following any symlink, and returns its `O_PATH` descriptor and
+/// status once it is verified to be a socket owned by `computers`.
 #[cfg(target_os = "linux")]
-fn grant_agents_vsock_access(run_dir: &Path) -> io::Result<()> {
+fn pin_guest_vsock(run_dir: &Path) -> io::Result<(std::os::fd::OwnedFd, libc::stat)> {
     use std::ffi::CString;
     use std::os::fd::{FromRawFd, OwnedFd};
 
     let computers_uid = lab::lookup_uid("computers")?;
-    let agents_gid = lab::lookup_gid("agents")?;
-
     let dir_c = CString::new(path_to_str(run_dir)?).map_err(|_| io_error("bad runtime path"))?;
     // SAFETY: valid CString; owned fd closed via OwnedFd.
     let dir_raw = unsafe {
@@ -807,14 +974,24 @@ fn grant_agents_vsock_access(run_dir: &Path) -> io::Result<()> {
             "vsock socket is not owned by computers user",
         ));
     }
+    Ok((sock_fd, st))
+}
 
+/// Grants `computers:agents` `0660` access to `{run_dir}/vsock`, mutating only the pinned inode via
+/// `AT_EMPTY_PATH` and `/proc/self/fd/{fd}`. This is the last step of a start: see `is_ready`.
+#[cfg(target_os = "linux")]
+fn grant_agents_vsock_access(run_dir: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+
+    let agents_gid = lab::lookup_gid("agents")?;
+    let (sock_fd, st) = pin_guest_vsock(run_dir)?;
     let empty = CString::new("").unwrap();
     // SAFETY: AT_EMPTY_PATH operates directly on the pinned O_PATH socket inode.
     if unsafe {
         libc::fchownat(
             sock_fd.as_raw_fd(),
             empty.as_ptr(),
-            computers_uid,
+            st.st_uid,
             agents_gid,
             libc::AT_EMPTY_PATH,
         )
@@ -830,67 +1007,197 @@ fn grant_agents_vsock_access(run_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether the guest has answered and agents were let in. Its mode is set last, so it tells.
+#[cfg(target_os = "linux")]
+fn is_ready(run_dir: &Path) -> io::Result<bool> {
+    let agents_gid = lab::lookup_gid("agents")?;
+    match pin_guest_vsock(run_dir) {
+        Ok((_, st)) => Ok(st.st_gid == agents_gid && st.st_mode & 0o777 == 0o660),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 fn grant_agents_vsock_access(_run_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Starts a computer VM when slice memory budgets permit. Returns `Ok(false)` when full.
+#[cfg(not(target_os = "linux"))]
+fn is_ready(_run_dir: &Path) -> io::Result<bool> {
+    Ok(true)
+}
+
+/// Starts a computer VM when slice memory budgets permit. Returns `Ok(false)` when full, and
+/// `Ok(true)` once its guest answers, whoever started it.
 pub fn start_run(run_name: &str) -> io::Result<bool> {
+    if !start_within_memory(run_name)? {
+        return Ok(false);
+    }
+    wait_until_ready(run_name)?;
+    Ok(true)
+}
+
+/// Promises memory to a computer and starts its unit, both under the lab lock. From then on the
+/// unit itself holds the promise, so the guest boots without the lock.
+fn start_within_memory(run_name: &str) -> io::Result<bool> {
     let _lock = acquire_lab_lock()?;
-    let active_units = list_active_systemd_units()?;
-    let c = inspect_run_with_units(run_name, &active_units)?;
-    if c.active {
+    if state_path("runs").join(run_name).join("discarded").exists() {
+        return Err(io_error(format!("{run_name} was discarded")));
+    }
+    let computers = computers_with_memory()?;
+    let unit = format!("computer@{run_name}");
+    if matches!(computers.get(&unit).map(String::as_str), Some("active" | "reloading")) {
         return Ok(true);
     }
-    // The lab lock is held, so no other computer can start between this count and our start.
-    let (vm_promised, agents_promised) = promised_memory_mb(&state_path("runs"), &active_units)?;
-    if vm_memory_budget_mb(&c.definition)
-        > slice_memory_max_mb("lab.slice")?.saturating_sub(vm_promised)
-        || agent_cli_memory_budget_mb(&c.definition)
+    let holding: BTreeSet<String> = computers.into_keys().collect();
+    let runs_dir = state_path("runs");
+    let (vm_promised, agents_promised) = promised_memory_mb(&runs_dir, &holding)?;
+    let c = inspect_run_in(&runs_dir, run_name, &holding)?;
+    let d = &c.definition;
+    if vm_memory_budget_mb(d) > slice_memory_max_mb("lab.slice")?.saturating_sub(vm_promised)
+        || agent_cli_memory_budget_mb(d)
             > slice_memory_max_mb("agents.slice")?.saturating_sub(agents_promised)
     {
         return Ok(false);
     }
-    let d = &c.definition;
     let n = parse_run_number(run_name)?;
+    let jobs = state_path("jobs").join(run_name);
+    fs::create_dir_all(&jobs)?;
+    write_file_atomic(&jobs.join("limit"), d["inkling"].to_string().as_bytes())?;
+    give(&jobs, "agents", "agents", 0o770)?;
+    let scratch = runs_dir.join(run_name).join("scratch.img");
+    if !scratch.exists() {
+        File::create(&scratch)?.set_len(disk_size_bytes(d))?;
+    }
+    give(&scratch, "computers", "computers", 0o600)?;
+    let lines = Path::new(LAB_RUNTIME_ROOT).join(run_name);
+    fs::create_dir(&lines)?;
+    write_file_atomic(&lines.join("machine"), format_machine_env(d, n).as_bytes())?;
+    give(&lines, "computers", "agents", 0o750)?;
+    set_unit_limits(run_name, d)?;
+    exec_checked("systemctl", ["start", &unit])?;
+    Ok(true)
+}
+
+/// The units of all computers that have memory or are about to, each with its state. One that is
+/// stopping has its memory until it is gone. Caller holds the lab lock, so nothing is added.
+fn computers_with_memory() -> io::Result<BTreeMap<String, String>> {
+    let states = "active,reloading,activating,deactivating";
+    let mut found = list_systemd_units(states, &["computer@*"])?;
+    // `lab` may have been killed while its start was still queued in systemd: that computer isn't on
+    // yet, but will be. Its runtime directory was made before.
+    let some_not_on = match fs::read_dir(LAB_RUNTIME_ROOT) {
+        Ok(dirs) => dirs
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .any(|run| is_valid_run_name(&run) && !found.contains_key(&format!("computer@{run}"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if some_not_on {
+        let jobs = Command::new("systemctl")
+            .args(["list-jobs", "--plain", "--no-legend", "--full"])
+            .output()?;
+        if !jobs.status.success() {
+            return Err(io_error("systemd doesn't say what it is about to start"));
+        }
+        for unit in parse_queued_starts(&String::from_utf8_lossy(&jobs.stdout)) {
+            if unit.starts_with("computer@") {
+                found.entry(unit).or_insert_with(|| "queued".to_owned());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Parses `systemctl list-jobs --plain --no-legend`: JOB UNIT TYPE STATE.
+fn parse_queued_starts(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| {
+            let mut columns = l.split_whitespace().skip(1);
+            let unit = columns.next()?.strip_suffix(".service")?;
+            (columns.next()? == "start").then(|| unit.to_owned())
+        })
+        .collect()
+}
+
+/// Sets owner and mode of a file or directory in a directory only root can write.
+fn give(path: &Path, user: &str, group: &str, mode: u32) -> io::Result<()> {
+    chown(path, Some(lab::lookup_uid(user)?), Some(lab::lookup_gid(group)?))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+/// Writes `limits.conf` and makes sure systemd will apply it to this start, asking systemd itself:
+/// a drop-in it hasn't read is ignored without a word. Reloading is slow and usually not needed,
+/// because a unit that isn't loaded reads its drop-ins when it is.
+fn set_unit_limits(run_name: &str, d: &Value) -> io::Result<()> {
     let unit = PathBuf::from(format!("/run/systemd/system/computer@{run_name}.service.d"));
     fs::create_dir_all(&unit)?;
     write_file_atomic(
         &unit.join("limits.conf"),
         format_systemd_limits_conf(d).as_bytes(),
     )?;
-    let jobs = state_path("jobs").join(run_name);
-    fs::create_dir_all(&jobs)?;
-    write_file_atomic(&jobs.join("limit"), d["inkling"].to_string().as_bytes())?;
-    exec_checked("chown", ["agents:agents", path_to_str(&jobs)?])?;
-    exec_checked("chmod", ["0770", path_to_str(&jobs)?])?;
-    let scratch = state_path("runs").join(run_name).join("scratch.img");
-    if !scratch.exists() {
-        File::create(&scratch)?.set_len(disk_size_bytes(d))?;
+    let wanted = systemd_limits(d);
+    if loaded_unit_limits(run_name)? == wanted {
+        return Ok(());
     }
-    exec_checked("chown", ["computers:computers", path_to_str(&scratch)?])?;
-    exec_checked("chmod", ["0600", path_to_str(&scratch)?])?;
-    let lines = Path::new(LAB_RUNTIME_ROOT).join(run_name);
-    fs::create_dir(&lines)?;
-    write_file_atomic(&lines.join("machine"), format_machine_env(d, n).as_bytes())?;
-    exec_checked("chown", ["computers:agents", path_to_str(&lines)?])?;
-    exec_checked("chmod", ["0750", path_to_str(&lines)?])?;
     exec_checked("systemctl", ["daemon-reload"])?;
-    exec_checked("systemctl", ["start", &format!("computer@{run_name}")])?;
+    let loaded = loaded_unit_limits(run_name)?;
+    if loaded != wanted {
+        return Err(io_error(format!(
+            "systemd would start {run_name} with limits {loaded:?}, not {wanted:?}"
+        )));
+    }
+    Ok(())
+}
 
-    // Wait for guest readiness, then grant `0660 computers:agents` on the pinned vsock inode.
+/// The limits of `computer@{run_name}` as systemd has them loaded, in the order of `systemd_limits`.
+fn loaded_unit_limits(run_name: &str) -> io::Result<Vec<u64>> {
+    let out = Command::new("busctl")
+        .args(["get-property", "org.freedesktop.systemd1"])
+        .arg(format!(
+            "/org/freedesktop/systemd1/unit/computer_40{run_name}_2eservice"
+        ))
+        .arg("org.freedesktop.systemd1.Service")
+        .args(SYSTEMD_LIMIT_PROPERTIES)
+        .output()?;
+    if !out.status.success() {
+        return Err(io_error(format!("systemd doesn't say the limits of {run_name}")));
+    }
+    parse_busctl_u64s(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Parses `busctl get-property` output for `t` (u64) properties, one `t VALUE` per line.
+fn parse_busctl_u64s(text: &str) -> io::Result<Vec<u64>> {
+    text.lines()
+        .map(|l| {
+            l.strip_prefix("t ")
+                .and_then(|v| v.trim().parse().ok())
+                .ok_or_else(|| invalid_data_error(format!("not a systemd limit: {l:?}")))
+        })
+        .collect()
+}
+
+/// Waits until the guest answers, then lets agents reach it. The boot is outside the lab lock, so
+/// `active` alone doesn't mean ready: whoever finds a computer on goes through here.
+pub fn wait_until_ready(run_name: &str) -> io::Result<()> {
+    let lines = Path::new(LAB_RUNTIME_ROOT).join(run_name);
+    if is_ready(&lines)? {
+        return Ok(());
+    }
     let (socket, console) = (lines.join("vsock"), lines.join("console"));
-    let began = std::time::Instant::now();
-    while began.elapsed().as_secs() < 30 {
+    let (began, mut next_check) = (Instant::now(), GUEST_DEATH_POLL);
+    while began.elapsed() < GUEST_BOOT_TIMEOUT {
         if connect_guest_vsock(path_to_str(&socket)?, 1).is_ok() {
-            grant_agents_vsock_access(&lines)?;
-            return Ok(true);
+            return grant_agents_vsock_access(&lines);
         }
-        if !list_active_systemd_units()?.contains(&format!("computer@{run_name}")) {
-            break;
+        if began.elapsed() >= next_check {
+            if !lab::is_systemd_unit_active(&format!("computer@{run_name}"))? {
+                break;
+            }
+            next_check += GUEST_DEATH_POLL;
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        thread::sleep(GUEST_BOOT_POLL);
     }
     let said = read_console_tail(&console, 8192).unwrap_or_default();
     let last_lines = said
@@ -925,6 +1232,9 @@ pub fn prepare_agent_request(
         .ok_or_else(|| io_error("no such request"))?;
     if !c.active {
         return Err(io_error(format!("{run_name} is not running")));
+    }
+    if !is_ready(&Path::new(LAB_RUNTIME_ROOT).join(run_name))? {
+        return Err(io_error(format!("{run_name} is still starting")));
     }
     if asked.len() != n - 1 || asked.iter().any(|r| *r != RequestState::Finished) {
         return Err(io_error(
@@ -998,8 +1308,17 @@ pub fn prepare_agent_request(
     })
 }
 
+/// Waits for a computer that is on but still booting. Returns at once for any other.
+pub fn wait_while_starting(run_name: &str) -> io::Result<()> {
+    if lab::is_systemd_unit_active(&format!("computer@{run_name}"))? {
+        wait_until_ready(run_name)?;
+    }
+    Ok(())
+}
+
 /// Newline-delimited CLI wrapper around `prepare_agent_request` for `lab-host ask`.
 pub fn prepare_agent_request_lines(run_name: &str, agent: &str, n: usize) -> io::Result<String> {
+    wait_while_starting(run_name)?;
     let _lock = acquire_lab_lock()?;
     let s = prepare_agent_request(run_name, agent, n)?;
     Ok([
@@ -1072,6 +1391,57 @@ mod tests {
         fs::remove_file(&next).unwrap();
         symlink(&real, &next).unwrap();
         assert!(allocate_run_id_in(&next).is_err());
+    }
+
+    #[test]
+    fn build_slots_are_exclusive_and_come_back_when_their_holder_goes() {
+        let dir = TempDir::new("slots");
+        let mut held: Vec<(usize, File)> = (0..BUILD_SLOTS)
+            .map(|_| BuildSlot::lock_free_slot(&dir.0).unwrap().expect("a free slot"))
+            .collect();
+        let numbers: BTreeSet<usize> = held.iter().map(|(n, _)| *n).collect();
+        assert_eq!(numbers, (0..BUILD_SLOTS).collect(), "no slot is given twice");
+        assert!(BuildSlot::lock_free_slot(&dir.0).unwrap().is_none());
+
+        let (freed, lock) = held.remove(3);
+        drop(lock);
+        assert_eq!(BuildSlot::lock_free_slot(&dir.0).unwrap().unwrap().0, freed);
+
+        // One with something left in it is taken before those that are empty, unless it is in use.
+        let (last, left) = held.pop().unwrap();
+        fs::create_dir(dir.0.join(last.to_string())).unwrap();
+        assert!(BuildSlot::lock_free_slot(&dir.0).unwrap().is_some_and(|(n, _)| n == freed));
+        drop(left);
+        assert_eq!(BuildSlot::lock_free_slot(&dir.0).unwrap().unwrap().0, last);
+
+        // A symlink planted as a lock is not followed.
+        drop(held);
+        fs::remove_dir(dir.0.join(last.to_string())).unwrap();
+        fs::remove_file(dir.0.join("0.lock")).unwrap();
+        symlink(dir.0.join("elsewhere"), dir.0.join("0.lock")).unwrap();
+        assert!(BuildSlot::lock_free_slot(&dir.0).is_err());
+        assert!(!dir.0.join("elsewhere").exists());
+    }
+
+    #[test]
+    fn systemd_limits_are_compared_as_numbers_and_never_guessed() {
+        let bounded = json!({"processors": 2, "memory": 1, "minutes": 90});
+        assert_eq!(
+            format_systemd_limits_conf(&bounded),
+            "[Service]\nCPUQuota=200%\nMemoryMax=1536M\nRuntimeMaxSec=90min\n"
+        );
+        let said = "t 2000000\nt 1610612736\nt 5400000000\n";
+        assert_eq!(parse_busctl_u64s(said).unwrap(), systemd_limits(&bounded));
+
+        // Without the drop-in everything is unlimited, which is never what a computer wants.
+        let none = "t 18446744073709551615\n".repeat(3);
+        let unbounded = json!({"processors": 2, "memory": 1, "minutes": null});
+        assert_ne!(parse_busctl_u64s(&none).unwrap(), systemd_limits(&unbounded));
+        assert_eq!(systemd_limits(&unbounded)[2], u64::MAX);
+
+        for bad in ["s \"infinity\"\n", "t \n", "t -1\n", "2000000\n"] {
+            assert!(parse_busctl_u64s(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -1188,6 +1558,78 @@ mod tests {
         fs::remove_dir_all(runs.join("r0001")).unwrap();
         assert_eq!(rescan(&mut index, runs, &off).len(), 1);
         assert_eq!(index.manifests.len(), 1);
+    }
+
+    #[test]
+    fn find_agrees_with_a_scan_whatever_happened_since_the_last_one() {
+        let tmp = TempDir::new("index-find");
+        let runs = &tmp.0;
+        let mut index = RunIndex::default();
+        let mut ids = BTreeSet::new();
+        // Every id ever seen is looked up after each change, in an index that remembers the past.
+        let mut check = |index: &mut RunIndex| {
+            let scanned = RunIndex::default().scan_in(runs, &units(&[])).unwrap();
+            ids.extend(scanned.keys().cloned());
+            for id in &ids {
+                let run = scanned.get(id).map(|c| c.run.clone());
+                assert_eq!(index.find_in(runs, id, None).unwrap(), run, "{id}");
+            }
+            assert_eq!(index.find_in(runs, "0000000000000000", None).unwrap(), None);
+            scanned.len()
+        };
+        assert_eq!(check(&mut index), 0);
+        for run in ["r0001", "r0002", "r0003"] {
+            write_run(runs, run, 1, None);
+        }
+        assert_eq!(check(&mut index), 3);
+        write_run(runs, "r0004", 1, None);
+        assert_eq!(check(&mut index), 4);
+        fs::write(runs.join("r0002/discarded"), "").unwrap();
+        assert_eq!(check(&mut index), 3);
+        fs::remove_dir_all(runs.join("r0003")).unwrap();
+        assert_eq!(check(&mut index), 2);
+        // Made again under another name after it was discarded: the same id, a new run.
+        fs::create_dir(runs.join("r0005")).unwrap();
+        fs::copy(runs.join("r0002/manifest.json"), runs.join("r0005/manifest.json")).unwrap();
+        assert_eq!(check(&mut index), 3);
+        // A manifest that became another computer's is not taken for the one it was.
+        fs::copy(runs.join("r0005/manifest.json"), runs.join("r0001/manifest.json")).unwrap();
+        fs::remove_dir_all(runs.join("r0005")).unwrap();
+        assert_eq!(check(&mut index), 2);
+    }
+
+    #[test]
+    fn queued_starts_are_told_from_other_jobs() {
+        let said = "4711 computer@r0007.service start waiting\n\
+                    4712 net@r0007.service      start running\n\
+                    4713 computer@r0008.service stop  waiting\n\
+                    No jobs running.\n";
+        assert_eq!(parse_queued_starts(said), ["computer@r0007", "net@r0007"]);
+        assert!(parse_queued_starts("").is_empty());
+    }
+
+    #[test]
+    fn find_refuses_a_half_made_run_unless_it_is_ours() {
+        let tmp = TempDir::new("index-half-made");
+        let runs = &tmp.0;
+        write_run(runs, "r0001", 1, None);
+        let id = RunIndex::default().scan_in(runs, &units(&[])).unwrap().into_keys().next().unwrap();
+        fs::create_dir(runs.join("r0002")).unwrap(); // no manifest
+        let find = |ours| RunIndex::default().find_in(runs, &id, ours);
+        assert!(find(None).is_err());
+        assert!(find(Some("r0003")).is_err());
+        assert_eq!(find(Some("r0002")).unwrap().as_deref(), Some("r0001"));
+    }
+
+    #[test]
+    fn unit_states_tell_a_computer_that_is_on_from_one_that_is_leaving() {
+        let said = "computer@r0001.service loaded active running computer@r0001.service\n\
+                    computer@r0002.service loaded deactivating stop-sigterm computer@r0002.service\n\
+                    lab.slice loaded active active Slice /lab\n\n";
+        let states = parse_unit_states(said);
+        assert_eq!(states.len(), 2);
+        assert_eq!(states["computer@r0001"], "active");
+        assert_eq!(states["computer@r0002"], "deactivating");
     }
 
     #[test]

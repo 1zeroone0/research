@@ -73,15 +73,16 @@ def facts():
     if trouble: needs.append(trouble)
     if "state = running" not in (call("launchctl", "print", f"gui/{os.getuid()}/research.collect") or ""): needs.append("inkling's jobs aren't collected")
     if not os.path.exists("data/copied/.changes") or time.time() - os.path.getmtime("data/copied/.changes") > 3600: needs.append("runs aren't copied to this mac")
-    def one(c, v): # what an agent is at: done, an error, or the place its work is in now, which is the agent itself, Inkling's queue or Inkling
+    def one(c, v, on): # what an agent is at: done, an error, or the place its work is in now, which is the agent itself, Inkling's queue or Inkling
         at = v["requests"]; last = at[-1] if at else None; name = NAMES.get(v["cli"], v["cli"])
-        state, place = ("done", "done") if len(at) == v["asked"] and last == "finished" else ("error", "cut off") if last == "unknown" else ("error", f"error {last}") if isinstance(last, int) else ("error", "ended early") if not c["active"] else \
+        starting = on and not c["active"] and not any(a["requests"] for a in c["agents"].values()) # the plan is still making it, or it boots
+        state, place = ("working", "starting") if starting else ("done", "done") if len(at) == v["asked"] and last == "finished" else ("error", "cut off") if last == "unknown" else ("error", f"error {last}") if isinstance(last, int) else ("error", "ended early") if not c["active"] else \
             ("working", "inkling" if now and now[0] == c["run"] else f"queue {queue.index(c['run']) + 1}" if c["run"] in queue else "agent")
         if state == "error": needs.append(f"{c['run']} {name}: {place}")
         return {"run": c["run"], "agent": name, "state": state, "place": place, "finished": at.count("finished"), "of": v["asked"]}
     shown = []
     for p in plans:
-        own = [by[i] for i in p["computers"] if i in by]; agents = [one(c, v) for c in own for v in c["agents"].values()]; runs = {c["run"] for c in own}; on = p["on"] == "active"
+        own = [by[i] for i in p["computers"] if i in by]; on = p["on"] == "active"; agents = [one(c, v, on) for c in own for v in c["agents"].values()]; runs = {c["run"] for c in own}
         if p["on"] == "failed" or not on and any(c["active"] for c in own): needs.append(f"{p['name']} stopped before its end")
         shown.append({"name": p["name"].replace("-", " "), "state": "error" if any(a["state"] == "error" for a in agents) or p["on"] == "failed" else "working" if on else "done", "on": on, "agents": agents, "finished": sum(a["finished"] for a in agents), "of": sum(a["of"] for a in agents),
             "coming": len(p["computers"]) - len(own), "began": min((c["began"] for c in own if c["began"]), default=None), "limit": max((c["began"] + 60 * c["minutes"] for c in own if c["active"] and c["began"] and c["minutes"] is not None), default=None),

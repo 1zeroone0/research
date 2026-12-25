@@ -161,11 +161,13 @@ in {
     };
   };
   # Puts files on a new computer's disk. A disk an agent wrote is only ever opened in a machine like this, never by the host.
-  systemd.services.make.serviceConfig = hypervisorServiceConfig (map (f: "/srv/lab/building/${f}") [ "work.img" "given.tar" "parent.img" "console" ]) // {
-    Type = "oneshot"; TimeoutStartSec = 900; MemoryMax = "3G"; EnvironmentFile = "/srv/lab/building/machine";
-    ExecStart = cloudHypervisorCommand "job=make folder=\${FOLDER}" [ "/srv/lab/building/work.img" "/srv/lab/building/given.tar" "/srv/lab/building/parent.img" ]
-      + " --cpus boot=2 --memory size=2G --serial file=/srv/lab/building/console";
+  # Several at once, one in each of lab-host's BUILD_SLOTS (8). They get memory of their own: a computer's is promised to it alone.
+  systemd.services."make@".serviceConfig = hypervisorServiceConfig (map (f: "/srv/lab/building/%i/${f}") [ "work.img" "given.tar" "parent.img" "console" ]) // {
+    Type = "oneshot"; TimeoutStartSec = 900; Slice = "make.slice"; MemoryMax = "768M"; EnvironmentFile = "/srv/lab/building/%i/machine";
+    ExecStart = cloudHypervisorCommand "job=make folder=\${FOLDER}" [ "/srv/lab/building/%i/work.img" "/srv/lab/building/%i/given.tar" "/srv/lab/building/%i/parent.img" ]
+      + " --cpus boot=2 --memory size=512M --serial file=/srv/lab/building/%i/console";
   };
+  systemd.slices.make.sliceConfig = { MemoryMax = "6144M"; CPUWeight = 50; };
   systemd.slices.agents.sliceConfig = { MemoryMax = "12G"; };
   systemd.slices.lab.sliceConfig = { MemoryMax = "40G"; CPUWeight = 50; };
   environment.systemPackages = [ labCliWrapper labHostPkg pkgs.iproute2 pkgs.procps pkgs.gnutar pkgs.zstd pkgs.findutils pkgs.gnugrep ];

@@ -36,6 +36,7 @@ use std::{
     fs::{self, File},
     io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -87,7 +88,7 @@ fn read_plan_owner(state_root: &Path, run_name: &str) -> io::Result<Option<Value
     }
 }
 
-fn is_owned_by_other_plan(state_root: &Path, run_name: &str, plan_id: &str) -> io::Result<bool> {
+pub fn is_owned_by_other_plan(state_root: &Path, run_name: &str, plan_id: &str) -> io::Result<bool> {
     Ok(match read_plan_owner(state_root, run_name)? {
         Some(v) => v["plan_id"].as_str() != Some(plan_id),
         None => false,
@@ -145,6 +146,7 @@ fn claim_or_verify_plan_owner(
 /// Ensures `share@{run_name}` is running idempotently before any agent ask or recovery step.
 fn ensure_share_active(run_name: &str) -> io::Result<()> {
     let unit = format!("share@{run_name}");
+    computer::wait_until_ready(run_name)?;
     if !lab::is_systemd_unit_active(&unit)? {
         exec_checked("systemctl", ["start", &unit])?;
     }
@@ -362,7 +364,7 @@ pub struct SystemdHost {
     last_terminal_failures: BTreeMap<(usize, u64), String>,
     failed_asks: BTreeSet<(usize, String)>,
     saw_no_room: bool,
-    index: RunIndex,
+    index: Mutex<RunIndex>,
 }
 
 impl SystemdHost {
@@ -379,13 +381,16 @@ impl SystemdHost {
             last_terminal_failures: BTreeMap::new(),
             failed_asks: BTreeSet::new(),
             saw_no_room: false,
-            index: RunIndex::default(),
+            index: Mutex::new(RunIndex::default()),
         }
     }
 
     /// Scans every run, reparsing only manifests that changed since this plan's last scan.
     pub fn list_runs(&mut self) -> io::Result<BTreeMap<String, ComputerRun>> {
-        self.index.scan()
+        self.index
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .scan()
     }
 
     pub fn take_saw_no_room(&mut self) -> bool {
@@ -472,7 +477,7 @@ impl HostAdapter for SystemdHost {
         let cid = computer_id(def);
         let run_name = computer::create_run_indexed(
             Cursor::new(def.to_string().into_bytes()),
-            &mut self.index,
+            &self.index,
         )?;
         let c = computer::inspect_run(&run_name)?;
 

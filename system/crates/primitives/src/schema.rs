@@ -390,6 +390,22 @@ pub fn format_systemd_limits_conf(definition: &Value) -> String {
     conf
 }
 
+/// What `limits.conf` sets, by the names systemd's D-Bus interface uses. See `systemd_limits`.
+pub const SYSTEMD_LIMIT_PROPERTIES: [&str; 3] =
+    ["CPUQuotaPerSecUSec", "MemoryMax", "RuntimeMaxUSec"];
+
+/// The values systemd reports for `SYSTEMD_LIMIT_PROPERTIES` once it applies `limits.conf`:
+/// microseconds per second, bytes, and microseconds, where `u64::MAX` is no limit.
+pub fn systemd_limits(definition: &Value) -> Vec<u64> {
+    vec![
+        definition["processors"].as_u64().unwrap_or(1) * 1_000_000,
+        vm_memory_budget_mb(definition) << 20,
+        definition["minutes"]
+            .as_u64()
+            .map_or(u64::MAX, |m| m * 60_000_000),
+    ]
+}
+
 /// Formats the agent `about` description, reporting resources, network availability, and peers.
 pub fn format_agent_environment_summary(
     definition: &Value,
