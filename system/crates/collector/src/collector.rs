@@ -2265,6 +2265,43 @@ impl InklingCollector {
         used
     }
 
+    /// Answers the jobs that `job-list` named, one after another. One that fails stays listed, to be
+    /// tried again later, and doesn't hold up the others. Returns how many were answered, and the last
+    /// error of the others. It is an error itself if no more can be answered under `epoch`.
+    fn answer_listed(
+        &self,
+        journal: &mut Journal,
+        listed: &str,
+        epoch: &mut u64,
+    ) -> io::Result<(usize, Option<io::Error>)> {
+        let (mut answered, mut failed) = (0, None);
+        for line in listed.lines() {
+            let mut w = line.split_whitespace();
+            let (Some(run), Some(id)) = (w.next(), w.next()) else {
+                continue;
+            };
+            if !is_valid_hex16(id) || !is_valid_run_name(run) {
+                continue;
+            }
+            while !is_mac_memory_healthy() {
+                thread::sleep(Duration::from_secs(5));
+            }
+            let Err(e) = self.process_job(journal, run, id, *epoch) else {
+                answered += 1;
+                continue;
+            };
+            eprintln!("{run} {id}: {e}");
+            if journal.is_poisoned() {
+                return Err(io_error(format!(
+                    "collector journal became poisoned while processing {run} {id}: {e}"
+                )));
+            }
+            failed = Some(e);
+            *epoch = self.fence(*epoch)?; // it may have failed because its epoch is over
+        }
+        Ok((answered, failed))
+    }
+
     pub fn process_job(
         &self,
         journal: &mut Journal,
@@ -2564,38 +2601,19 @@ pub fn run_collector_loop(config_path: &str, once: bool) -> io::Result<()> {
             }
         };
 
-        for line in String::from_utf8_lossy(&list).lines() {
-            if journal.is_poisoned() {
-                return Err(io_error(
-                    "collector journal is poisoned after a persistence failure; stopping",
-                ));
-            }
-            let mut w = line.split_whitespace();
-            let (Some(run), Some(id)) = (w.next(), w.next()) else {
-                continue;
-            };
-            if !is_valid_hex16(id) || !is_valid_run_name(run) {
-                continue;
-            }
-            while !is_mac_memory_healthy() {
-                thread::sleep(Duration::from_secs(5));
-            }
-            if let Err(e) = collector.process_job(&mut journal, run, id, epoch) {
-                eprintln!("{run} {id}: {e}");
-                if journal.is_poisoned() {
-                    return Err(io_error(format!(
-                        "collector journal became poisoned while processing {run} {id}: {e}"
-                    )));
-                }
-                if once {
-                    return Err(e);
-                }
-                need_fence = true;
-                break;
-            }
-        }
+        let listed = String::from_utf8_lossy(&list);
+        let answered = collector.answer_listed(&mut journal, &listed, &mut epoch);
         if once {
-            return Ok(());
+            return answered.and_then(|(_, failed)| failed.map_or(Ok(()), Err));
+        }
+        match answered {
+            // `job-list` names the same jobs again at once.
+            Ok((0, Some(_))) => thread::sleep(Duration::from_secs(10)),
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("{e}");
+                need_fence = true;
+            }
         }
     }
 }

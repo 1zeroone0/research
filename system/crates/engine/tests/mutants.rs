@@ -905,6 +905,16 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "C10",
+        desc: "a job that can't be answered holds up those after it",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_job_that_keeps_failing",
+        expected_reason: "a job waits behind one that can't be answered",
+        real: "            failed = Some(e);\n            *epoch = self.fence(*epoch)?;",
+        wrong: "            failed = Some(e);\n            break;",
+        ..PLAIN
+    },
+    Mutant {
         id: "C11",
         desc: "a job that outlived its collector goes on",
         file: COLLECTOR,
@@ -921,6 +931,7 @@ const COMPUTER: &str = "crates/host/src/computer.rs";
 const LAB: &str = "crates/host/src/lab.rs";
 const EVIDENCE: &str = "crates/host/src/evidence.rs";
 const OWNER: &str = "crates/host/src/owner.rs";
+const DAEMONS: &str = "crates/host/src/daemons.rs";
 
 /// What `lab-host` does outside the engine. The tests of `run_plan.rs` and `computer.rs` run it on a
 /// made-up machine (`test_machine.rs`), which there is on a Mac only.
@@ -1107,6 +1118,16 @@ const HOST_MUTANTS: &[Mutant] = &[
         expected_reason: "a reply was replaced",
         real: "libc::linkat(dir_fd, tmp_c.as_ptr(), dir_fd, reply_c.as_ptr(), 0)",
         wrong: "libc::renameat(dir_fd, tmp_c.as_ptr(), dir_fd, reply_c.as_ptr())",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M54",
+        desc: "a job is taken that may not read back under its name",
+        file: DAEMONS,
+        test_filter: "daemons::tests::a_job_reads_back",
+        expected_reason: "a job was taken that may not read back under its name",
+        real: r#"    if !head["args"].as_array().is_some_and(are_words) || !head["again"].is_u64() {"#,
+        wrong: r#"    if false && !head["args"].as_array().is_some_and(are_words) {"#,
         ..PLAIN
     },
 ];

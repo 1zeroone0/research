@@ -33,7 +33,7 @@ impl Bench {
         let lab = format!(
             "case \"$1\" in\n\
              job-get) cat '{d}/request' ;;\n\
-             job-put) cat > '{d}/put'; [ ! -e '{d}/refuse' ] ;;\n\
+             job-put) cat > '{d}/put'; echo \"$3\" >> '{d}/answered'; [ ! -e '{d}/refuse' ] ;;\n\
              job-fence) cat '{d}/epoch' ;;\n\
              *) exit 1 ;;\nesac\n"
         );
@@ -222,6 +222,20 @@ fn an_epoch_older_than_the_last_is_refused() {
     fs::write(bench.dir.join("epoch"), "3\n").unwrap();
     assert_eq!(collector.fence(2).unwrap(), 3);
     assert!(collector.fence(4).is_err(), "job-fence went back to an older epoch and was believed");
+}
+
+#[test]
+fn a_job_that_keeps_failing_does_not_hold_up_the_others() {
+    let bench = Bench::new("queue");
+    fs::write(bench.dir.join("epoch"), "2\n").unwrap();
+    let (collector, mut journal, mut epoch) = (bench.collector(), bench.journal(), 1);
+    // `lab` serves the same job under both names, so the first never matches its own.
+    let listed = format!("{RUN} 0123456789abcdef\n{RUN} {}\n", bench.id);
+    let (answered, failed) = collector.answer_listed(&mut journal, &listed, &mut epoch).unwrap();
+    let sent = fs::read_to_string(bench.dir.join("answered")).unwrap_or_default();
+    assert_eq!(sent, format!("{}\n", bench.id), "a job waits behind one that can't be answered");
+    assert_eq!((answered, epoch), (1, 2), "it is answered under a new epoch");
+    assert!(failed.unwrap().to_string().contains("does not match its name"));
 }
 
 /// Its paths are the next job's too.

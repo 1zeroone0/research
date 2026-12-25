@@ -580,6 +580,12 @@ pub fn handle_inkling_job_request(
     admission_lock: &Mutex<()>,
 ) -> io::Result<()> {
     let (head, body) = read_frame(conn)?;
+    // What names a job must read back as it was written, or the Mac can't find it under its name. Some
+    // fractions don't.
+    let are_words = |args: &Vec<Value>| args.iter().all(Value::is_string);
+    if !head["args"].as_array().is_some_and(are_words) || !head["again"].is_u64() {
+        return Err(invalid_data_error("a job needs a list of words `args` and a whole number `again`"));
+    }
     let id = encode_hex(&job_content_hash(&head, &body)[..8]);
     let request = dir.join(format!("{id}.request"));
     let guest_marker = dir.join(format!("{id}.guest"));
@@ -931,5 +937,33 @@ mod tests {
         write_frame(&mut client2, &head2, b"xyz").unwrap();
         let err = handle_inkling_job_request(&server2, &dir.0, &lock).unwrap_err();
         assert!(err.to_string().contains("may send 1 Inkling jobs"));
+    }
+
+    /// The Mac reads the request back, and looks for it under the hash of what it read.
+    #[test]
+    fn a_job_reads_back_under_its_name_or_is_refused() {
+        let dir = TempDir::new("queue-name");
+        fs::write(dir.0.join("limit"), b"99\n").unwrap();
+        let heads = [
+            r#"{"args":["base","a.py"],"again":1.0303030303030303000,"bytes":0}"#,
+            r#"{"args":["base",0.9090909090909091234],"again":0,"bytes":0}"#,
+            r#"{"args":"base","again":0,"bytes":0}"#,
+            r#"{"args":["base","a.py"],"again":-1,"bytes":0}"#,
+            r#"{"args":["base","a.py"],"bytes":0}"#,
+        ];
+        for head in heads {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(format!("{head}\n").as_bytes()).unwrap();
+            drop(client);
+            let (at, lock) = (dir.0.clone(), Mutex::new(()));
+            // Once taken, a job waits for its reply for ever, so look from outside.
+            let handled = thread::spawn(move || handle_inkling_job_request(&server, &at, &lock));
+            let is_taken = || fs::read_dir(&dir.0).unwrap().count() > 1;
+            while !handled.is_finished() && !is_taken() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!is_taken(), "a job was taken that may not read back under its name: {head}");
+            assert!(handled.join().unwrap().is_err());
+        }
     }
 }
