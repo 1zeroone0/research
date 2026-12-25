@@ -384,6 +384,25 @@ impl SystemdHost {
             .scan()
     }
 
+    /// Inspects only the named active runs (`(run_name, expected_computer_id)`), never scanning
+    /// historical runs in `runs/`.
+    pub fn inspect_runs(
+        &self,
+        targets: &[(&str, &str)],
+    ) -> io::Result<BTreeMap<String, ComputerRun>> {
+        let active_units = computer::list_active_systemd_units()?;
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut found = BTreeMap::new();
+        for &(run_name, expected_cid) in targets {
+            if let Some((cid, c)) = index.inspect_one(run_name, &active_units)? {
+                if cid == expected_cid {
+                    found.insert(run_name.to_owned(), c);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Finishes the starts that an earlier process of this plan had under way when it died. What it had
     /// yet to stop, the engine stops: its attempt is still active.
     pub fn take_up_starts(&self, plan_id: &str) -> io::Result<()> {
@@ -704,21 +723,23 @@ impl PlanRun {
             .collect()
     }
 
-    /// Looks once at every active attempt. Returns whether any of them was settled.
+    /// Looks once at every active attempt without scanning historical runs. Returns whether any
+    /// of them was settled.
     fn poll_active(&mut self) -> io::Result<bool> {
         let active = self.active_attempts();
         if active.is_empty() {
             return Ok(false);
         }
-        let runs = self.engine.host().list_runs()?;
+        let targets: Vec<(&str, &str)> = active
+            .iter()
+            .map(|at| (at.run_name.as_str(), at.computer_id.as_str()))
+            .collect();
+        let runs = self.engine.host().inspect_runs(&targets)?;
         let mut any_settled = false;
         let mut ended = Vec::new();
         for at in &active {
             // The computer may since have been discarded, and even made again under another name.
-            let run = runs
-                .get(&at.computer_id)
-                .filter(|c| c.run == at.run_name);
-            let Some(run) = run else {
+            let Some(run) = runs.get(&at.run_name) else {
                 any_settled |= self.engine.on_attempt_failed(
                     at.node,
                     at.attempt,

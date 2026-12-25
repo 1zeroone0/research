@@ -357,16 +357,33 @@ pub fn validate_definition(definition: &Value) -> io::Result<()> {
     }
 }
 
+/// Number of `/30` subnets inside `10.231.0.0/16` (`256 * 64 = 16,384`).
+pub const RUN_IPV4_SLOTS: u32 = 16_384;
+
+/// Maps any run number onto its `/30` subnet slot in `10.231.0.0/16`.
+pub fn run_ipv4_slot(run_num: u32) -> u32 {
+    run_num % RUN_IPV4_SLOTS
+}
+
+/// Returns `(gateway, guest)` IPv4 addresses for `run_num` inside `10.231.0.0/16`.
+pub fn run_ipv4_addresses(run_num: u32) -> (String, String) {
+    let slot = run_ipv4_slot(run_num);
+    let third = slot / 64;
+    let base = (slot % 64) * 4;
+    (
+        format!("10.231.{third}.{}", base + 1),
+        format!("10.231.{third}.{}", base + 2),
+    )
+}
+
 /// Formats `/run/lab/{run}/machine` environment file according to the computer's network mode.
 pub fn format_machine_env(definition: &Value, run_num: u32) -> String {
     if definition["network"] == "internet" {
-        let address = |last: u32| format!("10.231.{}.{}", run_num / 64, (run_num % 64) * 4 + last);
+        let (gateway, address) = run_ipv4_addresses(run_num);
         format!(
-            "PROCESSORS={}\nMEMORY={}\nNETWORK=internet\nADDRESS={}\nGATEWAY={}\nTAP=lab{run_num}\nNET_ARG=--net tap=lab{run_num},mac=02:00:00:00:00:02\n",
+            "PROCESSORS={}\nMEMORY={}\nNETWORK=internet\nADDRESS={address}\nGATEWAY={gateway}\nTAP=lab{run_num}\nNET_ARG=--net tap=lab{run_num},mac=02:00:00:00:00:02\n",
             definition["processors"],
             definition["memory"],
-            address(2),
-            address(1),
         )
     } else {
         format!(
@@ -554,6 +571,16 @@ mod tests {
         let env_inet = format_machine_env(&d, 5);
         assert!(env_inet.contains("ADDRESS=10.231.0.22\n"));
         assert!(env_inet.contains("GATEWAY=10.231.0.21\n"));
+        // Run numbers past 9999 and across the 16,384 IPv4 wrap stay valid inside 10.231.0.0/16.
+        assert_eq!(run_ipv4_addresses(9999), ("10.231.156.61".into(), "10.231.156.62".into()));
+        assert_eq!(run_ipv4_addresses(10_000), ("10.231.156.65".into(), "10.231.156.66".into()));
+        assert_eq!(run_ipv4_addresses(16_383), ("10.231.255.253".into(), "10.231.255.254".into()));
+        assert_eq!(run_ipv4_addresses(16_384), ("10.231.0.1".into(), "10.231.0.2".into()));
+        assert_eq!(run_ipv4_addresses(16_385), run_ipv4_addresses(1));
+        let env_wrap = format_machine_env(&d, 16_384);
+        assert!(env_wrap.contains("ADDRESS=10.231.0.2\n"));
+        assert!(env_wrap.contains("GATEWAY=10.231.0.1\n"));
+        assert!(env_wrap.contains("TAP=lab16384\n"));
         assert!(format_systemd_limits_conf(&d).contains("RuntimeMaxSec=30min\n"));
         let about = format_agent_environment_summary(&d, "a", &["b"]);
         assert!(about.contains("30 minutes"));

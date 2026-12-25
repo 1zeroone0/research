@@ -237,9 +237,25 @@ if len(sys.argv) == 1: # the test
         invoke_ev = json.loads(open(f"{state_loop}/jobs.jsonl").readline())
         assert invoke_ev["event"] == "invoke" and invoke_ev["what"]["args"] == ["turn", "post"], f"bad invoke args: {invoke_ev}"
 
+    # Regression 4: work.py parses 4+ digit run names (r9999 -> r10000 -> r16384).
+    def test_work_py_run_number_regex():
+        src = open(f"{root}/system/hosts/mac/work.py", encoding="utf-8").read()
+        m = re.search(r're\.search\(r"([^"]+)", unit\)', src)
+        assert m is not None, "could not find unit run-name regex in work.py"
+        pat = m.group(1)
+        for unit, expected in (
+            ("computer@r0001.service", "r0001"),
+            ("computer@r9999.service", "r9999"),
+            ("computer@r10000.service", "r10000"),
+            ("agent-r16384-a-1.service", "r16384"),
+        ):
+            got = re.search(pat, unit.removesuffix(".service"))
+            assert got and got[0] == expected, f"work.py regex {pat!r} got {got} on {unit}"
+
     check("facts.py handles minutes=None without crashing", test_facts_minutes_none)
     check("turn driver parser handles optional prefix, malformed JSON, and missing chat_template", test_turn_driver_parser_and_template)
     check("lab-collect never reports status=done on non-zero turn exit or malformed_tool_call", test_lab_collect_turn_failures)
+    check("work.py parses run numbers past r9999 (r10000, r16384)", test_work_py_run_number_regex)
 
     print(f"{total} checks, {wrong} wrong"); sys.exit(wrong > 0)
 

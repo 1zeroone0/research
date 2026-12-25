@@ -698,11 +698,8 @@ pub fn net_up_commands(run_num: u32, machine_env: &str) -> Vec<(String, Vec<Stri
         return Vec::new();
     }
     let tap = format!("lab{run_num}");
-    let gateway_cidr = format!(
-        "10.231.{}.{}/30",
-        run_num / 64,
-        (run_num % 64) * 4 + 1
-    );
+    let (gateway, _) = lab_primitives::schema::run_ipv4_addresses(run_num);
+    let gateway_cidr = format!("{gateway}/30");
     vec![
         (
             "ip".to_owned(),
@@ -1995,6 +1992,12 @@ mod tests {
 
         let online = "PROCESSORS=4\nMEMORY=4\nNETWORK=internet\nADDRESS=10.231.0.22\nGATEWAY=10.231.0.21\nTAP=lab5\nNET_ARG=--net tap=lab5,mac=02:00:00:00:00:02\n";
         assert_eq!(net_up_commands(5, online).len(), 4);
+        let wrapped_cmds = net_up_commands(16_384, online);
+        assert_eq!(wrapped_cmds[0].1[2], "lab16384");
+        assert_eq!(wrapped_cmds[2].1[2], "10.231.0.1/30");
+        let ten_k_cmds = net_up_commands(10_000, online);
+        assert_eq!(ten_k_cmds[0].1[2], "lab10000");
+        assert_eq!(ten_k_cmds[2].1[2], "10.231.156.65/30");
 
         assert!((parse_loadavg("1.25 0.90 0.50 2/300 12345\n").unwrap() - 1.25).abs() < 1e-9);
         let meminfo = "MemTotal:       65536000 kB\nMemAvailable:   45088768 kB\n";

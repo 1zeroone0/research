@@ -58,7 +58,7 @@ def rows(since):
         p = json.load(open(f)); [where.__setitem__(i, (p["name"], g, n, p["computers"][i])) for g, v in p["names"].items() for n, i in v.items()]
     texts, made = {}, []
     for r in journal(since):
-        unit = r["UNIT"].removesuffix(".service"); run = re.search(r"r\d{4}", unit)[0]; name, group, what, d = where.get(status.get(run, {}).get("id"), ("?", "?", "?", {})); wall = seconds(r["MESSAGE"].split(" over ")[-1].split(" wall")[0]) if " over " in r["MESSAGE"] else None
+        unit = r["UNIT"].removesuffix(".service"); run = re.search(r"r\d{4,}", unit)[0]; name, group, what, d = where.get(status.get(run, {}).get("id"), ("?", "?", "?", {})); wall = seconds(r["MESSAGE"].split(" over ")[-1].split(" wall")[0]) if " over " in r["MESSAGE"] else None
         row = {"machine": "minisforum", "run": run, "experiment": name, "group": group, "what": what, "ended": int(r["__REALTIME_TIMESTAMP"]) / 1e6, "seconds": wall, "cpu_seconds": int(r["CPU_USAGE_NSEC"]) / 1e9, "memory_mb": int(r.get("MEMORY_PEAK", 0)) >> 20,
             "read_mb": int(r.get("IO_METRIC_READ_BYTES", 0)) >> 20, "written_mb": int(r.get("IO_METRIC_WRITE_BYTES", 0)) >> 20}
         if unit.startswith("agent-"):

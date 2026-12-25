@@ -3,12 +3,22 @@
 use crate::io::io_error;
 use std::io;
 
-/// Strict run name syntax: `^r[0-9]{4}$`.
+/// Largest canonical run number (`r999999999`): 9 digits fits `u32` without overflow on `+ 1`
+/// and keeps Linux TAP names `lab{n}` (max 12 chars) well within `IFNAMSIZ - 1` (15).
+pub const MAX_RUN_NUMBER: u32 = 999_999_999;
+
+/// Strict canonical run name syntax: `r` followed by 4 digits (`r0000`..`r9999`) or
+/// 5 to 9 digits with no leading zero (`r10000`..`r999999999`).
 pub fn is_valid_run_name(s: &str) -> bool {
-    s.len() == 5 && s.starts_with('r') && s[1..].bytes().all(|b| b.is_ascii_digit())
+    let Some(digits) = s.strip_prefix('r') else {
+        return false;
+    };
+    (4..=9).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (digits.len() == 4 || !digits.starts_with('0'))
 }
 
-/// Parses a strict `^r[0-9]{4}$` run name into its numeric index (`0..=9999`).
+/// Parses a strict canonical run name into its numeric index (`0..=MAX_RUN_NUMBER`).
 pub fn parse_run_number(run: &str) -> io::Result<u32> {
     if !is_valid_run_name(run) {
         return Err(io_error("not a run name"));
@@ -114,11 +124,23 @@ mod tests {
 
     #[test]
     fn validators_accept_canonical_inputs_and_reject_injections() {
+        assert!(is_valid_run_name("r0000"));
         assert!(is_valid_run_name("r0001"));
+        assert!(is_valid_run_name("r9999"));
+        assert!(is_valid_run_name("r10000"));
+        assert!(is_valid_run_name("r16384"));
+        assert!(is_valid_run_name("r999999999"));
         assert_eq!(parse_run_number("r0042").unwrap(), 42);
+        assert_eq!(parse_run_number("r9999").unwrap(), 9999);
+        assert_eq!(parse_run_number("r10000").unwrap(), 10_000);
+        assert_eq!(parse_run_number("r16384").unwrap(), 16_384);
+        assert_eq!(parse_run_number("r999999999").unwrap(), MAX_RUN_NUMBER);
         assert!(!is_valid_run_name("r001"));
+        assert!(!is_valid_run_name("r00001"));
+        assert!(!is_valid_run_name("r1000000000"));
         assert!(!is_valid_run_name("../r0001"));
         assert!(parse_run_number("r0001;id").is_err());
+        assert!(parse_run_number("r10000;id").is_err());
 
         assert!(is_valid_hex16("0123456789abcdef"));
         assert!(!is_valid_hex16("0123456789ABCDEF"));
@@ -146,6 +168,8 @@ mod tests {
         assert!(!is_valid_checkpoint_name("UPPER"));
 
         assert!(is_valid_snapshot_name("r0001-1"));
+        assert!(is_valid_snapshot_name("r10000-1"));
+        assert!(is_valid_snapshot_name("r16384-12"));
         assert!(!is_valid_snapshot_name("../r0001-1"));
         assert!(!is_valid_snapshot_name("r0001-"));
 

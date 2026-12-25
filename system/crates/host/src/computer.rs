@@ -29,10 +29,10 @@ use lab_primitives::{
     schema::{
         agent_cli_memory_budget_mb, build_exclude_file, computer_id, disk_size_bytes,
         format_agent_environment_summary, format_machine_env, format_systemd_limits_conf,
-        systemd_limits, validate_definition, validate_exclude_list, vm_memory_budget_mb,
-        RequestState, SYSTEMD_LIMIT_PROPERTIES,
+        run_ipv4_slot, systemd_limits, validate_definition, validate_exclude_list,
+        vm_memory_budget_mb, RequestState, SYSTEMD_LIMIT_PROPERTIES,
     },
-    validate::{is_valid_run_name, parse_run_number},
+    validate::{is_valid_run_name, parse_run_number, MAX_RUN_NUMBER},
 };
 use rules::Start;
 use serde_json::{json, Map, Value};
@@ -394,6 +394,38 @@ pub struct RunIndex {
 }
 
 impl RunIndex {
+    /// Inspects one known run without scanning the rest of `runs/`. Returns `Ok(None)` if it is
+    /// missing or discarded. Reuses the cached manifest when unchanged on disk.
+    pub fn inspect_one(
+        &mut self,
+        run: &str,
+        active_units: &BTreeSet<String>,
+    ) -> io::Result<Option<(String, ComputerRun)>> {
+        self.inspect_one_in(&state_path("runs"), run, active_units)
+    }
+
+    fn inspect_one_in(
+        &mut self,
+        runs_dir: &Path,
+        run: &str,
+        active_units: &BTreeSet<String>,
+    ) -> io::Result<Option<(String, ComputerRun)>> {
+        let dir = runs_dir.join(run);
+        if dir.join("discarded").exists() {
+            self.manifests.remove(run);
+            return Ok(None);
+        }
+        let manifest = match IndexedManifest::open(&dir, self.manifests.remove(run)) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let cid = manifest.computer_id.clone();
+        let c = observe_run(&dir, run, Arc::clone(&manifest.definition), active_units);
+        self.manifests.insert(run.to_owned(), manifest);
+        Ok(Some((cid, c)))
+    }
+
     /// Lists every non-discarded computer run, keyed by content-addressed `computer_id`.
     pub fn scan(&mut self) -> io::Result<BTreeMap<String, ComputerRun>> {
         self.scan_in(&state_path("runs"), &list_active_systemd_units()?)
@@ -682,10 +714,13 @@ fn allocate_run_id_in(next_path: &Path) -> io::Result<String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => 1,
         Err(e) => return Err(e),
     };
-    if n > 9999 {
+    if n > MAX_RUN_NUMBER {
         return Err(io_error("out of run numbers"));
     }
-    write_file_atomic(next_path, format!("{}\n", n + 1).as_bytes())?;
+    let next = n
+        .checked_add(1)
+        .ok_or_else(|| io_error("out of run numbers"))?;
+    write_file_atomic(next_path, format!("{next}\n").as_bytes())?;
     Ok(format!("r{n:04}"))
 }
 
@@ -1099,12 +1134,26 @@ fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Sta
             ));
         }
     }
+    let n = parse_run_number(run_name)?;
+    if d["network"] == "internet" {
+        if let Some(other) = active_ipv4_collision(
+            &runs_dir,
+            Path::new(LAB_RUNTIME_ROOT),
+            &holding,
+            run_name,
+            n,
+        )? {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{run_name} shares IPv4 address with active {other}"),
+            ));
+        }
+    }
     PlanOwner::replace(&run_dir, by)?; // before it counts as on
     match fs::remove_file(run_dir.join(evidence::SEAL)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {} // its files may change from now on
     }
-    let n = parse_run_number(run_name)?;
     let jobs = state_path("jobs").join(run_name);
     fs::create_dir_all(&jobs)?;
     write_file_atomic(&jobs.join("limit"), d["inkling"].to_string().as_bytes())?;
@@ -1121,6 +1170,51 @@ fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Sta
     set_unit_limits(run_name, d)?;
     exec_checked("systemctl", ["start", &unit])?;
     Ok(Started::On)
+}
+
+/// Returns the name of another simultaneously active/on internet computer that maps to the same
+/// wrapped `/30` subnet (`run_num % 16384`), if any. Caller holds the lab lock.
+fn active_ipv4_collision(
+    runs_dir: &Path,
+    runtime_root: &Path,
+    holding: &BTreeSet<String>,
+    run_name: &str,
+    run_num: u32,
+) -> io::Result<Option<String>> {
+    let target_slot = run_ipv4_slot(run_num);
+    let mut active_runs: BTreeSet<String> = holding
+        .iter()
+        .filter_map(|u| u.strip_prefix("computer@"))
+        .filter(|r| is_valid_run_name(r))
+        .map(str::to_owned)
+        .collect();
+    match fs::read_dir(runtime_root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                if let Ok(name) = entry.file_name().into_string() {
+                    if is_valid_run_name(&name) {
+                        active_runs.insert(name);
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    active_runs.remove(run_name);
+    for other in active_runs {
+        let other_num = parse_run_number(&other)?;
+        if run_ipv4_slot(other_num) != target_slot {
+            continue;
+        }
+        let mut manifest = open_regular_nofollow(&runs_dir.join(&other).join("manifest.json"))?;
+        let def = read_manifest_definition(&mut manifest)?;
+        if def["network"] == "internet" {
+            return Ok(Some(other));
+        }
+    }
+    Ok(None)
 }
 
 /// The units of all computers that have memory or are about to, each with its state. One that is
@@ -1411,8 +1505,16 @@ mod tests {
             );
         }
 
-        // Exhaustion (> 9999) must fail.
-        fs::write(&next, "10000\n").unwrap();
+        // Past r9999: r9999 -> r10000 -> r16384 work cleanly.
+        fs::write(&next, "9999\n").unwrap();
+        assert_eq!(allocate_run_id_in(&next).unwrap(), "r9999");
+        assert_eq!(allocate_run_id_in(&next).unwrap(), "r10000");
+        fs::write(&next, "16384\n").unwrap();
+        assert_eq!(allocate_run_id_in(&next).unwrap(), "r16384");
+        assert_eq!(allocate_run_id_in(&next).unwrap(), "r16385");
+
+        // Exhaustion (> MAX_RUN_NUMBER) must fail cleanly.
+        fs::write(&next, format!("{}\n", MAX_RUN_NUMBER + 1)).unwrap();
         assert!(allocate_run_id_in(&next).is_err());
 
         // Symlink at `next` must fail closed.
@@ -1725,5 +1827,82 @@ mod tests {
 
         fs::remove_file(runs.join("r0003/manifest.json")).unwrap();
         assert!(promised_memory_mb(runs, &on).is_err());
+    }
+
+    #[test]
+    fn active_ipv4_collision_refuses_wrapped_active_internet_pair_and_allows_others() {
+        let tmp = TempDir::new("ipv4-collision");
+        let (runs, runtime) = (tmp.0.join("runs"), tmp.0.join("run"));
+        fs::create_dir_all(&runs).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        let make = |run: &str, network: &str| {
+            let dir = runs.join(run);
+            fs::create_dir_all(&dir).unwrap();
+            let def = json!({"memory": 1, "network": network, "agents": {}});
+            fs::write(dir.join("manifest.json"), json!({"definition": def}).to_string()).unwrap();
+        };
+        make("r0001", "internet");
+        make("r0002", "internet");
+        make("r16384", "none");
+        make("r16385", "internet");
+        make("r32768", "internet");
+
+        // r0001 and r16385 share slot 1: active r0001 blocks r16385.
+        let holding = units(&["computer@r0001", "computer@r0002"]);
+        assert_eq!(
+            active_ipv4_collision(&runs, &runtime, &holding, "r16385", 16_385).unwrap().as_deref(),
+            Some("r0001")
+        );
+        // Different slot (r32768 is slot 0): no collision with r0001/r0002.
+        assert_eq!(
+            active_ipv4_collision(&runs, &runtime, &holding, "r32768", 32_768).unwrap(),
+            None
+        );
+        // Active non-internet computer in same slot (r16384, slot 0) does NOT collide.
+        let holding_none = units(&["computer@r16384"]);
+        assert_eq!(
+            active_ipv4_collision(&runs, &runtime, &holding_none, "r32768", 32_768).unwrap(),
+            None
+        );
+        // Runtime dir alone (still tearing down net@) also blocks a colliding internet start.
+        fs::create_dir_all(runtime.join("r0001")).unwrap();
+        assert_eq!(
+            active_ipv4_collision(&runs, &runtime, &units(&[]), "r16385", 16_385).unwrap().as_deref(),
+            Some("r0001")
+        );
+        // Self does not collide with self; once r0001 is off, r16385 is free.
+        assert_eq!(
+            active_ipv4_collision(&runs, &runtime, &units(&[]), "r0001", 1).unwrap(),
+            None
+        );
+        fs::remove_dir_all(runtime.join("r0001")).unwrap();
+        assert_eq!(
+            active_ipv4_collision(&runs, &runtime, &units(&[]), "r16385", 16_385).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn inspect_one_reads_only_the_target_run_without_scanning_history() {
+        let tmp = TempDir::new("inspect-one");
+        let runs = &tmp.0;
+        write_run(runs, "r0001", 1, Some("0"));
+        write_run(runs, "r10000", 2, None);
+        // An unrelated corrupt run in history must NOT break targeted inspection of r10000!
+        fs::create_dir_all(runs.join("r0002")).unwrap();
+        fs::write(runs.join("r0002/manifest.json"), b"{corrupt").unwrap();
+
+        let mut index = RunIndex::default();
+        let on = units(&["computer@r10000", "share@r10000", "agent-r10000-a-1"]);
+        let (cid, c) = index.inspect_one_in(runs, "r10000", &on).unwrap().unwrap();
+        assert_eq!(c.run, "r10000");
+        assert!(c.active && c.share_active);
+        assert_eq!(c.agents["a"], [RequestState::Running]);
+        assert_eq!(cid, computer_id(&c.definition));
+
+        // Discarded and missing runs return Ok(None).
+        fs::write(runs.join("r10000/discarded"), "").unwrap();
+        assert!(index.inspect_one_in(runs, "r10000", &on).unwrap().is_none());
+        assert!(index.inspect_one_in(runs, "r99999", &on).unwrap().is_none());
     }
 }
