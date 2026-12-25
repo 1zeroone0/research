@@ -7,8 +7,9 @@ set -eu; cd "$(dirname "$0")/../../.."; top=$PWD; agents=$HOME/Library/LaunchAge
 for name in collect copy; do launchctl bootout "gui/$(id -u)/research.$name" 2>/dev/null || true; rm -f "$agents/research.$name.plist"; done
 [ "${1-}" != off ] || exit 0
 
+# Compiled now, because a job may not write there: a turn would compile all of mlx_vlm again each time.
 export UV_PYTHON_INSTALL_DIR="$top/data/python/versions" UV_PROJECT_ENVIRONMENT="$top/data/python/packages"
-uv sync --quiet --locked --managed-python --link-mode copy --project system/hosts/mac/python
+uv sync --quiet --locked --managed-python --link-mode copy --compile-bytecode --project system/hosts/mac/python
 cargo build --quiet --release -p lab-collect --manifest-path system/Cargo.toml
 # A copy, so building again can't change a program that is running.
 mkdir -p "$HOME/.local/bin"; cp system/target/release/lab-collect "$HOME/.local/bin/.lab-collect.new"; mv "$HOME/.local/bin/.lab-collect.new" "$HOME/.local/bin/lab-collect"
