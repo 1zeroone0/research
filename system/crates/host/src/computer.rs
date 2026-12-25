@@ -796,38 +796,60 @@ fn read_console_tail(path: &Path, max_bytes: u64) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn copy_dir_cow(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        exec_checked(
+            "cp",
+            [
+                "-aT",
+                "--reflink=always",
+                path_to_str(src)?,
+                path_to_str(dst)?,
+            ],
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        exec_checked("cp", ["-a", path_to_str(src)?, path_to_str(dst)?])
+    }
+}
+
 fn inherit_conversations_from(old: &Path, new: &Path, d: &Value) -> io::Result<()> {
     let mut manifest_bytes = Vec::new();
     open_regular_nofollow(&old.with_file_name("manifest.json"))?
         .read_to_end(&mut manifest_bytes)?;
     let from: Value = serde_json::from_slice(&manifest_bytes)?;
-    for (a, v) in d["agents"].as_object().unwrap() {
-        if from["definition"]["agents"][a]["cli"] != v["cli"] {
-            return Err(io_error(format!(
-                "there is no conversation for {a} to continue"
-            )));
-        }
-    }
     // Reject any symlink in the parent conversation tree BEFORE copying.
     verify_tree_has_no_symlinks(old)?;
     for entry in fs::read_dir(old)? {
         let entry = entry?;
         let to = new.join(entry.file_name());
         fs::create_dir(&to)?;
-        exec_checked(
-            "cp",
-            [
-                "-aT",
-                "--reflink=always",
-                path_to_str(&entry.path())?,
-                path_to_str(&to.join("before"))?,
-            ],
-        )?;
+        copy_dir_cow(&entry.path(), &to.join("before"))?;
         // Double-check the copied subtree contains zero symlinks.
         verify_tree_has_no_symlinks(&to.join("before"))?;
+        let same_cli = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| {
+                let parent_cli = from["definition"]["agents"]
+                    .get(name)?
+                    .get("cli")?
+                    .as_str()?;
+                let child_cli = d["agents"].get(name)?.get("cli")?.as_str()?;
+                Some(parent_cli == child_cli)
+            })
+            .unwrap_or(false);
         let native = to.join("before/native");
-        if native.exists() {
-            fs::rename(&native, to.join("native"))?;
+        if let Ok(meta) = fs::symlink_metadata(&native) {
+            if same_cli && meta.is_dir() {
+                fs::rename(&native, to.join("native"))?;
+            } else if meta.is_dir() {
+                fs::remove_dir_all(&native)?;
+            } else {
+                fs::remove_file(&native)?;
+            }
         }
     }
     Ok(())
@@ -1357,6 +1379,18 @@ pub fn prepare_agent_request(
     n: usize,
 ) -> io::Result<AgentRequestSpec> {
     let c = inspect_run(run_name)?;
+    let ready = is_ready(&Path::new(LAB_RUNTIME_ROOT).join(run_name))?;
+    prepare_agent_request_in(&state_path("runs"), run_name, agent, n, &c, ready)
+}
+
+fn prepare_agent_request_in(
+    runs_dir: &Path,
+    run_name: &str,
+    agent: &str,
+    n: usize,
+    c: &ComputerRun,
+    ready: bool,
+) -> io::Result<AgentRequestSpec> {
     let d = &c.definition;
     let asked = c
         .agents
@@ -1370,7 +1404,7 @@ pub fn prepare_agent_request(
     if !c.active {
         return Err(io_error(format!("{run_name} is not running")));
     }
-    if !is_ready(&Path::new(LAB_RUNTIME_ROOT).join(run_name))? {
+    if !ready {
         return Err(io_error(format!("{run_name} is still starting")));
     }
     if asked.len() != n - 1 || asked.iter().any(|r| *r != RequestState::Finished) {
@@ -1381,7 +1415,7 @@ pub fn prepare_agent_request(
     let agents_uid = lab::lookup_uid("agents")?;
     let agents_gid = lab::lookup_gid("agents")?;
 
-    let conv_root = state_path("runs").join(run_name).join("conversations");
+    let conv_root = runs_dir.join(run_name).join("conversations");
     let folder = conv_root.join(agent);
     match fs::symlink_metadata(&folder) {
         Ok(meta) => {
@@ -1426,7 +1460,9 @@ pub fn prepare_agent_request(
     f.sync_all()?;
     fsync_dir(&folder)?;
 
-    let continues = n > 1 || d["conversation"] == true;
+    let inherited_native =
+        fs::symlink_metadata(folder.join("native")).is_ok_and(|m| m.is_dir());
+    let continues = n > 1 || (d["conversation"] == true && inherited_native);
     let others: Vec<_> = c
         .agents
         .keys()
@@ -1602,6 +1638,167 @@ mod tests {
         let err = inherit_conversations_from(&old_conv, &new_conv, &def).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(!new_conv.join("a").exists());
+    }
+
+    fn make_parent_with_claude_conversation(root: &Path) -> PathBuf {
+        let parent_dir = root.join("parent");
+        let old_conv = parent_dir.join("conversations");
+        fs::create_dir_all(old_conv.join("first/native/claude")).unwrap();
+        fs::write(old_conv.join("first/1-prompt.txt"), "initial prompt").unwrap();
+        fs::write(old_conv.join("first/1.jsonl"), "{\"text\":\"parent reply\"}\n").unwrap();
+        fs::write(old_conv.join("first/native/claude/session.jsonl"), "claude-state").unwrap();
+        let parent_def = json!({
+            "processors": 4,
+            "memory": 4,
+            "disk": 20,
+            "minutes": null,
+            "network": "none",
+            "inkling": 0,
+            "inherits": null,
+            "conversation": false,
+            "work": {},
+            "sample": 1,
+            "agents": {
+                "first": { "cli": "claude", "model": "claude-opus-5-6", "effort": "high", "requests": ["initial prompt"] }
+            }
+        });
+        fs::write(
+            parent_dir.join("manifest.json"),
+            json!({"definition": parent_def}).to_string(),
+        )
+        .unwrap();
+        old_conv
+    }
+
+    fn child_def_with_agent(name: &str, cli: &str, model: &str) -> Value {
+        json!({
+            "processors": 4,
+            "memory": 4,
+            "disk": 20,
+            "minutes": null,
+            "network": "none",
+            "inkling": 0,
+            "inherits": {"computer": "0123456789abcdef", "folder": "."},
+            "conversation": true,
+            "work": {},
+            "sample": 1,
+            "agents": {
+                name: { "cli": cli, "model": model, "effort": "high", "requests": ["req 1", "req 2"] }
+            }
+        })
+    }
+
+    #[test]
+    fn inherit_conversations_cross_agent_and_cross_cli_reads_before_without_continuing() {
+        let dir = TempDir::new("inherit-cross-agent");
+        let old_conv = make_parent_with_claude_conversation(&dir.0);
+        let runs_dir = dir.0.join("runs");
+        let child_conv = runs_dir.join("r0002/conversations");
+        fs::create_dir_all(&child_conv).unwrap();
+
+        // README.md pattern: parent has `first` (claude), child has `second` (codex), conversation = true.
+        let child_def = child_def_with_agent("second", "codex", "gpt-6.3-astra");
+        inherit_conversations_from(&old_conv, &child_conv, &child_def).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(child_conv.join("first/before/1-prompt.txt")).unwrap(),
+            "initial prompt"
+        );
+        assert_eq!(
+            fs::read_to_string(child_conv.join("first/before/1.jsonl")).unwrap(),
+            "{\"text\":\"parent reply\"}\n"
+        );
+        assert!(!child_conv.join("first/native").exists());
+        assert!(!child_conv.join("first/before/native").exists());
+        assert!(!child_conv.join("second/native").exists());
+
+        let mut run = ComputerRun {
+            run: "r0002".to_owned(),
+            active: true,
+            share_active: true,
+            definition: Arc::new(child_def),
+            agents: BTreeMap::from([("second".to_owned(), vec![])]),
+        };
+        let req1 = prepare_agent_request_in(&runs_dir, "r0002", "second", 1, &run, true).unwrap();
+        assert!(!req1.continues, "new child agent must NOT continue incompatible parent session");
+        // Second request within the same run still continues.
+        run.agents.insert("second".to_owned(), vec![RequestState::Finished]);
+        let req2 = prepare_agent_request_in(&runs_dir, "r0002", "second", 2, &run, true).unwrap();
+        assert!(req2.continues, "n > 1 within the same run must still continue");
+    }
+
+    #[test]
+    fn inherit_conversations_same_name_same_cli_promotes_native_and_continues() {
+        let dir = TempDir::new("inherit-same-cli");
+        let old_conv = make_parent_with_claude_conversation(&dir.0);
+        let runs_dir = dir.0.join("runs");
+        let child_conv = runs_dir.join("r0002/conversations");
+        fs::create_dir_all(&child_conv).unwrap();
+
+        let child_def = child_def_with_agent("first", "claude", "claude-opus-5-6");
+        inherit_conversations_from(&old_conv, &child_conv, &child_def).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(child_conv.join("first/before/1.jsonl")).unwrap(),
+            "{\"text\":\"parent reply\"}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(child_conv.join("first/native/claude/session.jsonl")).unwrap(),
+            "claude-state"
+        );
+        assert!(!child_conv.join("first/before/native").exists());
+
+        let run = ComputerRun {
+            run: "r0002".to_owned(),
+            active: true,
+            share_active: true,
+            definition: Arc::new(child_def),
+            agents: BTreeMap::from([("first".to_owned(), vec![])]),
+        };
+        let req1 = prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true).unwrap();
+        assert!(req1.continues, "same-name same-CLI agent must continue parent session");
+    }
+
+    #[test]
+    fn inherit_conversations_same_name_different_cli_drops_native_and_keeps_before() {
+        let dir = TempDir::new("inherit-diff-cli");
+        let old_conv = make_parent_with_claude_conversation(&dir.0);
+        let runs_dir = dir.0.join("runs");
+        let child_conv = runs_dir.join("r0002/conversations");
+        fs::create_dir_all(&child_conv).unwrap();
+
+        let child_def = child_def_with_agent("first", "codex", "gpt-6.3-astra");
+        inherit_conversations_from(&old_conv, &child_conv, &child_def).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(child_conv.join("first/before/1-prompt.txt")).unwrap(),
+            "initial prompt"
+        );
+        assert_eq!(
+            fs::read_to_string(child_conv.join("first/before/1.jsonl")).unwrap(),
+            "{\"text\":\"parent reply\"}\n"
+        );
+        assert!(
+            !child_conv.join("first/native").exists(),
+            "incompatible native/ must NOT be promoted"
+        );
+        assert!(
+            !child_conv.join("first/before/native").exists(),
+            "incompatible native/ must NOT remain in before/"
+        );
+
+        let mut run = ComputerRun {
+            run: "r0002".to_owned(),
+            active: true,
+            share_active: true,
+            definition: Arc::new(child_def),
+            agents: BTreeMap::from([("first".to_owned(), vec![])]),
+        };
+        let req1 = prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true).unwrap();
+        assert!(!req1.continues, "same-name different-CLI agent must NOT continue");
+        run.agents.insert("first".to_owned(), vec![RequestState::Finished]);
+        let req2 = prepare_agent_request_in(&runs_dir, "r0002", "first", 2, &run, true).unwrap();
+        assert!(req2.continues, "n > 1 within the same run must still continue");
     }
 
     #[test]

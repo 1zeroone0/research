@@ -126,7 +126,7 @@ with subtest("a snapshot of a computer still working: others start from it, and 
     inside(m, "(while true; do date +%s%N >> ticks; sleep 0.01; done) & echo before > moment", True); s = box.succeed(f"{mac} snapshot {m}").strip(); assert s == f"{m}-1"
     inside(m, "echo after > moment; n=$(wc -l < ticks); sleep 0.5; [ $(wc -l < ticks) -gt $n ]", True); assert state(m)["agents"]["z"]["requests"] == ["running"]
     fields = dict(inherits={"snapshot": s, "folder": "."}, agents={"x": shell("grep -c 'from x' /conversations/x/before/1-prompt.txt /conversations/y/before/1.jsonl; cat moment; tail -c 20 ticks")}, conversation=True)
-    box.fail(f"echo {shlex.quote(json.dumps({**plain, **fields, 'agents': {'x': {'cli': 'codex', 'model': 'm', 'effort': 'e', 'requests': []}}}))} | lab create"); k = create(**fields); lab("start", k)
+    k = create(**fields); lab("start", k)
     assert inside(k, "cat moment x y", True) == "before\nfrom x\nfrom y"; box.wait_until_succeeds(f"lab-host status >/dev/null && lab ask {k} x 1"); box.wait_until_succeeds(f"test -s /srv/lab/runs/{k}/trace/x/x-1.exit")
     print(got := box.succeed(f"cat /srv/lab/runs/{k}/conversations/x/1.jsonl")); assert "before/1-prompt.txt:1" in got and "before/1.jsonl:1" in got and "u0000" not in got, "what it inherits is not one whole moment"; box.fail(f"test -e /srv/lab/runs/{k}/conversations/x/native/claude/x")
 with subtest("an agent ends with its computer, and what the computer used is written down"):
@@ -152,7 +152,33 @@ with subtest("the next computer inherits the state, or one folder of it, and the
     box.fail(f"grep -aFq {sentinel} {at}/{ex}/work.img")
     box.fail(f"grep -aFq {sentinel} {at}/{ex_sub}/work.img")
     assert box.succeed(f"find {at}/{d} -type f | sort").split() == [f"{at}/{d}/manifest.json", f"{at}/{d}/work.img"] and box.succeed(f"ls {at}/{f}/conversations/a").split() == ["before", "native"]
-    box.succeed(f"grep -rq 'native turn' {at}/{f}/conversations/a/native/claude"); lab("start", f); lab("ask", f, "a", "1"); box.wait_until_succeeds(f"grep -q finished {at}/{f}/conversations/a/1.jsonl", timeout=20); assert "--continue" in box.succeed(f"tail -1 {at}/{f}/conversations/a/1.jsonl"); lab("stop", f); lab("start", a)
+    box.succeed(f"grep -rq 'native turn' {at}/{f}/conversations/a/native/claude"); lab("start", f); lab("ask", f, "a", "1"); box.wait_until_succeeds(f"grep -q finished {at}/{f}/conversations/a/1.jsonl", timeout=20); assert "--continue" in box.succeed(f"tail -1 {at}/{f}/conversations/a/1.jsonl"); lab("stop", f)
+with subtest("cross-agent and cross-CLI forks with conversation = true share before/ read-only without continuing"):
+    # Parent `a` had agent `a` (claude). Fork to a new agent `b` (claude) + `s` (shell): succeeds, reads before/ read-only, no --continue.
+    g = create(inherits=inherits, conversation=True, agents={
+        "b": {"cli": "claude", "model": "test-model", "effort": "high", "requests": ["say hello"]},
+        "s": shell("grep -q 'say hello' /conversations/a/before/1-prompt.txt && grep -q 'I am working' /conversations/a/before/1.jsonl && echo READ_OK; echo forged >> /conversations/a/before/1.jsonl"),
+    })
+    assert box.succeed(f"ls {at}/{g}/conversations/a").split() == ["before"]
+    box.fail(f"test -e {at}/{g}/conversations/a/before/native")
+    box.fail(f"test -e {at}/{g}/conversations/b")
+    lab("start", g); lab("ask", g, "b", "1"); lab("ask", g, "s", "1")
+    box.wait_until_succeeds(f"grep -q finished {at}/{g}/conversations/b/1.jsonl", timeout=20)
+    box.wait_until_succeeds(f"test -s {at}/{g}/trace/s/s-1.exit", timeout=20)
+    b1 = json.loads(box.succeed(f"tail -1 {at}/{g}/conversations/b/1.jsonl"))
+    assert "--continue" not in b1["args"] and not b1["leaks"], b1
+    s1 = box.succeed(f"cat {at}/{g}/conversations/s/1.jsonl")
+    assert "READ_OK" in s1 and "Permission denied" in s1, s1
+    lab("stop", g)
+    # Same-name different-CLI fork: parent `a` (claude) -> child `a` (shell) succeeds, keeps before/ readable, drops incompatible native/.
+    h = create(inherits=inherits, conversation=True, agents={"a": shell("grep -q 'I am working' /conversations/a/before/1.jsonl && echo DIFF_CLI_OK; echo forged >> /conversations/a/before/1.jsonl")})
+    assert box.succeed(f"ls {at}/{h}/conversations/a").split() == ["before"]
+    box.fail(f"test -e {at}/{h}/conversations/a/before/native")
+    lab("start", h); lab("ask", h, "a", "1")
+    box.wait_until_succeeds(f"test -s {at}/{h}/trace/a/a-1.exit", timeout=20)
+    h1 = box.succeed(f"cat {at}/{h}/conversations/a/1.jsonl")
+    assert "DIFF_CLI_OK" in h1 and "Permission denied" in h1, h1
+    lab("stop", h); lab("start", a)
 with subtest("the kernel's trace: from the first program, every event, and nothing runs without it"):
     q = create(sample=9); lab("start", q); burst = "for p in 1 2 3 4; do (i=0; while [ $i -lt 2500 ]; do /usr/local/bin/true; i=$((i+1)); done) & done; wait"
     inside(q, "/usr/local/bin/uname -a", True)
