@@ -10,6 +10,7 @@ let
 in pkgs.testers.runNixOSTest {
   name = "equivalence";
   nodes.box = { pkgs, ... }: {
+    networking.dhcpcd.extraConfig = "interface eth0\nnoarp";   # eth0 is QEMU's own: nobody else to ask for the address, for 5 s
     imports = [ "${system}/hosts/minis/computers.nix" "${system}/tests/mac.nix" ];
     virtualisation = { memorySize = 5120; cores = 4; emptyDiskImages = [ 4096 ]; fileSystems."/srv/lab" = { device = "/dev/vdb"; fsType = "btrfs"; autoFormat = true; }; };
     boot.supportedFilesystems = [ "btrfs" ];

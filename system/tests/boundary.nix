@@ -1,6 +1,7 @@
 # Tries to get out of a computer, and breaks things midway. "home" stands in for the home network, "web" for the internet.
 { pkgs, name ? "boundary" }: pkgs.testers.runNixOSTest {
   inherit name;
+  defaults.networking.dhcpcd.extraConfig = "interface eth0\nnoarp";   # eth0 is QEMU's own: nobody else to ask for the address, for 5 s
   nodes.box = { pkgs, lib, ... }: {
     imports = [ ../hosts/minis/computers.nix ./mac.nix ];
     virtualisation = { vlans = [ 1 2 ]; memorySize = 12288; cores = 6; emptyDiskImages = [ 4096 ]; fileSystems."/srv/lab" = { device = "/dev/vdb"; fsType = "btrfs"; autoFormat = true; }; };
