@@ -762,6 +762,116 @@ const JOURNAL_MUTANTS: &[Mutant] = &[
     },
 ];
 
+const COLLECTOR: &str = "crates/collector/src/collector.rs";
+
+const COLLECTOR_MUTANTS: &[Mutant] = &[
+    Mutant {
+        id: "C1",
+        desc: "a saved reply is sent under the epoch it was made in",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_finished_job",
+        expected_reason: "a saved reply was sent under the epoch it was made in",
+        real: "let fenced = stamp_worker_fence_header(saved_head, &self.config.worker_id, epoch);",
+        wrong: "let fenced = saved_head;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C2",
+        desc: "a saved reply is sent without checking it against the journal",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_saved_reply_that_changed",
+        expected_reason: "a saved reply that is not what the journal recorded was sent",
+        real: "                verify_saved_reply_digest(&self.journal_path(), caller, key, &saved_body)?;\n",
+        wrong: "",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C3",
+        desc: "a script whose outcome is unknown is run again",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_job_left_unfinished",
+        expected_reason: "a job whose outcome is unknown was run again",
+        real: "            JournalAdmission::Unknown => {\n",
+        wrong: r#"            JournalAdmission::Unknown if matches!(mode, JobMode::Script { .. }) => {
+                let JobMode::Script {
+                    primary_checkpoint: first,
+                    secondary_checkpoint: second,
+                    checkpoint_spec: spec,
+                    script,
+                    rest,
+                } = &mode
+                else {
+                    unreachable!()
+                };
+                let (h, out) = self.execute_script_job(first, second, spec, script, rest, &body)?;
+                let mut b = Vec::new();
+                write_frame(&mut b, &stamp_worker_fence_header(h, &self.config.worker_id, epoch), &out)?;
+                b
+            }
+            JournalAdmission::Unknown => {
+"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "C4",
+        desc: "a reply that couldn't be saved is recorded as given",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_reply_that_was_not_saved",
+        expected_reason: "the journal says a reply was given that was never saved",
+        real: "write_file_atomic_with(&saved, |f| write_frame(f, &fenced, &out))?;",
+        wrong: r#"if let Err(e) = write_file_atomic_with(&saved, |f| write_frame(f, &fenced, &out)) {
+                            eprintln!("{run} {id} not saved: {e}");
+                        }"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "C5",
+        desc: "a job runs though its weights could not be verified",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_job_is_not_started_on_weights",
+        expected_reason: "a job was started on weights that could not be verified",
+        real: "let verified = self.verify_weights()?;",
+        wrong: "let verified = self.verify_weights().unwrap_or_default();",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C6",
+        desc: "a job's name isn't checked against its content",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_job_that_does_not_match",
+        expected_reason: "a job was answered under the name of another",
+        real: "        if encode_hex(&input[..8]) != id {",
+        wrong: "        if id.len() != 16 {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C7",
+        desc: "an epoch older than the last is believed",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::an_epoch_older",
+        expected_reason: "job-fence went back to an older epoch and was believed",
+        real: "        if epoch < min_epoch {",
+        wrong: "        if epoch == 0 {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C8",
+        desc: "a reply that lab refused is taken for delivered",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_reply_that_is_refused",
+        expected_reason: "a reply that lab refused was taken for delivered",
+        real: "            return Err(err);\n        }\n        put_res\n",
+        wrong: r#"            return Err(err);
+        }
+        if let Err(e) = put_res {
+            eprintln!("{run} {id} job-put failed: {e}");
+        }
+        Ok(())
+"#,
+        ..PLAIN
+    },
+];
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -1544,6 +1654,7 @@ fn all_mutants_killed() {
         CORE_AND_ENGINE_MUTANTS,
         RECOVERY_MUTANTS,
         JOURNAL_MUTANTS,
+        COLLECTOR_MUTANTS,
         RUNNER_MUTANTS,
     ]
     .concat();

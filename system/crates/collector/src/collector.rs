@@ -2472,6 +2472,10 @@ pub fn run_collector_loop(config_path: &str, once: bool) -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[path = "crash_tests.rs"]
+mod crash_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;

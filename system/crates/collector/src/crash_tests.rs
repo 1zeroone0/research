@@ -1,0 +1,245 @@
+//! The collector stopped, refused or lied to at each step of a job. `lab` is a shell script here, and
+//! what a crash leaves behind is put on disk before the collector starts, so nothing depends on timing.
+
+use super::*;
+use lab_primitives::JournalPermit;
+use rules::RequestStatus;
+
+const RUN: &str = "r0001";
+const CALLER: u32 = 1;
+
+/// A collector's state folder, a `lab` that serves one job, and a job that notes each time it runs.
+/// `/bin/sh` runs both of them, because macOS takes a quarter of a second to scan a new executable.
+struct Bench {
+    dir: PathBuf,
+    id: String,
+    key: u64,
+    hash: [u8; 32],
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        let _ = remove_tree_force(&self.dir);
+    }
+}
+
+impl Bench {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("lab-crash-{name}-{}", std::process::id()));
+        let _ = remove_tree_force(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let d = dir.display();
+        let lab = format!(
+            "case \"$1\" in\n\
+             job-get) cat '{d}/request' ;;\n\
+             job-put) cat > '{d}/put'; [ ! -e '{d}/refuse' ] ;;\n\
+             job-fence) cat '{d}/epoch' ;;\n\
+             *) exit 1 ;;\nesac\n"
+        );
+        let job = format!(
+            "echo ran >> '{d}/runs'\ncat '{d}/state/jobs.jsonl' > '{d}/journal-during-job'\n\
+             printf answer > \"$OUT/answer\"\n"
+        );
+        fs::write(dir.join("lab"), lab).unwrap();
+        fs::write(dir.join("profile"), "(version 1)\n(allow default)\n").unwrap();
+        fs::create_dir_all(dir.join("python/packages/bin")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.join("python/packages/bin/python")).unwrap();
+        fs::create_dir(dir.join("job")).unwrap();
+        fs::write(dir.join("job/a.py"), job).unwrap();
+
+        let (body, _) = pack_dir_bounded(&dir.join("job"), MAX_JOB_PAYLOAD_BYTES).unwrap();
+        let head = json!({"args": ["base", "a.py"], "again": 0, "bytes": body.len()});
+        write_file_atomic_with(&dir.join("request"), |f| write_frame(f, &head, &body)).unwrap();
+        let hash = job_content_hash(&head, &body);
+        let id = encode_hex(&hash[..8]);
+        let key = u64::from_str_radix(&id, 16).unwrap();
+        Self { dir, id, key, hash }
+    }
+
+    fn collector_with_base(&self, base: &str) -> InklingCollector {
+        let at = |name: &str| self.dir.join(name).to_string_lossy().into_owned();
+        let config = json!({
+            "remote": ["/bin/sh", at("lab")], "state": at("state"), "profile": at("profile"),
+            "python": at("python"), "base": base,
+        });
+        InklingCollector::new(CollectorConfig::from_json(&config, "test").unwrap()).unwrap()
+    }
+
+    fn collector(&self) -> InklingCollector {
+        self.collector_with_base("none")
+    }
+
+    fn journal(&self) -> Journal {
+        fs::create_dir_all(self.dir.join("state")).unwrap();
+        Journal::open(&self.dir.join("state/jobs.jsonl")).unwrap()
+    }
+
+    fn admit(&self, journal: &mut Journal) -> JournalPermit {
+        match journal.admit(CALLER, self.key, &self.hash, json!({})).unwrap() {
+            JournalAdmission::Fresh(permit) => permit,
+            _ => panic!("the job is not new"),
+        }
+    }
+
+    fn saved_reply(&self) -> PathBuf {
+        self.dir.join("state/results").join(format!("{RUN}-{}", self.id))
+    }
+
+    fn save_reply(&self, epoch: u64, body: &[u8]) {
+        fs::create_dir_all(self.dir.join("state/results")).unwrap();
+        let head = json!({"status": "done", "exit": 0, "bytes": body.len()});
+        let head = stamp_worker_fence_header(head, "mac", epoch);
+        write_file_atomic_with(&self.saved_reply(), |f| write_frame(f, &head, body)).unwrap();
+    }
+
+    /// The disk of a collector that finished the job under `epoch`.
+    fn finish_job(&self, epoch: u64, body: &[u8]) {
+        let mut journal = self.journal();
+        let permit = self.admit(&mut journal);
+        self.save_reply(epoch, body);
+        let output = encode_hex(&sha256_length_prefixed(&[body]));
+        journal.record_reply(permit, json!({"output": output})).unwrap();
+    }
+
+    fn sent(&self) -> Option<(Value, Vec<u8>)> {
+        let put = File::open(self.dir.join("put")).ok()?;
+        Some(read_frame_bounded(put, MAX_JOB_RESULT_BYTES).unwrap())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn runs(&self) -> usize {
+        fs::read_to_string(self.dir.join("runs")).map_or(0, |s| s.lines().count())
+    }
+}
+
+#[test]
+fn a_job_left_unfinished_is_not_run_again() {
+    let bench = Bench::new("unfinished");
+    drop(bench.admit(&mut bench.journal())); // the collector died during the job
+    let answered = bench.collector().process_job(&mut bench.journal(), RUN, &bench.id, 2);
+    let (head, body) = bench.sent().unwrap_or_default();
+    let status = head["status"].as_str().unwrap_or_default();
+    assert!(
+        answered.is_ok() && status.starts_with("outcome unknown") && body.is_empty(),
+        "a job whose outcome is unknown was run again: {answered:?} {head}"
+    );
+    assert_eq!(head["worker_epoch"], 2, "the reply doesn't carry the current epoch");
+}
+
+#[test]
+fn a_finished_job_is_answered_under_the_current_epoch() {
+    let bench = Bench::new("replay-epoch");
+    bench.finish_job(1, b"answer");
+    bench.collector().process_job(&mut bench.journal(), RUN, &bench.id, 2).unwrap();
+    let (head, body) = bench.sent().unwrap();
+    assert_eq!(body, b"answer");
+    assert_eq!(head["worker_epoch"], 2, "a saved reply was sent under the epoch it was made in");
+}
+
+#[test]
+fn a_saved_reply_that_changed_is_not_sent() {
+    let bench = Bench::new("replay-changed");
+    bench.finish_job(1, b"answer");
+    bench.save_reply(1, b"Answer");
+    let sent = bench.collector().process_job(&mut bench.journal(), RUN, &bench.id, 2);
+    assert!(
+        sent.is_err() && bench.sent().is_none(),
+        "a saved reply that is not what the journal recorded was sent"
+    );
+}
+
+#[test]
+fn a_reply_that_is_refused_is_an_error_and_is_sent_again() {
+    let bench = Bench::new("refused-put");
+    bench.finish_job(1, b"answer");
+    let (collector, mut journal) = (bench.collector(), bench.journal());
+    fs::write(bench.dir.join("refuse"), "").unwrap();
+    // The caller fetches a new epoch only after an error, so a stale one would be used for ever.
+    let refused = collector.process_job(&mut journal, RUN, &bench.id, 2);
+    assert!(refused.is_err(), "a reply that lab refused was taken for delivered");
+    fs::remove_file(bench.dir.join("refuse")).unwrap();
+    collector.process_job(&mut journal, RUN, &bench.id, 3).unwrap();
+    assert_eq!(bench.sent().unwrap().0["worker_epoch"], 3);
+}
+
+#[test]
+fn a_job_is_not_started_on_weights_that_cannot_be_verified() {
+    let bench = Bench::new("weights");
+    let missing = bench.dir.join("weights").to_string_lossy().into_owned();
+    let mut journal = bench.journal();
+    let ran = bench.collector_with_base(&missing).process_job(&mut journal, RUN, &bench.id, 1);
+    assert!(
+        ran.is_err() && journal.status(CALLER, bench.key).is_none(),
+        "a job was started on weights that could not be verified"
+    );
+}
+
+#[test]
+fn a_job_that_does_not_match_its_name_is_not_started() {
+    let bench = Bench::new("name");
+    let (mut journal, other) = (bench.journal(), "0123456789abcdef");
+    let ran = bench.collector().process_job(&mut journal, RUN, other, 1);
+    let key = u64::from_str_radix(other, 16).unwrap();
+    assert!(
+        ran.is_err() && journal.status(CALLER, key).is_none() && bench.sent().is_none(),
+        "a job was answered under the name of another"
+    );
+}
+
+#[test]
+fn an_epoch_older_than_the_last_is_refused() {
+    let bench = Bench::new("fence");
+    let collector = bench.collector();
+    fs::write(bench.dir.join("epoch"), "3\n").unwrap();
+    assert_eq!(collector.fence(2).unwrap(), 3);
+    assert!(collector.fence(4).is_err(), "job-fence went back to an older epoch and was believed");
+}
+
+/// Making the saved reply impossible to write is what shows the order: it must be on disk first.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_reply_that_was_not_saved_is_not_recorded_as_given() {
+    let bench = Bench::new("unsaved");
+    fs::create_dir_all(bench.saved_reply().join("in-the-way")).unwrap();
+    let mut journal = bench.journal();
+    let ran = bench.collector().process_job(&mut journal, RUN, &bench.id, 1);
+    assert_eq!(bench.runs(), 1, "the job must run for its reply to be saved");
+    assert_ne!(
+        journal.status(CALLER, bench.key),
+        Some(RequestStatus::Replied),
+        "the journal says a reply was given that was never saved"
+    );
+    assert!(ran.is_err() && bench.sent().is_none());
+}
+
+/// Runs one job, then starts a new collector from every state its disk went through on the way.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_job_runs_once_wherever_the_collector_dies() {
+    let bench = Bench::new("every-step");
+    bench.collector().process_job(&mut bench.journal(), RUN, &bench.id, 1).unwrap();
+    let (first, answer) = bench.sent().unwrap();
+    assert_eq!((&first["status"], bench.runs()), (&json!("done"), 1), "{first}");
+    let journal_path = bench.dir.join("state/jobs.jsonl");
+    let (log, reply) = (fs::read(&journal_path).unwrap(), fs::read(bench.saved_reply()).unwrap());
+    let during = fs::read(bench.dir.join("journal-during-job")).unwrap();
+
+    for (step, log, saved, status) in [
+        ("during the job", &during[..], false, "outcome unknown"),
+        ("after saving the reply", &during[..], true, "outcome unknown"),
+        ("while recording it", &log[..log.len() - 1], true, "outcome unknown"),
+        ("before sending it", &log[..], true, "done"),
+    ] {
+        fs::write(&journal_path, log).unwrap();
+        fs::remove_file(bench.saved_reply()).ok();
+        if saved {
+            fs::write(bench.saved_reply(), &reply).unwrap();
+        }
+        bench.collector().process_job(&mut bench.journal(), RUN, &bench.id, 2).unwrap();
+        let (head, body) = bench.sent().unwrap();
+        assert_eq!(bench.runs(), 1, "the job ran again after a crash {step}");
+        assert!(head["status"].as_str().unwrap().starts_with(status), "{step}: {head}");
+        assert_eq!(head["worker_epoch"], 2, "{step}");
+        assert_eq!(body, if status == "done" { &answer[..] } else { b"" }, "{step}");
+    }
+}
