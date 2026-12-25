@@ -4,7 +4,10 @@
 use super::*;
 use lab_primitives::JournalPermit;
 use rules::RequestStatus;
-use std::os::unix::process::ExitStatusExt;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 const RUN: &str = "r0001";
 const CALLER: u32 = 1;
@@ -61,7 +64,7 @@ impl Bench {
         let at = |name: &str| self.dir.join(name).to_string_lossy().into_owned();
         let config = json!({
             "remote": ["/bin/sh", at("lab")], "state": at("state"), "profile": at("profile"),
-            "python": at("python"), "base": base, "published": {},
+            "python": at("python"), "base": base, "published": {}, "metal_cache_template": "",
         });
         InklingCollector::new(CollectorConfig::from_json(&config, "test").unwrap()).unwrap()
     }
@@ -310,9 +313,635 @@ fn a_job_runs_once_wherever_the_collector_dies() {
     }
 }
 
+// ============================================================================
+// Persistent Turn Worker, Metal Cache & `$OUT` Escape Crash Tests (C13-C24)
+// ============================================================================
+
+struct TurnBench {
+    dir: PathBuf,
+}
+
+impl Drop for TurnBench {
+    fn drop(&mut self) {
+        let _ = remove_tree_force(&self.dir);
+    }
+}
+
+impl TurnBench {
+    fn new(name: &str, worker_body: &str) -> Self {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!("lab-turn-crash-{name}-{}", std::process::id()));
+        let _ = remove_tree_force(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let d = dir.display();
+        let lab = format!(
+            "case \"$1\" in\n\
+             job-get) cat '{d}/req-'\"$3\" ;;\n\
+             job-put) cat > '{d}/put-'\"$3\"; echo \"$3\" >> '{d}/answered'; [ ! -e '{d}/refuse' ] ;;\n\
+             job-fence) cat '{d}/epoch' ;;\n\
+             *) exit 1 ;;\nesac\n"
+        );
+        fs::write(dir.join("lab"), lab).unwrap();
+        fs::write(dir.join("epoch"), "1\n").unwrap();
+        fs::write(dir.join("profile"), "(version 1)\n(allow default)\n").unwrap();
+        fs::create_dir_all(dir.join("python/packages/bin")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.join("python/packages/bin/python")).unwrap();
+        fs::write(dir.join("worker.sh"), worker_body).unwrap();
+        Self { dir }
+    }
+
+    fn default_worker_body(dir: &Path) -> String {
+        let d = dir.display();
+        format!(
+            "exec 3>&1 1>&2\n\
+             echo \"0 100 100\" >&3\n\
+             while IFS= read -r seq; do\n\
+               [ -n \"$seq\" ] || exit 0\n\
+               echo \"$$\" >> '{d}/pids'\n\
+               printf '{{\"ok\":true,\"role\":\"assistant\",\"content\":\"ok %s\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}}' \"$seq\" > \"$OUT/response-$seq.json\"\n\
+               echo \"$seq 100 110\" >&3\n\
+             done\n"
+        )
+    }
+
+    fn warm_collector(&self, idle_secs: u64, timeout_secs: u64) -> InklingCollector {
+        self.warm_collector_with_ckpt("none", json!({}), idle_secs, timeout_secs)
+    }
+
+    fn warm_collector_with_ckpt(
+        &self,
+        base: &str,
+        published: Value,
+        idle_secs: u64,
+        timeout_secs: u64,
+    ) -> InklingCollector {
+        let at = |name: &str| self.dir.join(name).to_string_lossy().into_owned();
+        let config = json!({
+            "remote": ["/bin/sh", at("lab")],
+            "state": at("state"),
+            "profile": at("profile"),
+            "python": at("python"),
+            "base": base,
+            "published": published,
+            "turn_idle_secs": idle_secs,
+            "turn_timeout_secs": timeout_secs,
+            "metal_cache_template": "",
+        });
+        let mut c =
+            InklingCollector::new(CollectorConfig::from_json(&config, "test").unwrap()).unwrap();
+        c.set_test_worker_script(self.dir.join("worker.sh"));
+        c
+    }
+
+    fn journal(&self) -> Journal {
+        fs::create_dir_all(self.dir.join("state")).unwrap();
+        Journal::open(&self.dir.join("state/jobs.jsonl")).unwrap()
+    }
+
+    fn enqueue_turn(&self, ckpt: &str, turn: u64, prompt: &str) -> (String, [u8; 32]) {
+        let body = serde_json::to_vec(&json!({
+            "messages": [{"role": "user", "content": prompt}],
+            "turn": turn,
+        }))
+        .unwrap();
+        let head = json!({
+            "kind": "turn",
+            "checkpoint": ckpt,
+            "args": ["turn", ckpt],
+            "again": turn,
+            "bytes": body.len(),
+        });
+        let hash = job_content_hash(&head, &body);
+        let id = encode_hex(&hash[..8]);
+        write_file_atomic_with(&self.dir.join(format!("req-{id}")), |f| {
+            write_frame(f, &head, &body)
+        })
+        .unwrap();
+        (id, hash)
+    }
+
+    fn enqueue_script(&self, ckpt: &str, script_body: &str) -> String {
+        let job_dir = self.dir.join("script-job");
+        let _ = remove_tree_force(&job_dir);
+        fs::create_dir_all(&job_dir).unwrap();
+        fs::write(job_dir.join("s.py"), script_body).unwrap();
+        let (body, _) = pack_dir_bounded(&job_dir, MAX_JOB_PAYLOAD_BYTES).unwrap();
+        let head = json!({"args": [ckpt, "s.py"], "again": 0, "bytes": body.len()});
+        let hash = job_content_hash(&head, &body);
+        let id = encode_hex(&hash[..8]);
+        write_file_atomic_with(&self.dir.join(format!("req-{id}")), |f| {
+            write_frame(f, &head, &body)
+        })
+        .unwrap();
+        id
+    }
+
+    fn sent_for(&self, id: &str) -> Option<(Value, Vec<u8>)> {
+        let put = File::open(self.dir.join(format!("put-{id}"))).ok()?;
+        Some(read_frame_bounded(put, MAX_JOB_RESULT_BYTES).unwrap())
+    }
+
+    fn pids(&self) -> Vec<i32> {
+        fs::read_to_string(self.dir.join("pids"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse::<i32>().ok())
+            .collect()
+    }
+}
+
+#[test]
+fn two_turns_of_a_run_share_a_worker() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-share-{}", std::process::id()));
+    let body = TurnBench::default_worker_body(&probe);
+    let bench = TurnBench::new("share", &body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "first");
+    let (id2, _) = bench.enqueue_turn("base", 2, "second");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let pids = bench.pids();
+    assert!(
+        pids.len() == 2 && pids[0] == pids[1],
+        "two turns of one run did not share a worker: {pids:?}"
+    );
+    let (h1, _) = bench.sent_for(&id1).unwrap();
+    let (h2, _) = bench.sent_for(&id2).unwrap();
+    assert_eq!(h1["worker"]["turn"], 1);
+    assert!(h1["worker"]["load_ms"].is_u64());
+    assert_eq!(h2["worker"]["turn"], 2);
+    assert!(h2["worker"]["load_ms"].is_null());
+}
+
+#[test]
+fn a_script_never_meets_a_worker() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-script-evict-{}", std::process::id()));
+    let body = TurnBench::default_worker_body(&probe);
+    let bench = TurnBench::new("script-evict", &body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (turn_id, _) = bench.enqueue_turn("base", 1, "warm");
+    collector.process_job(&mut journal, RUN, &turn_id, 1).unwrap();
+    let wpid = bench.pids()[0];
+
+    let d = bench.dir.display();
+    let script = format!(
+        "if kill -0 {wpid} 2>/dev/null; then echo ALIVE > '{d}/seen'; else echo DEAD > '{d}/seen'; fi\n\
+         printf ok > \"$OUT/ok\"\n"
+    );
+    let script_id = bench.enqueue_script("base", &script);
+    collector.process_job(&mut journal, RUN, &script_id, 1).unwrap();
+    let seen = fs::read_to_string(bench.dir.join("seen")).unwrap_or_default();
+    assert_eq!(
+        seen.trim(),
+        "DEAD",
+        "the worker was still alive when the script ran"
+    );
+}
+
+#[test]
+fn a_turn_of_another_run_gets_a_new_worker() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-other-run-{}", std::process::id()));
+    let body = TurnBench::default_worker_body(&probe);
+    let bench = TurnBench::new("other-run", &body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "run1");
+    let (id2, _) = bench.enqueue_turn("base", 2, "run2");
+    collector.process_job(&mut journal, "r0001", &id1, 1).unwrap();
+    collector.process_job(&mut journal, "r0002", &id2, 1).unwrap();
+    let pids = bench.pids();
+    assert!(
+        pids.len() == 2 && pids[0] != pids[1],
+        "another run reused the previous run's worker: {pids:?}"
+    );
+}
+
+#[test]
+fn a_changed_tokenizer_gets_a_new_worker() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-tokenizer-{}", std::process::id()));
+    let body = TurnBench::default_worker_body(&probe);
+    let bench = TurnBench::new("tokenizer", &body);
+    let ckpt = bench.dir.join("ckpt");
+    fs::create_dir_all(&ckpt).unwrap();
+    let st_bytes = b"0123456789safetensors";
+    fs::write(ckpt.join("model.safetensors"), st_bytes).unwrap();
+    fs::write(ckpt.join("tokenizer.json"), b"{\"v\":1}").unwrap();
+    let published = json!({
+        "base": {
+            "model.safetensors": encode_hex(&Sha256::digest(st_bytes)),
+        }
+    });
+    let (collector, mut journal) = (
+        bench.warm_collector_with_ckpt(&ckpt.to_string_lossy(), published, 60, 30),
+        bench.journal(),
+    );
+    let (id1, _) = bench.enqueue_turn("base", 1, "before");
+    let (id2, _) = bench.enqueue_turn("base", 2, "after");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+
+    // Update tokenizer.json atomically (new size & inode) while leaving model.safetensors untouched.
+    write_file_atomic_with(&ckpt.join("tokenizer.json"), |f| {
+        f.write_all(b"{\"v\":2,\"changed\":true}")
+    })
+    .unwrap();
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let pids = bench.pids();
+    assert!(
+        pids.len() == 2 && pids[0] != pids[1],
+        "a changed tokenizer reused the old worker: {pids:?}"
+    );
+}
+
+#[test]
+fn a_worker_that_outlived_its_collector_is_killed() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-stray-worker-{}", std::process::id()));
+    let body = TurnBench::default_worker_body(&probe);
+    let bench = TurnBench::new("stray-worker", &body);
+    let mut journal = bench.journal();
+    let (id1, _) = bench.enqueue_turn("base", 1, "warm");
+
+    let wpid = {
+        let collector = bench.warm_collector(60, 30);
+        collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+        let pid = bench.pids()[0];
+        // Forget ONLY the worker (never the collector, so the slot lock is released cleanly).
+        let leaked = collector
+            .take_worker_for_test()
+            .expect("worker should be parked after turn 1");
+        std::mem::forget(leaked);
+        pid
+    };
+    assert_eq!(
+        unsafe { libc::kill(wpid, 0) },
+        0,
+        "leaked worker should still be alive before restart"
+    );
+
+    // Next collector must kill the orphaned worker via kill_leftover_job.
+    let _next = bench.warm_collector(60, 30);
+    let still_alive = unsafe { libc::kill(wpid, 0) } == 0;
+    if still_alive {
+        unsafe {
+            libc::kill(wpid, libc::SIGKILL);
+        }
+    }
+    assert!(!still_alive, "a worker was left running");
+}
+
+#[test]
+fn memory_is_not_awaited_while_a_worker_holds_it() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-mem-pressure-{}", std::process::id()));
+    let body = TurnBench::default_worker_body(&probe);
+    let bench = TurnBench::new("mem-pressure", &body);
+    let (mut collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "warm");
+    let (id2, _) = bench.enqueue_turn("base", 2, "after-pressure");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    let wpid = bench.pids()[0];
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    collector.set_test_memory_healthy(move || {
+        let n = calls_cb.fetch_add(1, Ordering::SeqCst) + 1;
+        let alive = unsafe { libc::kill(wpid, 0) } == 0;
+        if n == 1 {
+            assert!(alive, "worker should be alive on first memory check");
+            return false;
+        }
+        assert!(
+            !alive,
+            "waited for memory while holding a worker (call {n})"
+        );
+        true
+    });
+
+    let mut epoch = 1u64;
+    let listed = format!("{RUN} {id2}\n");
+    let (answered, failed) = collector
+        .answer_listed(&mut journal, &listed, &mut epoch)
+        .unwrap();
+    assert_eq!(answered, 1);
+    assert!(failed.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_failed_turn_keeps_its_exit_code_and_ends_the_worker() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-failed-turn-{}", std::process::id()));
+    let d = probe.display();
+    let worker_body = format!(
+        "exec 3>&1 1>&2\n\
+         echo \"0 100 100\" >&3\n\
+         while IFS= read -r seq; do\n\
+           [ -n \"$seq\" ] || exit 0\n\
+           echo \"$$\" >> '{d}/pids'\n\
+           body=$(cat \"$IN/request-$seq.json\")\n\
+           case \"$body\" in\n\
+             *EMPTY_RESP*)\n\
+               : > \"$OUT/response-$seq.json\"\n\
+               echo \"$seq 100 110\" >&3\n\
+               ;;\n\
+             *EXIT_7*)\n\
+               echo \"boom\" >&2\n\
+               exit 7\n\
+               ;;\n\
+             *)\n\
+               printf '{{\"ok\":true,\"role\":\"assistant\",\"content\":\"ok %s\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}}' \"$seq\" > \"$OUT/response-$seq.json\"\n\
+               echo \"$seq 100 110\" >&3\n\
+               ;;\n\
+           esac\n\
+         done\n"
+    );
+    let bench = TurnBench::new("failed-turn", &worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "good");
+    let (id2, _) = bench.enqueue_turn("base", 2, "EMPTY_RESP");
+    let (id3, _) = bench.enqueue_turn("base", 3, "good-after-empty");
+    let (id4, _) = bench.enqueue_turn("base", 4, "EXIT_7");
+    let (id5, _) = bench.enqueue_turn("base", 5, "good-after-exit7");
+
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let (h2, b2) = bench.sent_for(&id2).unwrap();
+    assert_ne!(h2["status"], "done");
+    assert!(b2.is_empty());
+
+    collector.process_job(&mut journal, RUN, &id3, 1).unwrap();
+    let pids = bench.pids();
+    assert!(
+        pids.len() == 3 && pids[2] != pids[0],
+        "a failed turn kept the broken worker: {pids:?}"
+    );
+
+    collector.process_job(&mut journal, RUN, &id4, 1).unwrap();
+    let (h4, b4) = bench.sent_for(&id4).unwrap();
+    assert_eq!(h4["exit"], 7, "exit code not preserved: {h4}");
+    assert_eq!(h4["status"], "turn failed (exit 7)");
+    assert!(b4.is_empty());
+
+    collector.process_job(&mut journal, RUN, &id5, 1).unwrap();
+    let pids = bench.pids();
+    assert!(
+        pids.len() == 5 && pids[4] != pids[2],
+        "a crashed turn kept the old worker: {pids:?}"
+    );
+}
+
+#[test]
+fn an_answer_to_another_request_is_refused() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-wrong-seq-{}", std::process::id()));
+    let d = probe.display();
+    let worker_body = format!(
+        "exec 3>&1 1>&2\n\
+         echo \"0 100 100\" >&3\n\
+         while IFS= read -r seq; do\n\
+           [ -n \"$seq\" ] || exit 0\n\
+           echo \"$$\" >> '{d}/pids'\n\
+           printf '{{\"ok\":true,\"role\":\"assistant\",\"content\":\"ok %s\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}}' \"$seq\" > \"$OUT/response-$seq.json\"\n\
+           if [ \"$seq\" = \"2\" ]; then echo \"1 100 110\" >&3; else echo \"$seq 100 110\" >&3; fi\n\
+         done\n"
+    );
+    let bench = TurnBench::new("wrong-seq", &worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "t1");
+    let (id2, _) = bench.enqueue_turn("base", 2, "t2");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let (h2, b2) = bench.sent_for(&id2).unwrap();
+    assert!(
+        h2["status"] != "done" && b2.is_empty(),
+        "an answer for another request was accepted: {h2}"
+    );
+}
+
+#[test]
+fn a_response_behind_a_link_is_refused() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-link-resp-{}", std::process::id()));
+    let outside = probe.join("outside");
+    let worker_body = format!(
+        "exec 3>&1 1>&2\n\
+         echo \"0 100 100\" >&3\n\
+         while IFS= read -r seq; do\n\
+           [ -n \"$seq\" ] || exit 0\n\
+           rmdir \"$OUT\" && ln -s '{}' \"$OUT\"\n\
+           echo \"$seq 100 110\" >&3\n\
+         done\n",
+        outside.display()
+    );
+    let bench = TurnBench::new("link-resp", &worker_body);
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("response-1.json"),
+        r#"{"ok":true,"role":"assistant","content":"stolen","done":true,"finish_reason":"stop","tool_calls":[]}"#,
+    )
+    .unwrap();
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "t1");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    let (h1, b1) = bench.sent_for(&id1).unwrap();
+    assert!(
+        h1["status"] != "done" && b1.is_empty(),
+        "a response behind a symlinked OUT was accepted: {h1}"
+    );
+}
+
+#[test]
+fn a_turn_logs_only_itself() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-turn-log-{}", std::process::id()));
+    let d = probe.display();
+    let worker_body = format!(
+        "exec 3>&1 1>&2\n\
+         echo \"0 100 100\" >&3\n\
+         while IFS= read -r seq; do\n\
+           [ -n \"$seq\" ] || exit 0\n\
+           echo \"$$\" >> '{d}/pids'\n\
+           echo \"MARKER_TURN_$seq\" >&2\n\
+           printf '{{\"ok\":true,\"role\":\"assistant\",\"content\":\"ok %s\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}}' \"$seq\" > \"$OUT/response-$seq.json\"\n\
+           echo \"$seq 100 110\" >&3\n\
+         done\n"
+    );
+    let bench = TurnBench::new("turn-log", &worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "t1");
+    let (id2, _) = bench.enqueue_turn("base", 2, "t2");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let (h1, _) = bench.sent_for(&id1).unwrap();
+    let (h2, _) = bench.sent_for(&id2).unwrap();
+    assert!(h1["log"].as_str().unwrap_or("").contains("MARKER_TURN_1"));
+    let log2 = h2["log"].as_str().unwrap_or("");
+    assert!(log2.contains("MARKER_TURN_2"), "missing turn 2 log: {log2:?}");
+    assert!(
+        !log2.contains("MARKER_TURN_1"),
+        "a turn's log included an earlier turn: {log2:?}"
+    );
+}
+
+#[test]
+fn a_worker_past_its_idle_limit_is_not_used() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-idle-limit-{}", std::process::id()));
+    let body = TurnBench::default_worker_body(&probe);
+    let bench = TurnBench::new("idle-limit", &body);
+    let (collector, mut journal) = (bench.warm_collector(10, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "t1");
+    let (id2, _) = bench.enqueue_turn("base", 2, "t2");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    collector.backdate_worker_idle_for_test(Duration::from_secs(20));
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let pids = bench.pids();
+    assert!(
+        pids.len() == 2 && pids[0] != pids[1],
+        "a worker past its idle limit was reused: {pids:?}"
+    );
+}
+
+#[test]
+fn a_late_turn_is_killed_and_the_next_is_answered() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-late-turn-{}", std::process::id()));
+    let d = probe.display();
+    let worker_body = format!(
+        "exec 3>&1 1>&2\n\
+         echo \"0 100 100\" >&3\n\
+         while IFS= read -r seq; do\n\
+           [ -n \"$seq\" ] || exit 0\n\
+           echo \"$$\" >> '{d}/pids'\n\
+           case \"$(cat \"$IN/request-$seq.json\")\" in\n\
+             *SLOW_TURN*) /bin/sleep 10 ;;\n\
+           esac\n\
+           printf '{{\"ok\":true,\"role\":\"assistant\",\"content\":\"ok %s\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}}' \"$seq\" > \"$OUT/response-$seq.json\"\n\
+           echo \"$seq 100 110\" >&3\n\
+         done\n"
+    );
+    let bench = TurnBench::new("late-turn", &worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 1), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "fast1");
+    let (id2, _) = bench.enqueue_turn("base", 2, "SLOW_TURN");
+    let (id3, _) = bench.enqueue_turn("base", 3, "fast3");
+
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    let pid1 = bench.pids()[0];
+
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let (h2, b2) = bench.sent_for(&id2).unwrap();
+    assert_eq!(h2["exit"], 124, "expected timeout exit 124: {h2}");
+    assert!(b2.is_empty());
+    assert!(
+        unsafe { libc::kill(pid1, 0) } != 0,
+        "a timed-out worker was kept alive"
+    );
+
+    collector.process_job(&mut journal, RUN, &id3, 1).unwrap();
+    let (h3, _) = bench.sent_for(&id3).unwrap();
+    assert_eq!(h3["status"], "done", "next turn after timeout failed: {h3}");
+    let pids = bench.pids();
+    assert!(pids.len() == 3 && pids[2] != pid1, "expected fresh worker: {pids:?}");
+}
+
+#[test]
+fn a_turn_runs_once_wherever_the_collector_dies() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-every-step-turn-{}", std::process::id()));
+    let d = probe.display();
+    let worker_body = format!(
+        "exec 3>&1 1>&2\n\
+         echo \"0 100 100\" >&3\n\
+         while IFS= read -r seq; do\n\
+           [ -n \"$seq\" ] || exit 0\n\
+           echo ran >> '{d}/turn-runs'\n\
+           cat '{d}/state/jobs.jsonl' > '{d}/journal-during-turn'\n\
+           printf '{{\"ok\":true,\"role\":\"assistant\",\"content\":\"turn-answer\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}}' > \"$OUT/response-$seq.json\"\n\
+           echo \"$seq 100 110\" >&3\n\
+         done\n"
+    );
+    let bench = TurnBench::new("every-step-turn", &worker_body);
+    let (id, hash) = bench.enqueue_turn("base", 1, "once-only");
+    bench
+        .warm_collector(60, 30)
+        .process_job(&mut bench.journal(), RUN, &id, 1)
+        .unwrap();
+    let (first, answer) = bench.sent_for(&id).unwrap();
+    let runs = || {
+        fs::read_to_string(bench.dir.join("turn-runs"))
+            .map_or(0, |s| s.lines().count())
+    };
+    assert_eq!((&first["status"], runs()), (&json!("done"), 1), "{first}");
+    let saved_input = saved_input_path(&bench.dir.join("state"), RUN, &id);
+    let saved_reply = bench.dir.join("state/results").join(format!("{RUN}-{id}"));
+    verify_saved_input_frame(&saved_input, &hash).unwrap();
+
+    let journal_path = bench.dir.join("state/jobs.jsonl");
+    let (log, reply) = (fs::read(&journal_path).unwrap(), fs::read(&saved_reply).unwrap());
+    let during = fs::read(bench.dir.join("journal-during-turn")).unwrap();
+
+    for (step, log, saved, status) in [
+        ("during the turn", &during[..], false, "outcome unknown"),
+        ("after saving the reply", &during[..], true, "outcome unknown"),
+        ("while recording it", &log[..log.len() - 1], true, "outcome unknown"),
+        ("before sending it", &log[..], true, "done"),
+    ] {
+        fs::write(&journal_path, log).unwrap();
+        fs::remove_file(&saved_reply).ok();
+        if saved {
+            fs::write(&saved_reply, &reply).unwrap();
+        }
+        bench
+            .warm_collector(60, 30)
+            .process_job(&mut bench.journal(), RUN, &id, 2)
+            .unwrap();
+        verify_saved_input_frame(&saved_input, &hash).unwrap();
+        let (head, body) = bench.sent_for(&id).unwrap();
+        assert_eq!(runs(), 1, "the turn ran again after a crash {step}");
+        assert!(
+            head["status"].as_str().unwrap().starts_with(status),
+            "{step}: {head}"
+        );
+        assert_eq!(head["worker_epoch"], 2, "{step}");
+        assert_eq!(body, if status == "done" { &answer[..] } else { b"" }, "{step}");
+    }
+}
+
 #[test]
 fn a_script_that_kills_its_parent_is_still_drained() {
-    let bench = Bench::new("kill-parent");
+    let bench = TurnBench::new("kill-parent", "");
     let d = bench.dir.display();
     let script = format!(
         "/bin/sleep 30 &\n\
@@ -320,7 +949,7 @@ fn a_script_that_kills_its_parent_is_still_drained() {
          kill -9 \"$PPID\"\n\
          /bin/sleep 5\n"
     );
-    let collector = bench.collector();
+    let collector = bench.warm_collector(0, 30);
     let job_dir = bench.dir.join("kp-job");
     fs::create_dir_all(&job_dir).unwrap();
     fs::write(job_dir.join("kp.py"), script).unwrap();
@@ -347,12 +976,12 @@ fn a_script_that_kills_its_parent_is_still_drained() {
 
 #[test]
 fn a_script_that_replaces_out_with_a_symlink_is_refused() {
-    let bench = Bench::new("out-symlink");
+    let bench = TurnBench::new("out-symlink", "");
     let secret = bench.dir.join("secret");
     fs::create_dir_all(&secret).unwrap();
     fs::write(secret.join("private_key"), "TOP_SECRET").unwrap();
     let script = format!("rmdir \"$OUT\" && ln -s '{}' \"$OUT\"\n", secret.display());
-    let collector = bench.collector();
+    let collector = bench.warm_collector(0, 30);
     let job_dir = bench.dir.join("sym-job");
     fs::create_dir_all(&job_dir).unwrap();
     fs::write(job_dir.join("sym.py"), script).unwrap();
@@ -365,71 +994,8 @@ fn a_script_that_replaces_out_with_a_symlink_is_refused() {
 }
 
 #[test]
-fn a_response_behind_a_link_is_refused() {
-    let bench = Bench::new("link-resp");
-    let outside = bench.dir.join("outside");
-    fs::create_dir_all(&outside).unwrap();
-    fs::write(
-        outside.join("response.json"),
-        r#"{"ok":true,"role":"assistant","content":"stolen","done":true,"finish_reason":"stop","tool_calls":[]}"#,
-    )
-    .unwrap();
-    let script = bench.dir.join("turn-link.sh");
-    fs::write(&script, format!("rmdir \"$OUT\" && ln -s '{}' \"$OUT\"\n", outside.display())).unwrap();
-    let at = |name: &str| bench.dir.join(name).to_string_lossy().into_owned();
-    let cfg = json!({
-        "remote": ["/bin/sh", at("lab")],
-        "state": at("state"),
-        "profile": at("profile"),
-        "python": at("python"),
-        "base": "none",
-        "published": {},
-        "turn_script": script.to_string_lossy(),
-    });
-    let collector = InklingCollector::new(CollectorConfig::from_json(&cfg, "test").unwrap()).unwrap();
-    let (h, b) = collector
-        .execute_turn_job("base", br#"{"messages":[{"role":"user","content":"t1"}]}"#)
-        .unwrap();
-    assert!(
-        h["status"] != "done" && b.is_empty(),
-        "a response behind a symlinked OUT was accepted: {h}"
-    );
-}
-
-#[test]
-fn a_symlink_response_file_is_refused() {
-    let bench = Bench::new("sym-resp");
-    let outside = bench.dir.join("outside.json");
-    fs::write(
-        &outside,
-        r#"{"ok":true,"role":"assistant","content":"STOLEN","done":true,"finish_reason":"stop","tool_calls":[]}"#,
-    )
-    .unwrap();
-    let script = bench.dir.join("turn-sym.sh");
-    fs::write(&script, format!("ln -s '{}' \"$TURN_RESPONSE\"\n", outside.display())).unwrap();
-    let at = |name: &str| bench.dir.join(name).to_string_lossy().into_owned();
-    let cfg = json!({
-        "remote": ["/bin/sh", at("lab")],
-        "state": at("state"),
-        "profile": at("profile"),
-        "python": at("python"),
-        "base": "none",
-        "published": {},
-        "turn_script": script.to_string_lossy(),
-    });
-    let collector = InklingCollector::new(CollectorConfig::from_json(&cfg, "test").unwrap()).unwrap();
-    let (h, b) = collector
-        .execute_turn_job("base", br#"{"messages":[{"role":"user","content":"t1"}]}"#)
-        .unwrap();
-    assert!(
-        h["status"] != "done" && b.is_empty(),
-        "a symlink response file was accepted: {h}"
-    );
-}
-
-#[test]
 fn metal_cache_is_never_passed_to_script_or_custom_turn_script() {
-    let bench = Bench::new("metal-cache-gate");
+    let bench = TurnBench::new("metal-cache-gate", "");
     let tpl = bench.dir.join("fake-template");
     fs::create_dir_all(&tpl).unwrap();
     fs::write(tpl.join("shader.metallib"), b"fake").unwrap();
@@ -564,8 +1130,284 @@ fn metal_cache_is_never_passed_to_script_or_custom_turn_script() {
 }
 
 #[test]
+fn a_symlink_response_file_is_refused() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-sym-resp-{}", std::process::id()));
+    let outside = probe.join("outside.json");
+    let worker_body = format!(
+        "exec 3>&1 1>&2\n\
+         echo \"0 100 100\" >&3\n\
+         while IFS= read -r seq; do\n\
+           [ -n \"$seq\" ] || exit 0\n\
+           ln -s '{}' \"$OUT/response-$seq.json\"\n\
+           echo \"$seq 100 110\" >&3\n\
+         done\n",
+        outside.display()
+    );
+    let bench = TurnBench::new("sym-resp", &worker_body);
+    fs::write(
+        &outside,
+        r#"{"ok":true,"role":"assistant","content":"STOLEN","done":true,"finish_reason":"stop","tool_calls":[]}"#,
+    )
+    .unwrap();
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "t1");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    let (h1, b1) = bench.sent_for(&id1).unwrap();
+    assert!(
+        h1["status"] != "done" && b1.is_empty(),
+        "a symlink response file was accepted: {h1}"
+    );
+}
+
+#[test]
+fn turn_idle_zero_uses_oneshot_without_parking_worker() {
+    let worker_body = "\
+if [ \"${1:-}\" = \"--serve\" ]; then\n\
+  exec 3>&1 1>&2\n\
+  echo \"0 100 100\" >&3\n\
+  while IFS= read -r seq; do\n\
+    [ -n \"$seq\" ] || exit 0\n\
+    printf '{\"ok\":true,\"role\":\"assistant\",\"content\":\"warm %s\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}' \"$seq\" > \"$OUT/response-$seq.json\"\n\
+    echo \"$seq 100 110\" >&3\n\
+  done\n\
+  exit 0\n\
+fi\n\
+printf '{\"ok\":true,\"role\":\"assistant\",\"content\":\"oneshot\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}' > \"$TURN_RESPONSE\"\n";
+    let bench = TurnBench::new("idle-zero", worker_body);
+    let (collector, mut journal) = (bench.warm_collector(0, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "t1");
+    let (id2, _) = bench.enqueue_turn("base", 2, "t2");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let (h1, _) = bench.sent_for(&id1).unwrap();
+    let (h2, _) = bench.sent_for(&id2).unwrap();
+    assert_eq!(h1["status"], "done", "{h1}");
+    assert_eq!(h2["status"], "done", "{h2}");
+    assert!(
+        h1.get("worker").is_none()
+            && h2.get("worker").is_none()
+            && collector.take_worker_for_test().is_none(),
+        "turn_idle_secs=0 used a persistent worker: h1={h1} h2={h2}"
+    );
+}
+
+#[test]
+fn an_unacked_exit_zero_is_refused_and_ends_the_worker() {
+    let worker_body = "\
+exec 3>&1 1>&2\n\
+echo \"0 100 100\" >&3\n\
+IFS= read -r seq\n\
+printf '{\"ok\":true,\"role\":\"assistant\",\"content\":\"no ack\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}' > \"$OUT/response-$seq.json\"\n\
+exit 0\n";
+    let bench = TurnBench::new("unacked-exit0", worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "t1");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    let (h1, b1) = bench.sent_for(&id1).unwrap();
+    assert!(
+        h1["status"] != "done" && b1.is_empty() && collector.take_worker_for_test().is_none(),
+        "an unacked exit-0 turn was accepted or parked: {h1}"
+    );
+}
+
+#[test]
+fn a_dead_worker_is_not_treated_as_quiet() {
+    let probe = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-dead-quiet-{}", std::process::id()));
+    let body = TurnBench::default_worker_body(&probe);
+    let bench = TurnBench::new("dead-quiet", &body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "t1");
+    let (id2, _) = bench.enqueue_turn("base", 2, "t2");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+
+    let pgid = collector
+        .worker_pgid_for_test()
+        .expect("worker should be parked after turn 1");
+    assert_eq!(collector.worker_is_quiet_for_test(), Some(true));
+    // Kill the parked worker group and wait until every member (both `/usr/bin/time` and the
+    // shell worker) has finished exiting and closed its pipes, without reaping the leader.
+    while unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    waitid_exited_nowait(pgid).unwrap();
+    assert_eq!(
+        collector.worker_is_quiet_for_test(),
+        Some(false),
+        "a dead worker was treated as quiet"
+    );
+
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let (h2, _) = bench.sent_for(&id2).unwrap();
+    assert_eq!(h2["status"], "done", "{h2}");
+    let pids = bench.pids();
+    assert!(
+        pids.len() == 2 && pids[0] != pids[1],
+        "dead worker was not replaced on turn 2: {pids:?}"
+    );
+}
+
+#[test]
+fn cpu_cost_is_per_turn_delta() {
+    let worker_body = r#"exec /usr/bin/perl -MIO::Handle -e '
+open(my $ack, ">&", \*STDOUT) or die $!;
+$ack->autoflush(1);
+open(STDOUT, ">&", \*STDERR) or die $!;
+print $ack "0 100 100\n";
+while (my $seq = <STDIN>) {
+    chomp $seq;
+    last if $seq eq "";
+    if ($seq eq "1") {
+        my $t0 = (times)[0];
+        my $x = 0;
+        while (((times)[0] - $t0) < 0.40) {
+            for (1..50000) { $x += $_; }
+        }
+    }
+    open(my $fh, ">", "$ENV{OUT}/response-$seq.json") or die $!;
+    print $fh qq({"ok":true,"role":"assistant","content":"ok $seq","done":true,"finish_reason":"stop","tool_calls":[]});
+    close($fh);
+    print $ack "$seq 100 110\n";
+}
+'"#;
+    let bench = TurnBench::new("cpu-delta", worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "busy");
+    let (id2, _) = bench.enqueue_turn("base", 2, "trivial");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let (h1, _) = bench.sent_for(&id1).unwrap();
+    let (h2, _) = bench.sent_for(&id2).unwrap();
+    assert_eq!(h1["status"], "done", "{h1}");
+    assert_eq!(h2["status"], "done", "{h2}");
+    let cpu1 = h1["cost"]["cpu_seconds"]
+        .as_f64()
+        .expect("turn 1 cpu_seconds must be numeric");
+    let cpu2 = h2["cost"]["cpu_seconds"]
+        .as_f64()
+        .expect("turn 2 cpu_seconds must be numeric");
+    assert!(
+        cpu1 >= 0.30,
+        "busy turn 1 should report >= 0.30s CPU, got {cpu1} ({h1})"
+    );
+    assert!(
+        cpu2 < cpu1 * 0.40,
+        "trivial turn 2 CPU ({cpu2}) should be far less than turn 1 ({cpu1}) — cumulative bug?"
+    );
+}
+
+#[test]
+fn memory_peak_interval_resets_between_turns() {
+    let worker_body = r#"exec /usr/bin/python3 -u -c '
+import mmap, os, sys
+ack_fd = os.dup(1)
+os.dup2(2, 1)
+os.write(ack_fd, b"0 100 100\n")
+for line in sys.stdin:
+    seq = line.strip()
+    if not seq:
+        break
+    if seq == "1":
+        m = mmap.mmap(-1, 96 << 20)
+        chunk = b"A" * (1 << 20)
+        for i in range(96):
+            m[i << 20 : (i + 1) << 20] = chunk
+        m.close()
+    out_dir = os.environ["OUT"]
+    with open(f"{out_dir}/response-{seq}.json", "w") as fh:
+        fh.write("{\"ok\":true,\"role\":\"assistant\",\"content\":\"ok\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}")
+    os.write(ack_fd, f"{seq} 100 110\n".encode("ascii"))
+'"#;
+    let bench = TurnBench::new("mem-interval", worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "large");
+    let (id2, _) = bench.enqueue_turn("base", 2, "small");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let (h1, _) = bench.sent_for(&id1).unwrap();
+    let (h2, _) = bench.sent_for(&id2).unwrap();
+    assert_eq!(h1["status"], "done", "{h1}");
+    assert_eq!(h2["status"], "done", "{h2}");
+    let mem1 = h1["cost"]["memory_mb"]
+        .as_u64()
+        .expect("turn 1 memory_mb must be numeric on macOS");
+    let mem2 = h2["cost"]["memory_mb"]
+        .as_u64()
+        .expect("turn 2 memory_mb must be numeric on macOS");
+    assert!(
+        mem1 >= 60,
+        "large turn 1 should report >= 60 MB footprint, got {mem1} ({h1})"
+    );
+    assert!(
+        mem2 + 30 < mem1,
+        "small turn 2 memory_mb ({mem2}) did not reset below turn 1 ({mem1})"
+    );
+}
+
+#[test]
+fn timed_out_turn_reports_sampled_cpu_cost() {
+    let worker_body = r#"exec /usr/bin/perl -MIO::Handle -e '
+open(my $ack, ">&", \*STDOUT) or die $!;
+$ack->autoflush(1);
+open(STDOUT, ">&", \*STDERR) or die $!;
+print $ack "0 100 100\n";
+while (my $seq = <STDIN>) {
+    chomp $seq;
+    last if $seq eq "";
+    my $x = 0;
+    while (1) { $x += 1; }
+}
+'"#;
+    let bench = TurnBench::new("timeout-cpu", worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 1), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "spin");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    let (h1, b1) = bench.sent_for(&id1).unwrap();
+    assert_eq!(h1["exit"], 124, "{h1}");
+    assert!(b1.is_empty());
+    let cpu = h1["cost"]["cpu_seconds"]
+        .as_f64()
+        .expect("timed-out turn must report sampled cpu_seconds");
+    assert!(
+        cpu >= 0.40,
+        "timed-out 1s CPU spin reported only {cpu:.3}s CPU (missing deadline sample?): {h1}"
+    );
+}
+
+#[test]
+fn crashed_turn2_reports_null_memory_mb() {
+    let worker_body = "\
+exec 3>&1 1>&2\n\
+echo \"0 100 100\" >&3\n\
+while IFS= read -r seq; do\n\
+  [ -n \"$seq\" ] || exit 0\n\
+  if [ \"$seq\" = \"2\" ]; then exit 7; fi\n\
+  printf '{\"ok\":true,\"role\":\"assistant\",\"content\":\"ok %s\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}' \"$seq\" > \"$OUT/response-$seq.json\"\n\
+  echo \"$seq 100 110\" >&3\n\
+done\n";
+    let bench = TurnBench::new("crash-null-mem", worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+    let (id1, _) = bench.enqueue_turn("base", 1, "ok");
+    let (id2, _) = bench.enqueue_turn("base", 2, "crash");
+    collector.process_job(&mut journal, RUN, &id1, 1).unwrap();
+    collector.process_job(&mut journal, RUN, &id2, 1).unwrap();
+    let (h2, b2) = bench.sent_for(&id2).unwrap();
+    assert_eq!(h2["exit"], 7, "{h2}");
+    assert!(b2.is_empty());
+    assert!(
+        h2["cost"]["memory_mb"].is_null(),
+        "crashed turn 2 must report null memory_mb instead of lifetime peak: {h2}"
+    );
+}
+
+#[test]
 fn leftover_metal_cache_dirs_are_removed_at_startup() {
-    let bench = Bench::new("cleanup-metal-cache");
+    let bench = TurnBench::new("cleanup-metal-cache", "");
     let state = bench.dir.join("state");
     fs::create_dir_all(&state).unwrap();
     let cache_root = mac_os::darwin_user_cache_dir()
@@ -581,6 +1423,7 @@ fn leftover_metal_cache_dirs_are_removed_at_startup() {
         dirs.push(p);
     }
 
+    // RAII guard ensures no stray dirs are left behind if the assertion panics under a mutant.
     struct CleanupGuard(Vec<PathBuf>);
     impl Drop for CleanupGuard {
         fn drop(&mut self) {
@@ -591,7 +1434,7 @@ fn leftover_metal_cache_dirs_are_removed_at_startup() {
     }
     let _guard = CleanupGuard(dirs.clone());
 
-    let _collector = bench.collector();
+    let _collector = bench.warm_collector(0, 30);
     for p in &dirs {
         assert!(
             !p.exists(),

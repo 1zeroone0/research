@@ -935,6 +935,86 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "C13",
+        desc: "a warm turn worker is never put back",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::two_turns_of_a_run_share_a_worker",
+        expected_reason: "two turns of one run did not share a worker",
+        real: "        if keep {\n            self.worker.set(Some(worker));\n        } else {",
+        wrong: "        if keep {\n            drop(worker);\n        } else {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C14",
+        desc: "a script job does not evict a live turn worker first",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_script_never_meets_a_worker",
+        expected_reason: "the worker was still alive when the script ran",
+        real: "        self.evict_worker();\n        let weights = self",
+        wrong: "        let weights = self",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C15",
+        desc: "run is left out of the turn worker scope key",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_turn_of_another_run_gets_a_new_worker",
+        expected_reason: "another run reused the previous run's worker",
+        real: "            run: run_name.to_owned(),",
+        wrong: "            run: String::new(),",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C16",
+        desc: "worker fingerprint covers .safetensors only and ignores tokenizer changes",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_changed_tokenizer_gets_a_new_worker",
+        expected_reason: "a changed tokenizer reused the old worker",
+        real: "            collect_all_files(dir, dir, 0, &mut visited, &mut files)?;",
+        wrong: "            collect_safetensors(dir, dir, 0, &mut visited, &mut files)?;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C17",
+        desc: "turn worker uses another cost path hidden from kill_leftover_job",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_worker_that_outlived_its_collector_is_killed",
+        expected_reason: "a worker was left running",
+        real: "fn worker_cost_path(state: &Path) -> io::Result<PathBuf> {\n    Ok(state.canonicalize()?.join(\"cost\"))\n}",
+        wrong: "fn worker_cost_path(state: &Path) -> io::Result<PathBuf> {\n    Ok(state.canonicalize()?.join(\"worker-cost\"))\n}",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C18",
+        desc: "memory pressure loop sleeps without evicting a parked turn worker",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::memory_is_not_awaited_while_a_worker_holds_it",
+        expected_reason: "waited for memory while holding a worker",
+        real: "                if let Some(w) = self.worker.take() {\n                    drop(w);\n                    continue;\n                }",
+        wrong: "                /* C18: kept worker while sleeping on memory pressure */",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C19",
+        desc: "a failed turn puts the broken worker back unconditionally",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_failed_turn_keeps_its_exit_code_and_ends_the_worker",
+        expected_reason: "a failed turn kept the broken worker",
+        real: "        let keep = run.acked && !run.timed_out && !out.is_empty() && worker.memory_is_steady(run.mlx_active_mb);",
+        wrong: "        let keep = run.acked && !run.timed_out;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C20",
+        desc: "worker acknowledgement sequence number is not checked",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::an_answer_to_another_request_is_refused",
+        expected_reason: "an answer for another request was accepted",
+        real: "                if ack.seq != seq {",
+        wrong: "                if false && ack.seq != seq {",
+        ..PLAIN
+    },
+    Mutant {
         id: "C21",
         desc: "turn response is opened by path instead of from the held output directory handle",
         file: COLLECTOR,
@@ -945,6 +1025,36 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "C22",
+        desc: "worker log is not truncated between turns",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_turn_logs_only_itself",
+        expected_reason: "a turn's log included an earlier turn",
+        real: "            self.log_file.set_len(0)?;",
+        wrong: "            let _ = &self.log_file;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C23",
+        desc: "idle turn worker past turn_idle_secs is reused",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_worker_past_its_idle_limit_is_not_used",
+        expected_reason: "a worker past its idle limit was reused",
+        real: "            Some(w) if w.key == key && w.is_quiet() && w.idle_since.elapsed() < idle => Some(w),",
+        wrong: "            Some(w) if w.key == key && w.is_quiet() && true => Some(w),",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C24",
+        desc: "a timed-out turn puts the worker back instead of killing it",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_late_turn_is_killed_and_the_next_is_answered",
+        expected_reason: "a timed-out worker was kept alive",
+        real: "        let keep = run.acked && !run.timed_out && !out.is_empty() && worker.memory_is_steady(run.mlx_active_mb);",
+        wrong: "        let keep = run.timed_out || (run.acked && !out.is_empty() && worker.memory_is_steady(run.mlx_active_mb));",
+        ..PLAIN
+    },
+    Mutant {
         id: "C25",
         desc: "open_regular_at_nofollow omits O_NOFOLLOW when opening turn response files",
         file: COLLECTOR,
@@ -952,6 +1062,46 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
         expected_reason: "a symlink response file was accepted",
         real: "            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,",
         wrong: "            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C26",
+        desc: "turn_idle_secs defaults to persistent workers instead of 0",
+        file: COLLECTOR,
+        test_filter: "collector::tests::turn_idle_secs_defaults_to_zero_and_rejects_excessive_values",
+        expected_reason: "turn_idle_secs must default to 0",
+        real: "pub const INKLING_TURN_IDLE_SECS: u64 = 0;",
+        wrong: "pub const INKLING_TURN_IDLE_SECS: u64 = 120;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C27",
+        desc: "turn_idle_secs=0 still routes turns to a persistent worker",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::turn_idle_zero_uses_oneshot_without_parking_worker",
+        expected_reason: "turn_idle_secs=0 used a persistent worker",
+        real: "        if self.config.turn_idle_secs > 0 && self.config.turn_script.is_none() {",
+        wrong: "        if true && self.config.turn_script.is_none() {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C28",
+        desc: "unacked exit-0 worker turn is accepted instead of refused",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::an_unacked_exit_zero_is_refused_and_ends_the_worker",
+        expected_reason: "an unacked exit-0 turn was accepted or parked",
+        real: "        let missing_ack = !run.acked && !run.timed_out && run.status.is_some_and(|s| s.success());",
+        wrong: "        let missing_ack = false;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C29",
+        desc: "TurnWorker::is_quiet treats dead workers as quiet",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_dead_worker_is_not_treated_as_quiet",
+        expected_reason: "a dead worker was treated as quiet",
+        real: "            return rc == 0 && pfd.revents == 0;",
+        wrong: "            return true;",
         ..PLAIN
     },
     Mutant {

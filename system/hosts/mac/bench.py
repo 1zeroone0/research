@@ -35,6 +35,7 @@ REPO = Path(__file__).resolve().parents[3]
 SCHEMA = "rsc-bench/1"
 
 # The 31 live host+collector non-pgrep mutants (30 HOST_MUTANTS + C9); `mutants.rs` always runs its 3 self-checks too.
+# Note: C1-C8, C10-C12, and C13-C30 (except C26) use pgrep / macOS crash_tests and are intentionally excluded here.
 SANDBOX_SAFE_MUTANTS = (
     "M23,M24,M25,M26,M27,M28,M29,M30,M31,M32,M33,M34,M35,M36,M37,M38,M39,"
     "M45,M46,M47,M48,M49,M50,M51,M52,M53,M54,M55,M56,M57,C9"
@@ -280,12 +281,21 @@ def analyze_jobs_jsonl(jobs_path: Path) -> dict[str, Any]:
     gaps_same_caller_ms: list[float] = []
     gpu_utils_all: list[float] = []
     gpu_utils_ok: list[float] = []
+    worker_gpu_utils_all: list[float] = []
+    worker_gpu_utils_ok: list[float] = []
     mem_mb: list[float] = []
     total_wall_s = 0.0
     total_gpu_s = 0.0
+    worker_gpu_s = 0.0
     total_cpu_s = 0.0
     failed_count = 0
     r1580_jobs: list[dict[str, Any]] = []
+    turn_first_ms: list[float] = []
+    turn_warm_ms: list[float] = []
+    turn_oneshot_ms: list[float] = []
+    turn_first_gpu_s: list[float] = []
+    turn_warm_gpu_s: list[float] = []
+    turn_oneshot_gpu_s: list[float] = []
 
     prev_rep: dict[str, Any] | None = None
     prev_caller: int | None = None
@@ -299,6 +309,17 @@ def analyze_jobs_jsonl(jobs_path: Path) -> dict[str, Any]:
         if exit_code not in (0, None):
             failed_count += 1
         ms = what.get("ms")
+        inv_what = inv.get("what") if isinstance(inv.get("what"), dict) else {}
+        is_turn = inv_what.get("kind") == "turn"
+        worker = what.get("worker") if isinstance(what.get("worker"), dict) else None
+        is_worker_turn = is_turn and worker is not None
+        if is_turn and isinstance(ms, (int, float)):
+            if worker is None:
+                turn_oneshot_ms.append(float(ms))
+            elif worker.get("turn") == 1:
+                turn_first_ms.append(float(ms))
+            else:
+                turn_warm_ms.append(float(ms))
         oh_ms: float | None = None
         if isinstance(ms, (int, float)):
             oh_ms = wall_s * 1000.0 - float(ms)
@@ -315,8 +336,19 @@ def analyze_jobs_jsonl(jobs_path: Path) -> dict[str, Any]:
         gpu_s = cost.get("gpu_seconds")
         cpu_s = cost.get("cpu_seconds")
         m_mb = cost.get("memory_mb")
+        # Keep 2s-polled (scripts + one-shot turns) and post-ack worker gpu_seconds strictly separate.
         if isinstance(gpu_s, (int, float)):
-            total_gpu_s += float(gpu_s)
+            g = float(gpu_s)
+            if is_worker_turn:
+                worker_gpu_s += g
+                if worker.get("turn") == 1:
+                    turn_first_gpu_s.append(g)
+                else:
+                    turn_warm_gpu_s.append(g)
+            else:
+                total_gpu_s += g
+                if is_turn:
+                    turn_oneshot_gpu_s.append(g)
         if isinstance(cpu_s, (int, float)):
             total_cpu_s += float(cpu_s)
         if isinstance(m_mb, (int, float)):
@@ -325,9 +357,14 @@ def analyze_jobs_jsonl(jobs_path: Path) -> dict[str, Any]:
         util_pct: float | None = None
         if isinstance(gpu_s, (int, float)) and isinstance(ms, (int, float)) and ms > 0:
             util_pct = 100.0 * float(gpu_s) / (float(ms) / 1000.0)
-            gpu_utils_all.append(util_pct)
-            if exit_code == 0:
-                gpu_utils_ok.append(util_pct)
+            if is_worker_turn:
+                worker_gpu_utils_all.append(util_pct)
+                if exit_code == 0:
+                    worker_gpu_utils_ok.append(util_pct)
+            else:
+                gpu_utils_all.append(util_pct)
+                if exit_code == 0:
+                    gpu_utils_ok.append(util_pct)
 
         if inv.get("caller") == 1580:
             args = (inv.get("what") or {}).get("args") if isinstance(inv.get("what"), dict) else []
@@ -371,7 +408,7 @@ def analyze_jobs_jsonl(jobs_path: Path) -> dict[str, Any]:
         for e in inflight.values()
     ]
 
-    return dict(
+    out = dict(
         present=True,
         completed_jobs=len(paired),
         failed_jobs=failed_count,
@@ -387,6 +424,19 @@ def analyze_jobs_jsonl(jobs_path: Path) -> dict[str, Any]:
         inkling_peak_memory_mb=summarize_series(mem_mb, digits=1),
         r1580_jobs=r1580_jobs,
     )
+    if turn_first_ms or turn_warm_ms or turn_oneshot_ms:
+        out["turn_jobs"] = dict(
+            oneshot_ms=summarize_series(turn_oneshot_ms, digits=1),
+            worker_turn1_ms=summarize_series(turn_first_ms, digits=1),
+            worker_warm_ms=summarize_series(turn_warm_ms, digits=1),
+            oneshot_gpu_s=summarize_series(turn_oneshot_gpu_s, digits=3),
+            worker_turn1_gpu_s=summarize_series(turn_first_gpu_s, digits=3),
+            worker_warm_gpu_s=summarize_series(turn_warm_gpu_s, digits=3),
+            worker_gpu_util_pct=summarize_series(worker_gpu_utils_ok or worker_gpu_utils_all, digits=2),
+            worker_gpu_hours=round(worker_gpu_s / 3600.0, 4),
+            oneshot_turn_gpu_hours=round(sum(turn_oneshot_gpu_s) / 3600.0, 4),
+        )
+    return out
 
 
 def analyze_journal_jsonl(journal_path: Path) -> dict[str, Any]:
@@ -1284,7 +1334,21 @@ def selftest() -> dict[str, Any]:
         assert cow["ok"] is True and cow["clone_ms"]["median"] >= 0.0
         assert not list(root.glob("rsc-bench-cow-*")), "TemporaryDirectory leaked after APFS CoW test"
 
-        # 6. Toolchain PATH prepending & sandbox-safe mutant roster check
+        # 6. Toolchain PATH prepending, worker/oneshot GPU separation, & sandbox-safe mutant roster check
+        mixed_jobs = root / "mixed_jobs.jsonl"
+        mixed_rows = [
+            {"caller": 1, "event": "invoke", "key": 1, "time": 100.0, "what": {"kind": "turn", "checkpoint": "post"}},
+            {"caller": 1, "event": "reply", "key": 1, "time": 110.0, "what": {"ms": 10000, "exit": 0, "cost": {"gpu_seconds": 2.0, "cpu_seconds": 1.0}}},
+            {"caller": 1, "event": "invoke", "key": 2, "time": 111.0, "what": {"kind": "turn", "checkpoint": "post"}},
+            {"caller": 1, "event": "reply", "key": 2, "time": 116.0, "what": {"ms": 5000, "exit": 0, "worker": {"turn": 2}, "cost": {"gpu_seconds": 3.0, "cpu_seconds": 0.5}}},
+        ]
+        mixed_jobs.write_text("\n".join(json.dumps(x) for x in mixed_rows) + "\n")
+        mixed_res = analyze_jobs_jsonl(mixed_jobs)
+        assert mixed_res["gpu_util_pct"]["n"] == 1 and abs(mixed_res["gpu_util_pct"]["median"] - 20.0) < 1e-6
+        assert mixed_res["turn_jobs"]["worker_gpu_util_pct"]["n"] == 1 and abs(mixed_res["turn_jobs"]["worker_gpu_util_pct"]["median"] - 60.0) < 1e-6
+        assert abs(mixed_res["turn_jobs"]["oneshot_gpu_s"]["median"] - 2.0) < 1e-6
+        assert abs(mixed_res["turn_jobs"]["worker_warm_gpu_s"]["median"] - 3.0) < 1e-6
+
         tool_path = _tool_env()["PATH"].split(":")
         assert tool_path[0] == "/Users/engineer/.local/bin"
         assert tool_path[1] == "/Users/engineer/.cargo/bin"

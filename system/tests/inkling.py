@@ -335,11 +335,131 @@ if len(sys.argv) == 1: # the test
         finally:
             mod.kept = orig_kept
 
+    # Regression 6: INKLING_TURN_DRIVER_PY --serve loop isolates stdout acks, seeds AFTER load,
+    # cleans up before ack, exits 1 on exception, and exits 0 on EOF.
+    def test_turn_driver_serve_loop_and_seed_after_load():
+        src = open(f"{root}/system/crates/collector/src/collector.rs", encoding="utf-8").read()
+        m = re.search(r'pub const INKLING_TURN_DRIVER_PY: &str = r#"(.*?)"#;', src, re.DOTALL)
+        assert m is not None, "could not extract INKLING_TURN_DRIVER_PY"
+        stub_dir = f"{top}/driver-stub"
+        os.makedirs(f"{stub_dir}/in", exist_ok=True)
+        os.makedirs(f"{stub_dir}/out", exist_ok=True)
+        os.makedirs(f"{stub_dir}/site/mlx", exist_ok=True)
+        driver_file = f"{stub_dir}/in/turn_driver.py"
+        open(driver_file, "w", encoding="utf-8").write(m.group(1))
+        events_log = f"{stub_dir}/events.jsonl"
+
+        open(f"{stub_dir}/site/mlx/__init__.py", "w").write("")
+        open(f"{stub_dir}/site/mlx/core.py", "w").write(
+            "import json, os\n"
+            f"EVENTS = {events_log!r}\n"
+            "def _log(ev): open(EVENTS, 'a').write(json.dumps(ev) + '\\n')\n"
+            "class _Rand:\n"
+            "    def seed(self, s): _log({'ev': 'seed', 'val': int(s)})\n"
+            "random = _Rand()\n"
+            "def synchronize(): _log({'ev': 'sync'})\n"
+            "def clear_cache(): _log({'ev': 'clear_cache'})\n"
+            "def reset_peak_memory(): _log({'ev': 'reset_peak'})\n"
+            "def get_active_memory(): return 128 * 1024 * 1024\n"
+            "def get_peak_memory(): return 256 * 1024 * 1024\n"
+        )
+        open(f"{stub_dir}/site/mlx_vlm.py", "w").write(
+            "import json, sys\n"
+            f"EVENTS = {events_log!r}\n"
+            "def _log(ev): open(EVENTS, 'a').write(json.dumps(ev) + '\\n')\n"
+            "class _Tok:\n"
+            "    chat_template = 't'\n"
+            "    def apply_chat_template(self, msgs, **kw): return json.dumps(msgs)\n"
+            "class _Proc:\n"
+            "    tokenizer = _Tok()\n"
+            "class _Res:\n"
+            "    def __init__(self, text): self.text = text; self.prompt_tokens = 5; self.generation_tokens = 3\n"
+            "def load(w):\n"
+            "    print('STRAY_LOAD_STDOUT_NOISE')\n"
+            "    _log({'ev': 'load'})\n"
+            "    return object(), _Proc()\n"
+            "def generate(model, processor, prompt, **kw):\n"
+            "    print('STRAY_GEN_STDOUT_NOISE')\n"
+            "    _log({'ev': 'generate'})\n"
+            "    if 'RAISE_NOW' in prompt: raise RuntimeError('deliberate_boom')\n"
+            "    return _Res('<|content_text|>hello<|end_message|><|content_model_end_sampling|>')\n"
+        )
+
+        env = {
+            "IN": f"{stub_dir}/in",
+            "OUT": f"{stub_dir}/out",
+            "WEIGHTS": f"{stub_dir}/weights",
+            "PYTHONPATH": f"{stub_dir}/site",
+            "TURN_IDLE_LEASE_SECS": "30",
+        }
+        p = subprocess.Popen(
+            [sys.executable, "-B", driver_file, "--serve"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            ready = p.stdout.readline().decode("ascii")
+            assert ready == "0 128 256\n", f"bad ready ack (stdout corrupted?): {ready!r}"
+
+            # Turn 1 (seeded=42) and Turn 2 (unseeded)
+            open(f"{stub_dir}/in/request-1.json", "w").write(json.dumps({"messages": [{"role": "user", "content": "t1"}], "seed": 42}))
+            p.stdin.write(b"1\n"); p.stdin.flush()
+            ack1 = p.stdout.readline().decode("ascii")
+            assert ack1 == "1 128 256\n", f"bad ack1: {ack1!r}"
+            r1 = json.loads(open(f"{stub_dir}/out/response-1.json").read())
+            assert r1["ok"] is True and r1["content"] == "hello"
+
+            open(f"{stub_dir}/in/request-2.json", "w").write(json.dumps({"messages": [{"role": "user", "content": "t2"}]}))
+            p.stdin.write(b"2\n"); p.stdin.flush()
+            ack2 = p.stdout.readline().decode("ascii")
+            assert ack2 == "2 128 256\n", f"bad ack2: {ack2!r}"
+            assert not os.path.exists(f"{stub_dir}/out/response-1.json"), "driver should unlink previous response"
+
+            # EOF on stdin -> clean exit 0
+            p.stdin.close()
+            rc = p.wait(timeout=10)
+            stderr_text = p.stderr.read().decode("utf-8", errors="replace")
+            assert rc == 0, f"expected clean exit 0 on EOF, got {rc}: {stderr_text}"
+            assert "STRAY_LOAD_STDOUT_NOISE" in stderr_text and "STRAY_GEN_STDOUT_NOISE" in stderr_text
+        finally:
+            if p.poll() is None:
+                p.kill(); p.wait()
+
+        evs = [json.loads(l) for l in open(events_log).read().splitlines()]
+        names = [e["ev"] for e in evs]
+        assert names[0] == "load" and names[1] == "seed", f"seed must happen AFTER load: {evs}"
+        assert evs[1]["val"] == 42, f"expected seed 42: {evs}"
+        # clear_cache must occur after generate for both turns (and before ack returned)
+        assert names.count("clear_cache") == 2 and names[-1] == "clear_cache", f"bad cleanup order: {names}"
+        # Second unseeded turn must still reseed (from os.urandom, not fixed 42)
+        seeds = [e["val"] for e in evs if e["ev"] == "seed"]
+        assert len(seeds) == 2 and seeds[0] == 42, f"unseeded turn did not reseed: {seeds}"
+
+        # Uncaught exception exits 1 with traceback on stderr
+        open(f"{stub_dir}/in/request-1.json", "w").write(json.dumps({"messages": [{"role": "user", "content": "RAISE_NOW"}]}))
+        p2 = subprocess.Popen(
+            [sys.executable, "-B", driver_file, "--serve"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env,
+        )
+        try:
+            assert p2.stdout.readline().decode("ascii") == "0 128 256\n"
+            p2.stdin.write(b"1\n"); p2.stdin.flush()
+            eof_line = p2.stdout.readline()
+            assert eof_line == b"", f"expected EOF on exception, got {eof_line!r}"
+            rc2 = p2.wait(timeout=10)
+            err2 = p2.stderr.read().decode("utf-8", errors="replace")
+            assert rc2 == 1 and "deliberate_boom" in err2, f"expected exit 1 + traceback: rc={rc2} err={err2}"
+        finally:
+            if p2.poll() is None:
+                p2.kill(); p2.wait()
+
     check("facts.py handles minutes=None without crashing", test_facts_minutes_none)
     check("turn driver parser handles optional prefix, malformed JSON, and missing chat_template", test_turn_driver_parser_and_template)
     check("lab-collect never reports status=done on non-zero turn exit or malformed_tool_call", test_lab_collect_turn_failures)
     check("work.py parses run numbers past r9999 (r10000, r16384)", test_work_py_run_number_regex)
     check("work.py supports isolated trace/{agent}/{agent}.jsonl with legacy fallback and Inkling tokens", test_work_py_trace_fallback_and_inkling_tokens)
+    check("turn driver --serve isolates stdout acks, seeds after load, cleans up before ack, exits 0/1 cleanly", test_turn_driver_serve_loop_and_seed_after_load)
 
     print(f"{total} checks, {wrong} wrong"); sys.exit(wrong > 0)
 

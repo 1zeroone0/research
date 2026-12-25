@@ -13,6 +13,7 @@ use lab_primitives::{
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
     fs::{self, File, OpenOptions},
@@ -22,11 +23,11 @@ use std::{
         unix::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-            process::CommandExt,
+            process::{CommandExt, ExitStatusExt},
         },
     },
     path::{Path, PathBuf},
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -38,6 +39,15 @@ pub const INKLING_JOB_TIMEOUT_SECS: u64 = 1800;
 /// Default physical safety timeout (seconds) for one `cli = "inkling"` turn on the Mac GPU.
 /// Overridable via `turn_timeout_secs` in `collect.json`.
 pub const INKLING_TURN_TIMEOUT_SECS: u64 = 600;
+/// Default idle lifetime (seconds) for persistent turn workers (`0` = one-shot path, explicit opt-in).
+/// Overridable via `turn_idle_secs` in `collect.json`.
+pub const INKLING_TURN_IDLE_SECS: u64 = 0;
+/// Upper bound on `turn_idle_secs` (24 hours) so `TURN_IDLE_LEASE_SECS` never overflows Python `select`.
+pub const MAX_TURN_IDLE_SECS: u64 = 86_400;
+/// Maximum allowed active MLX GPU memory drift (MiB) above the worker's Turn-1 baseline before eviction.
+const WORKER_MAX_ACTIVE_MEM_DRIFT_MB: u64 = 64;
+/// Maximum bytes in a single worker acknowledgement line (`"<seq> <active_mb> <peak_mb>\n"`).
+const MAX_WORKER_ACK_BYTES: usize = 64;
 pub const HASH_CHUNK_BYTES: usize = 4 << 20;
 pub const MAX_REMOTE_OUTPUT_BYTES: u64 = 16 << 20;
 
@@ -263,16 +273,78 @@ fn verify_dir_identity(dir_path: &Path, held_dir: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// macOS APFS `clonefile(2)`, atomic `renamex_np(..., RENAME_SWAP)`, and `_CS_DARWIN_USER_CACHE_DIR`.
+/// macOS kernel process inspection (`proc_listchildpids`, `proc_pid_rusage`, `proc_reset_footprint_interval`,
+/// `mach_timebase_info`) and APFS `clonefile(2)` + `_CS_DARWIN_USER_CACHE_DIR` helpers.
 #[cfg(target_os = "macos")]
 mod mac_os {
     use super::*;
+    use std::sync::OnceLock;
 
+    const RUSAGE_INFO_V4: libc::c_int = 4;
     const CLONE_NOFOLLOW: u32 = 0x0001;
     const RENAME_SWAP: libc::c_uint = 0x0000_0002;
     const CS_DARWIN_USER_CACHE_DIR: libc::c_int = 65538;
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RusageInfoV4 {
+        ri_uuid: [u8; 16],
+        ri_user_time: u64,
+        ri_system_time: u64,
+        ri_pkg_idle_wkups: u64,
+        ri_interrupt_wkups: u64,
+        ri_pageins: u64,
+        ri_wired_size: u64,
+        ri_resident_size: u64,
+        ri_phys_footprint: u64,
+        ri_proc_start_abstime: u64,
+        ri_proc_exit_abstime: u64,
+        ri_child_user_time: u64,
+        ri_child_system_time: u64,
+        ri_child_pkg_idle_wkups: u64,
+        ri_child_interrupt_wkups: u64,
+        ri_child_pageins: u64,
+        ri_child_elapsed_abstime: u64,
+        ri_diskio_bytesread: u64,
+        ri_diskio_byteswritten: u64,
+        ri_cpu_time_qos_default: u64,
+        ri_cpu_time_qos_maintenance: u64,
+        ri_cpu_time_qos_background: u64,
+        ri_cpu_time_qos_utility: u64,
+        ri_cpu_time_qos_legacy: u64,
+        ri_cpu_time_qos_user_initiated: u64,
+        ri_cpu_time_qos_user_interactive: u64,
+        ri_billed_system_time: u64,
+        ri_serviced_system_time: u64,
+        ri_logical_writes: u64,
+        ri_lifetime_max_phys_footprint: u64,
+        ri_instructions: u64,
+        ri_cycles: u64,
+        ri_billed_energy: u64,
+        ri_serviced_energy: u64,
+        ri_interval_max_phys_footprint: u64,
+        ri_runnable_time: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
     extern "C" {
+        fn proc_listchildpids(
+            ppid: libc::pid_t,
+            buffer: *mut libc::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+        fn proc_pid_rusage(
+            pid: libc::c_int,
+            flavor: libc::c_int,
+            buffer: *mut libc::c_void,
+        ) -> libc::c_int;
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> libc::c_int;
         fn clonefile(
             src: *const libc::c_char,
             dst: *const libc::c_char,
@@ -288,6 +360,120 @@ mod mac_os {
             buf: *mut libc::c_char,
             len: libc::size_t,
         ) -> libc::size_t;
+    }
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct ProcRusageSnap {
+        pub start_abstime: u64,
+        pub user_ns: u64,
+        pub sys_ns: u64,
+        pub instructions: u64,
+        pub cycles: u64,
+        pub pageins: u64,
+        pub interval_max_phys_footprint: u64,
+    }
+
+    fn timebase() -> (u64, u64) {
+        static TB: OnceLock<(u64, u64)> = OnceLock::new();
+        *TB.get_or_init(|| {
+            let mut info = MachTimebaseInfo { numer: 1, denom: 1 };
+            // SAFETY: valid pointer to `MachTimebaseInfo`.
+            let rc = unsafe { mach_timebase_info(&mut info) };
+            if rc == 0 && info.denom > 0 {
+                (info.numer as u64, info.denom as u64)
+            } else {
+                (1, 1)
+            }
+        })
+    }
+
+    fn mach_ticks_to_ns(ticks: u64) -> u64 {
+        let (numer, denom) = timebase();
+        ((ticks as u128).saturating_mul(numer as u128) / (denom as u128)) as u64
+    }
+
+    pub fn read_rusage(pid: i32) -> Option<ProcRusageSnap> {
+        if pid <= 1 {
+            return None;
+        }
+        // SAFETY: zeroed `RusageInfoV4` matches `<sys/resource.h>` layout for `RUSAGE_INFO_V4`.
+        let mut info: RusageInfoV4 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            proc_pid_rusage(pid, RUSAGE_INFO_V4, (&mut info as *mut RusageInfoV4).cast())
+        };
+        if rc != 0 {
+            return None;
+        }
+        Some(ProcRusageSnap {
+            start_abstime: info.ri_proc_start_abstime,
+            user_ns: mach_ticks_to_ns(info.ri_user_time),
+            sys_ns: mach_ticks_to_ns(info.ri_system_time),
+            instructions: info.ri_instructions,
+            cycles: info.ri_cycles,
+            pageins: info.ri_pageins,
+            interval_max_phys_footprint: info.ri_interval_max_phys_footprint,
+        })
+    }
+
+    /// Reads `rusage_info_v4` for `pid` only if its start time still matches `expected_start_abstime`
+    /// (preventing PID-reuse confusion).
+    pub fn read_rusage_verified(pid: i32, expected_start_abstime: u64) -> Option<ProcRusageSnap> {
+        let snap = read_rusage(pid)?;
+        (snap.start_abstime == expected_start_abstime).then_some(snap)
+    }
+
+    /// Finds the sole child PID of `parent_pid` via `proc_listchildpids` (~12 us), requiring
+    /// strictly one child, and returns `(child_pid, ri_proc_start_abstime)`.
+    pub fn find_single_child(parent_pid: i32) -> Option<(i32, u64)> {
+        if parent_pid <= 1 {
+            return None;
+        }
+        let mut pids = [0 as libc::pid_t; 8];
+        let count = unsafe {
+            proc_listchildpids(
+                parent_pid,
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(&pids) as libc::c_int,
+            )
+        };
+        if count != 1 {
+            return None;
+        }
+        let child_pid = pids[0];
+        let snap = read_rusage(child_pid)?;
+        Some((child_pid, snap.start_abstime))
+    }
+
+    /// Dynamically resolves `proc_reset_footprint_interval(pid)` via `dlsym` once.
+    fn resolve_reset_footprint_interval() -> Option<unsafe extern "C" fn(libc::c_int) -> libc::c_int>
+    {
+        type ResetFn = unsafe extern "C" fn(libc::c_int) -> libc::c_int;
+        static FN: OnceLock<Option<ResetFn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            let name = CString::new("proc_reset_footprint_interval").ok()?;
+            // SAFETY: `RTLD_DEFAULT` lookup of a C symbol in loaded system libraries.
+            let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+            if ptr.is_null() {
+                None
+            } else {
+                // SAFETY: `proc_reset_footprint_interval` has signature `int (*)(int)`.
+                Some(unsafe { std::mem::transmute::<*mut libc::c_void, ResetFn>(ptr) })
+            }
+        })
+    }
+
+    pub fn has_reset_footprint_interval() -> bool {
+        resolve_reset_footprint_interval().is_some()
+    }
+
+    /// Invokes `proc_reset_footprint_interval(pid)` via `dlsym`.
+    /// Returns `true` only if the symbol exists and returns 0.
+    pub fn reset_footprint_interval(pid: i32) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        // SAFETY: valid resolved `libproc` function pointer.
+        resolve_reset_footprint_interval().is_some_and(|reset| unsafe { reset(pid) } == 0)
     }
 
     /// APFS copy-on-write clone via `clonefile(2)` with `CLONE_NOFOLLOW` (never byte-copies).
@@ -344,6 +530,34 @@ mod mac_os {
 #[cfg(not(target_os = "macos"))]
 mod mac_os {
     use super::*;
+
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct ProcRusageSnap {
+        #[allow(dead_code)]
+        pub start_abstime: u64,
+        pub user_ns: u64,
+        pub sys_ns: u64,
+        pub instructions: u64,
+        pub cycles: u64,
+        pub pageins: u64,
+        pub interval_max_phys_footprint: u64,
+    }
+
+    pub fn read_rusage_verified(_pid: i32, _expected_start_abstime: u64) -> Option<ProcRusageSnap> {
+        None
+    }
+
+    pub fn find_single_child(_parent_pid: i32) -> Option<(i32, u64)> {
+        None
+    }
+
+    pub fn has_reset_footprint_interval() -> bool {
+        false
+    }
+
+    pub fn reset_footprint_interval(_pid: i32) -> bool {
+        false
+    }
 
     pub fn clonefile_nofollow(_src: &Path, _dst: &Path) -> io::Result<()> {
         Err(io::Error::new(
@@ -845,6 +1059,7 @@ pub struct CollectorConfig {
     pub turn_script: Option<String>,
     pub job_timeout_secs: u64,
     pub turn_timeout_secs: u64,
+    pub turn_idle_secs: u64,
     pub metal_cache_template: Option<String>,
 }
 
@@ -1003,6 +1218,22 @@ impl CollectorConfig {
         };
         let job_timeout_secs = opt_timeout("job_timeout_secs", INKLING_JOB_TIMEOUT_SECS)?;
         let turn_timeout_secs = opt_timeout("turn_timeout_secs", INKLING_TURN_TIMEOUT_SECS)?;
+        let turn_idle_secs = match v.get("turn_idle_secs") {
+            None | Some(Value::Null) => INKLING_TURN_IDLE_SECS,
+            Some(val) => match val.as_u64() {
+                Some(n) if n <= MAX_TURN_IDLE_SECS => n,
+                Some(n) => {
+                    return Err(io_error(format!(
+                        "turn_idle_secs {n} in {source} exceeds maximum {MAX_TURN_IDLE_SECS}"
+                    )))
+                }
+                None => {
+                    return Err(io_error(format!(
+                        "turn_idle_secs in {source} must be a non-negative integer"
+                    )))
+                }
+            },
+        };
         let metal_cache_template = match v.get("metal_cache_template") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => Some(s.clone()),
@@ -1025,6 +1256,7 @@ impl CollectorConfig {
             turn_script,
             job_timeout_secs,
             turn_timeout_secs,
+            turn_idle_secs,
             metal_cache_template,
         })
     }
@@ -1279,6 +1511,52 @@ fn collect_safetensors(
                 .and_then(|x| x.to_str())
                 .is_some_and(|x| x == "safetensors")
         {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(io::Error::other)?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            found.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// Recursively collects every non-dot regular file under `dir` for worker checkpoint fingerprinting
+/// (covering `.safetensors`, `tokenizer.json`, `chat_template.jinja`, `config.json`, etc.).
+fn collect_all_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    visited_dirs: &mut BTreeSet<(u64, u64)>,
+    found: &mut Vec<(String, PathBuf)>,
+) -> io::Result<()> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(io_error(format!(
+            "checkpoint directory depth exceeds {MAX_WALK_DEPTH}: {}",
+            dir.display()
+        )));
+    }
+    let dir_meta = fs::metadata(dir)?;
+    if !visited_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            collect_all_files(root, &path, depth + 1, visited_dirs, found)?;
+        } else if meta.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .map_err(io::Error::other)?
@@ -2111,7 +2389,70 @@ def generate_turn(weights_dir: str, req: dict):
     return generate_turn_with_backend(backend, req)
 
 
+def serve_loop():
+    import gc
+    import select
+    import mlx.core as mx
+
+    # Isolate the acknowledgement pipe fd BEFORE importing/loading MLX so stray stdout prints
+    # (e.g. mlx_vlm wired_limit warnings) go to stderr/log and never corrupt acknowledgements.
+    ack_fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+
+    weights_dir = os.environ["WEIGHTS"]
+    in_dir = Path(os.environ["IN"])
+    out_dir = Path(os.environ["OUT"])
+    lease = float(os.environ.get("TURN_IDLE_LEASE_SECS", "240"))
+
+    backend = load_backend(weights_dir)
+    active_mb = int(mx.get_active_memory() // (1024 * 1024))
+    peak_mb = int(mx.get_peak_memory() // (1024 * 1024))
+    os.write(ack_fd, f"0 {active_mb} {peak_mb}\n".encode("ascii"))
+
+    prev_resp = None
+    while True:
+        ready, _, _ = select.select([0], [], [], lease if lease > 0 else None)
+        if not ready:
+            return
+        buf = bytearray()
+        while True:
+            ch = os.read(0, 1)
+            if not ch:
+                return
+            buf.extend(ch)
+            if ch == b"\n":
+                break
+            if len(buf) > 64:
+                raise ValueError("oversized worker request line")
+        seq = int(buf.decode("ascii").strip())
+        if seq <= 0:
+            raise ValueError(f"invalid turn sequence: {seq}")
+        req_path = in_dir / f"request-{seq}.json"
+        resp_path = out_dir / f"response-{seq}.json"
+        if prev_resp is not None:
+            try:
+                prev_resp.unlink()
+            except FileNotFoundError:
+                pass
+        req = json.loads(req_path.read_text(encoding="utf-8"))
+        if not isinstance(req, dict):
+            raise ValueError("turn request must be a JSON object")
+        resp = generate_turn_with_backend(backend, req)
+        resp_path.write_text(json.dumps(resp, separators=(",", ":")), encoding="utf-8")
+        prev_resp = resp_path
+        peak_mb = int(mx.get_peak_memory() // (1024 * 1024))
+        del resp
+        gc.collect()
+        mx.clear_cache()
+        active_mb = int(mx.get_active_memory() // (1024 * 1024))
+        os.write(ack_fd, f"{seq} {active_mb} {peak_mb}\n".encode("ascii"))
+
+
 def main():
+    if "--serve" in sys.argv[1:]:
+        serve_loop()
+        return
     req_path = Path(os.environ.get("TURN_REQUEST", Path(os.environ["IN"]) / "request.json"))
     resp_path = Path(os.environ.get("TURN_RESPONSE", Path(os.environ["OUT"]) / "response.json"))
     req = json.loads(req_path.read_text(encoding="utf-8"))
@@ -2254,6 +2595,7 @@ fn finalize_turn_outcome_at(
     }
 }
 
+/// Convenience wrapper for tests that have a `resp_path` inside an existing directory.
 #[cfg(test)]
 fn finalize_turn_outcome(
     checkpoint_name: &str,
@@ -2267,7 +2609,7 @@ fn finalize_turn_outcome(
     let parent = resp_path.parent().unwrap_or_else(|| Path::new("."));
     let name = resp_path
         .file_name()
-        .and_then(|s| s.to_str())
+        .and_then(|n| n.to_str())
         .unwrap_or("response.json");
     match open_dir_nofollow(parent) {
         Ok(dir) => finalize_turn_outcome_at(
@@ -2281,29 +2623,22 @@ fn finalize_turn_outcome(
             cost,
             log_text,
         ),
-        Err(err) => {
-            let mut log = log_text;
-            log += &format!("\n[invalid turn response: {err}]\n");
-            let exit = status.map_or(124, |s| s.code().unwrap_or(137));
-            (
-                json!({
-                    "status": format!("turn failed (exit {exit})"),
-                    "kind": "turn",
-                    "checkpoint": checkpoint_name,
-                    "exit": exit,
-                    "ms": python_ms,
-                    "cost": cost,
-                    "log": log,
-                    "bytes": 0,
-                }),
-                Vec::new(),
-            )
-        }
+        Err(err) => finalize_turn_outcome_at(
+            checkpoint_name,
+            &File::open("/dev/null").expect("/dev/null"),
+            parent,
+            &format!("invalid/{err}"),
+            status,
+            late,
+            python_ms,
+            cost,
+            log_text,
+        ),
     }
 }
 
 // ============================================================================
-// Mac Inkling Collector Execution Engine
+// Mac Inkling Collector Execution Engine & Persistent Turn Worker
 // ============================================================================
 
 /// One run of `packages/bin/python` inside `sandbox-exec` (`inkling.sb`).
@@ -2329,7 +2664,7 @@ struct SandboxedPythonParams<'a> {
     /// Arguments that follow `script` on the command line.
     script_args: &'a [String],
     extra_envs: &'a [(&'a str, String)],
-    /// Optional private APFS-cloned Metal shader cache (built-in turn driver ONLY; NEVER scripts).
+    /// Optional throwaway APFS-cloned Metal shader cache (built-in turn driver ONLY).
     metal_cache: Option<&'a MetalCacheLease>,
     /// Wall time after which the whole process group is killed.
     timeout: Duration,
@@ -2350,9 +2685,550 @@ struct SandboxedPythonRun {
     cost: Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkerKey {
+    run: String,
+    checkpoint: String,
+    fingerprint: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerAck {
+    seq: u64,
+    active_mb: u64,
+    peak_mb: u64,
+}
+
+fn parse_worker_ack(line: &[u8]) -> io::Result<WorkerAck> {
+    if line.len() > MAX_WORKER_ACK_BYTES {
+        return Err(invalid_data_error("worker acknowledgement exceeded 64 bytes"));
+    }
+    let text = std::str::from_utf8(line)
+        .map_err(|_| invalid_data_error("worker acknowledgement is not UTF-8"))?
+        .trim();
+    let mut parts = text.split_whitespace();
+    let (Some(s), Some(a), Some(p), None) = (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid_data_error(format!(
+            "malformed worker acknowledgement: {text:?}"
+        )));
+    };
+    let seq = s
+        .parse::<u64>()
+        .map_err(|_| invalid_data_error(format!("invalid worker ack seq: {s:?}")))?;
+    let active_mb = a
+        .parse::<u64>()
+        .map_err(|_| invalid_data_error(format!("invalid worker ack active_mb: {a:?}")))?;
+    let peak_mb = p
+        .parse::<u64>()
+        .map_err(|_| invalid_data_error(format!("invalid worker ack peak_mb: {p:?}")))?;
+    Ok(WorkerAck {
+        seq,
+        active_mb,
+        peak_mb,
+    })
+}
+
+fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
+    // SAFETY: valid owned fd.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Returns `state/cost`, matching `kill_leftover_job`'s stray process detection prefix.
+fn worker_cost_path(state: &Path) -> io::Result<PathBuf> {
+    Ok(state.canonicalize()?.join("cost"))
+}
+
+struct TurnWorker {
+    key: WorkerKey,
+    input_dir: PathBuf,
+    output_dir: PathBuf,
+    /// Directory descriptor opened BEFORE spawning the worker (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+    out_dir: File,
+    log_path: PathBuf,
+    log_file: File,
+    cost_path: PathBuf,
+    child: Child,
+    pgid: i32,
+    reaped: bool,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    /// Cached `(child_pid, ri_proc_start_abstime)` discovered from `proc_listchildpids(pgid)`.
+    child_identity: Option<(i32, u64)>,
+    prev_rusage: mac_os::ProcRusageSnap,
+    has_prev_rusage: bool,
+    prev_gpu_ns: u64,
+    next_seq: u64,
+    load_ms: u64,
+    baseline_active_mb: Option<u64>,
+    idle_since: Instant,
+    metal_cache: Option<MetalCacheLease>,
+    has_metal_cache: bool,
+}
+
+enum AckOutcome {
+    Ack(WorkerAck),
+    Eof,
+    TimedOut,
+    BadAck(String),
+}
+
+struct WorkerTurnRun {
+    status: Option<ExitStatus>,
+    acked: bool,
+    timed_out: bool,
+    bad_ack: Option<String>,
+    python_ms: u64,
+    cost: Value,
+    resp_name: String,
+    turn_number: u64,
+    load_ms: Option<u64>,
+    mlx_active_mb: u64,
+    mlx_peak_mb: u64,
+    metal_cache: bool,
+}
+
+fn build_delta_cost_from_snaps(
+    prev: Option<mac_os::ProcRusageSnap>,
+    end_rusage: Option<mac_os::ProcRusageSnap>,
+    prev_gpu_ns: u64,
+    end_gpu_ns: u64,
+    footprint_reset_ok: bool,
+) -> Value {
+    let gpu_delta_ns = end_gpu_ns.saturating_sub(prev_gpu_ns);
+    let Some(end) = end_rusage else {
+        return RusageCost {
+            cpu_seconds: None,
+            user_seconds: None,
+            sys_seconds: None,
+            gpu_seconds: gpu_delta_ns as f64 / 1e9,
+            instructions: None,
+            cycles: None,
+            memory_mb: None,
+            page_faults: None,
+            page_reclaims: None,
+        }
+        .to_json();
+    };
+    let base = prev.unwrap_or_default();
+    let user_s = end.user_ns.saturating_sub(base.user_ns) as f64 / 1e9;
+    let sys_s = end.sys_ns.saturating_sub(base.sys_ns) as f64 / 1e9;
+    let memory_mb = if footprint_reset_ok {
+        Some(end.interval_max_phys_footprint >> 20)
+    } else {
+        None
+    };
+    RusageCost {
+        cpu_seconds: Some(user_s + sys_s),
+        user_seconds: Some(user_s),
+        sys_seconds: Some(sys_s),
+        gpu_seconds: gpu_delta_ns as f64 / 1e9,
+        instructions: Some(end.instructions.saturating_sub(base.instructions)),
+        cycles: Some(end.cycles.saturating_sub(base.cycles)),
+        memory_mb,
+        page_faults: Some(end.pageins.saturating_sub(base.pageins)),
+        page_reclaims: None,
+    }
+    .to_json()
+}
+
+impl TurnWorker {
+    /// Checks `poll(POLLIN, 0)` without reaping `child` (so `pgid` stays pinned).
+    /// Returns `true` only if an idle worker has written nothing and has not closed stdout.
+    fn is_quiet(&self) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: valid single `pollfd` on owned stdout pipe.
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return rc == 0 && pfd.revents == 0;
+        }
+    }
+
+    fn ensure_child_identity(&mut self) {
+        if self.child_identity.is_none() {
+            self.child_identity = mac_os::find_single_child(self.pgid);
+        }
+    }
+
+    fn sample_live_rusage(&mut self) -> Option<mac_os::ProcRusageSnap> {
+        self.ensure_child_identity();
+        let (pid, start_abstime) = self.child_identity?;
+        mac_os::read_rusage_verified(pid, start_abstime)
+    }
+
+    fn sample_live_gpu_ns(&mut self) -> Option<u64> {
+        self.ensure_child_identity();
+        if let Some((pid, _)) = self.child_identity {
+            sample_agx_gpu_time_ns_for_pid(pid as u32)
+        } else {
+            sample_agx_gpu_time_ns(self.pgid as u32)
+        }
+    }
+
+    /// Reads one newline-terminated ack line (<= 64 bytes) using `poll(2)` in 2 s ticks up to
+    /// `deadline`, updating `last_rusage` and `last_gpu_ns` on every tick and before timeout.
+    fn wait_for_ack(
+        &mut self,
+        deadline: Instant,
+        last_rusage: &mut Option<mac_os::ProcRusageSnap>,
+        last_gpu_ns: &mut u64,
+    ) -> io::Result<AckOutcome> {
+        let fd = self.stdout.as_raw_fd();
+        let mut buf = Vec::with_capacity(MAX_WORKER_ACK_BYTES + 1);
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                if let Some(r) = self.sample_live_rusage() {
+                    *last_rusage = Some(r);
+                }
+                if let Some(g) = self.sample_live_gpu_ns() {
+                    *last_gpu_ns = (*last_gpu_ns).max(g);
+                }
+                return Ok(AckOutcome::TimedOut);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let tick = remaining.min(Duration::from_secs(2));
+            let timeout_ms = tick.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid `pollfd` on owned non-blocking stdout pipe.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                if let Some(r) = self.sample_live_rusage() {
+                    *last_rusage = Some(r);
+                }
+                if let Some(g) = self.sample_live_gpu_ns() {
+                    *last_gpu_ns = (*last_gpu_ns).max(g);
+                }
+                continue;
+            }
+            // Drain available bytes up to newline or 64-byte cap.
+            loop {
+                let mut byte = 0u8;
+                // SAFETY: non-blocking 1-byte read from owned stdout pipe.
+                let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+                if n > 0 {
+                    buf.push(byte);
+                    if byte == b'\n' {
+                        return match parse_worker_ack(&buf) {
+                            Ok(ack) => Ok(AckOutcome::Ack(ack)),
+                            Err(e) => Ok(AckOutcome::BadAck(e.to_string())),
+                        };
+                    }
+                    if buf.len() > MAX_WORKER_ACK_BYTES {
+                        return Ok(AckOutcome::BadAck(
+                            "worker acknowledgement exceeded 64 bytes".to_owned(),
+                        ));
+                    }
+                } else if n == 0 {
+                    return Ok(AckOutcome::Eof);
+                } else {
+                    let err = io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        Some(libc::EINTR) => continue,
+                        Some(libc::EAGAIN) => break,
+                        _ => return Err(err),
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_delta_cost(
+        &self,
+        end_rusage: Option<mac_os::ProcRusageSnap>,
+        end_gpu_ns: u64,
+        footprint_reset_ok: bool,
+    ) -> Value {
+        build_delta_cost_from_snaps(
+            self.has_prev_rusage.then_some(self.prev_rusage),
+            end_rusage,
+            self.prev_gpu_ns,
+            end_gpu_ns,
+            footprint_reset_ok,
+        )
+    }
+
+    fn build_crash_fallback_cost(
+        &self,
+        seq: u64,
+        last_rusage: Option<mac_os::ProcRusageSnap>,
+        last_gpu_ns: u64,
+    ) -> Value {
+        let text = fs::read_to_string(&self.cost_path).unwrap_or_default();
+        if text.trim().is_empty() && last_rusage.is_some() {
+            // `/usr/bin/time` died without writing `cost`; fall back to the last live sample
+            // with `footprint_reset_ok = false` so lifetime peak is never reported on crash.
+            return self.build_delta_cost(last_rusage, last_gpu_ns, false);
+        }
+        let gpu_delta_ns = last_gpu_ns.saturating_sub(self.prev_gpu_ns);
+        let mut parsed = RusageCost::parse(&text, gpu_delta_ns);
+        if self.has_prev_rusage {
+            let base = self.prev_rusage;
+            let base_user = base.user_ns as f64 / 1e9;
+            let base_sys = base.sys_ns as f64 / 1e9;
+            parsed.user_seconds = parsed.user_seconds.map(|u| (u - base_user).max(0.0));
+            parsed.sys_seconds = parsed.sys_seconds.map(|s| (s - base_sys).max(0.0));
+            parsed.cpu_seconds = match (parsed.user_seconds, parsed.sys_seconds) {
+                (Some(u), Some(s)) if (u + s).is_finite() => Some(u + s),
+                _ => None,
+            };
+            parsed.instructions = parsed
+                .instructions
+                .map(|v| v.saturating_sub(base.instructions));
+            parsed.cycles = parsed.cycles.map(|v| v.saturating_sub(base.cycles));
+            parsed.page_faults = parsed.page_faults.map(|v| v.saturating_sub(base.pageins));
+        }
+        // `/usr/bin/time` reports lifetime peak; never misreport it as per-turn peak after turn 1.
+        if seq >= 2 {
+            parsed.memory_mb = None;
+        }
+        parsed.to_json()
+    }
+
+    fn reap_after_eof(&mut self) -> io::Result<ExitStatus> {
+        let pgid = self.pgid;
+        let (tx, rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            let _ = tx.send(waitid_exited_nowait(pgid));
+        });
+        let exited = rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        if !exited {
+            #[cfg(target_os = "macos")]
+            while unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+            #[cfg(not(target_os = "macos"))]
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = waiter.join();
+        let status = kill_and_reap_process_group(&mut self.child, pgid)?;
+        self.reaped = true;
+        Ok(status)
+    }
+
+    fn memory_is_steady(&mut self, active_mb: u64) -> bool {
+        match self.baseline_active_mb {
+            None => {
+                // Capture baseline after turn 1 so one-time caches like `_head_projection_cache`
+                // are included in the steady-state baseline.
+                self.baseline_active_mb = Some(active_mb);
+                true
+            }
+            Some(base) => active_mb <= base.saturating_add(WORKER_MAX_ACTIVE_MEM_DRIFT_MB),
+        }
+    }
+
+    fn turn(
+        &mut self,
+        request_json: &[u8],
+        deadline: Instant,
+        began: Instant,
+    ) -> io::Result<WorkerTurnRun> {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+
+        if seq > 1 {
+            let _ = fs::remove_file(self.input_dir.join(format!("request-{}.json", seq - 1)));
+        }
+        let req_path = self.input_dir.join(format!("request-{seq}.json"));
+        fs::write(&req_path, request_json)?;
+        let resp_name = format!("response-{seq}.json");
+
+        // Keep Turn 1's log intact (contains startup/load warnings); truncate before Turn 2+.
+        if seq >= 2 {
+            self.log_file.set_len(0)?;
+        }
+
+        self.ensure_child_identity();
+        let footprint_reset_ok = if let Some((pid, _)) = self.child_identity {
+            if seq >= 2 {
+                mac_os::reset_footprint_interval(pid)
+            } else {
+                // Turn 1's interval peak since process start already spans spawn + load + Turn 1.
+                mac_os::has_reset_footprint_interval()
+            }
+        } else {
+            false
+        };
+
+        let mut last_rusage = self.sample_live_rusage();
+        let mut last_gpu_ns = self.prev_gpu_ns;
+        if let Some(g) = self.sample_live_gpu_ns() {
+            last_gpu_ns = last_gpu_ns.max(g);
+        }
+
+        let cmd_line = format!("{seq}\n");
+        if self.stdin.write_all(cmd_line.as_bytes()).is_err() || self.stdin.flush().is_err() {
+            let status = self.reap_after_eof().ok();
+            let cost = self.build_crash_fallback_cost(seq, last_rusage, last_gpu_ns);
+            return Ok(WorkerTurnRun {
+                status,
+                acked: false,
+                timed_out: false,
+                bad_ack: None,
+                python_ms: began.elapsed().as_millis() as u64,
+                cost,
+                resp_name,
+                turn_number: seq,
+                load_ms: (seq == 1).then_some(self.load_ms),
+                mlx_active_mb: 0,
+                mlx_peak_mb: 0,
+                metal_cache: self.has_metal_cache,
+            });
+        }
+
+        match self.wait_for_ack(deadline, &mut last_rusage, &mut last_gpu_ns)? {
+            AckOutcome::Ack(ack) => {
+                if ack.seq != seq {
+                    let cost = self.build_delta_cost(last_rusage, last_gpu_ns, footprint_reset_ok);
+                    return Ok(WorkerTurnRun {
+                        status: None,
+                        acked: false,
+                        timed_out: false,
+                        bad_ack: Some(format!(
+                            "worker ack sequence mismatch: expected {seq}, got {}",
+                            ack.seq
+                        )),
+                        python_ms: began.elapsed().as_millis() as u64,
+                        cost,
+                        resp_name,
+                        turn_number: seq,
+                        load_ms: (seq == 1).then_some(self.load_ms),
+                        mlx_active_mb: ack.active_mb,
+                        mlx_peak_mb: ack.peak_mb,
+                        metal_cache: self.has_metal_cache,
+                    });
+                }
+                if let Some(r) = self.sample_live_rusage() {
+                    last_rusage = Some(r);
+                }
+                if let Some(g) = self.sample_live_gpu_ns() {
+                    last_gpu_ns = last_gpu_ns.max(g);
+                }
+                let cost = self.build_delta_cost(last_rusage, last_gpu_ns, footprint_reset_ok);
+                if let Some(r) = last_rusage {
+                    self.prev_rusage = r;
+                    self.has_prev_rusage = true;
+                }
+                self.prev_gpu_ns = last_gpu_ns;
+                self.idle_since = Instant::now();
+                Ok(WorkerTurnRun {
+                    status: Some(ExitStatus::from_raw(0)),
+                    acked: true,
+                    timed_out: false,
+                    bad_ack: None,
+                    python_ms: began.elapsed().as_millis() as u64,
+                    cost,
+                    resp_name,
+                    turn_number: seq,
+                    load_ms: (seq == 1).then_some(self.load_ms),
+                    mlx_active_mb: ack.active_mb,
+                    mlx_peak_mb: ack.peak_mb,
+                    metal_cache: self.has_metal_cache,
+                })
+            }
+            AckOutcome::TimedOut => {
+                let cost = self.build_delta_cost(last_rusage, last_gpu_ns, footprint_reset_ok);
+                Ok(WorkerTurnRun {
+                    status: None,
+                    acked: false,
+                    timed_out: true,
+                    bad_ack: None,
+                    python_ms: began.elapsed().as_millis() as u64,
+                    cost,
+                    resp_name,
+                    turn_number: seq,
+                    load_ms: (seq == 1).then_some(self.load_ms),
+                    mlx_active_mb: 0,
+                    mlx_peak_mb: 0,
+                    metal_cache: self.has_metal_cache,
+                })
+            }
+            AckOutcome::Eof => {
+                let status = self.reap_after_eof().ok();
+                let cost = self.build_crash_fallback_cost(seq, last_rusage, last_gpu_ns);
+                Ok(WorkerTurnRun {
+                    status,
+                    acked: false,
+                    timed_out: false,
+                    bad_ack: None,
+                    python_ms: began.elapsed().as_millis() as u64,
+                    cost,
+                    resp_name,
+                    turn_number: seq,
+                    load_ms: (seq == 1).then_some(self.load_ms),
+                    mlx_active_mb: 0,
+                    mlx_peak_mb: 0,
+                    metal_cache: self.has_metal_cache,
+                })
+            }
+            AckOutcome::BadAck(why) => {
+                let cost = self.build_delta_cost(last_rusage, last_gpu_ns, footprint_reset_ok);
+                Ok(WorkerTurnRun {
+                    status: None,
+                    acked: false,
+                    timed_out: false,
+                    bad_ack: Some(why),
+                    python_ms: began.elapsed().as_millis() as u64,
+                    cost,
+                    resp_name,
+                    turn_number: seq,
+                    load_ms: (seq == 1).then_some(self.load_ms),
+                    mlx_active_mb: 0,
+                    mlx_peak_mb: 0,
+                    metal_cache: self.has_metal_cache,
+                })
+            }
+        }
+    }
+}
+
+impl Drop for TurnWorker {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let _ = kill_and_reap_process_group(&mut self.child, self.pgid);
+            self.reaped = true;
+        }
+        // Delete the throwaway Metal cache clone only AFTER the worker group is completely gone.
+        let _ = self.metal_cache.take();
+    }
+}
+
 pub struct InklingCollector {
     _slot: File,
     config: CollectorConfig,
+    worker: Cell<Option<TurnWorker>>,
+    #[cfg(test)]
+    test_worker_script: Option<PathBuf>,
+    #[cfg(test)]
+    test_memory_healthy: Option<Box<dyn Fn() -> bool>>,
 }
 
 impl InklingCollector {
@@ -2365,6 +3241,11 @@ impl InklingCollector {
         Ok(Self {
             _slot: slot,
             config,
+            worker: Cell::new(None),
+            #[cfg(test)]
+            test_worker_script: None,
+            #[cfg(test)]
+            test_memory_healthy: None,
         })
     }
 
@@ -2387,15 +3268,40 @@ impl InklingCollector {
         Ok(epoch)
     }
 
+    fn evict_worker(&self) {
+        drop(self.worker.take());
+    }
+
+    fn evict_worker_if_idle(&self) {
+        let idle = Duration::from_secs(self.config.turn_idle_secs);
+        if let Some(w) = self.worker.take() {
+            if self.config.turn_idle_secs > 0 && w.is_quiet() && w.idle_since.elapsed() < idle {
+                self.worker.set(Some(w));
+            }
+        }
+    }
+
+    fn memory_is_healthy(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ref f) = self.test_memory_healthy {
+            return f();
+        }
+        is_mac_memory_healthy()
+    }
+
     fn verify_weights(&self) -> io::Result<BTreeMap<String, String>> {
         if !self.config.verify_weights {
             return Ok(BTreeMap::new());
         }
-        verify_checkpoint_weights(
+        let res = verify_checkpoint_weights(
             &self.config.state,
             &self.config.checkpoints,
             &self.config.published,
-        )
+        );
+        if res.is_err() {
+            self.evict_worker();
+        }
+        res
     }
 
     /// Clones the trusted Metal shader cache template into a per-state throwaway folder via
@@ -2491,6 +3397,49 @@ impl InklingCollector {
         })
     }
 
+    /// Computes a fast metadata fingerprint covering every file in `weights_dir` (weights,
+    /// `tokenizer.json`, `chat_template.jinja`, `config.json`, etc.), `profile`, and `python`.
+    fn worker_fingerprint(&self, weights_dir: &str) -> io::Result<String> {
+        let mut h = Sha256::new();
+        h.update(b"turn-worker-fingerprint-v1\0");
+        let hash_meta = |h: &mut Sha256, tag: &str, path: &Path| -> io::Result<()> {
+            let meta = fs::metadata(path)?;
+            h.update((tag.len() as u64).to_le_bytes());
+            h.update(tag.as_bytes());
+            h.update(meta.len().to_le_bytes());
+            h.update(meta.mtime().to_le_bytes());
+            h.update(meta.mtime_nsec().to_le_bytes());
+            h.update(meta.ctime().to_le_bytes());
+            h.update(meta.ctime_nsec().to_le_bytes());
+            h.update(meta.ino().to_le_bytes());
+            Ok(())
+        };
+
+        if weights_dir != "none" {
+            let dir = Path::new(weights_dir);
+            let mut visited = BTreeSet::new();
+            let mut files = Vec::new();
+            collect_all_files(dir, dir, 0, &mut visited, &mut files)?;
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            h.update((files.len() as u64).to_le_bytes());
+            for (rel, path) in &files {
+                hash_meta(&mut h, rel, path)?;
+            }
+        }
+        if self.config.profile != "none" {
+            let p = Path::new(&self.config.profile);
+            if p.exists() {
+                hash_meta(&mut h, "__profile__", p)?;
+            }
+        }
+        let py = PathBuf::from(format!("{}/packages/bin/python", self.config.python));
+        if py.exists() {
+            hash_meta(&mut h, "__python__", &py)?;
+        }
+        let digest: [u8; 32] = h.finalize().into();
+        Ok(encode_hex(&digest))
+    }
+
     fn prepare_work_dirs(&self) -> io::Result<(PathBuf, PathBuf, File, PathBuf)> {
         // Moved away first so nothing left by an earlier script is visible to the next one.
         let (work, old) = (self.config.state.join("work"), self.config.state.join("old"));
@@ -2511,8 +3460,8 @@ impl InklingCollector {
         Ok((work.join("in"), out_path, out_dir, work.join("log")))
     }
 
-    /// Shared sandboxed `Command` builder enforcing `/usr/bin/time -l -o STATE/cost`,
-    /// Seatbelt profile, env isolation, and optional `METAL_CACHE` lease.
+    /// Shared sandboxed `Command` builder used by BOTH one-shot jobs and persistent turn workers,
+    /// guaranteeing identical `/usr/bin/time -l -o STATE/cost`, Seatbelt profile, and env isolation.
     fn sandboxed_command(&self, cost_path: &Path, p: &SandboxedPythonParams) -> Command {
         let define = |k: &str, v: &str| ["-D".to_string(), format!("{k}={v}")];
         let (i, o) = (p.input.to_string_lossy(), p.output.to_string_lossy());
@@ -2598,6 +3547,234 @@ impl InklingCollector {
         })
     }
 
+    fn spawn_turn_worker(
+        &self,
+        key: &WorkerKey,
+        weights: &str,
+        deadline: Instant,
+    ) -> io::Result<Result<TurnWorker, (Value, Vec<u8>)>> {
+        let spawn_began = Instant::now();
+        let (input, output, out_dir, log_path) = self.prepare_work_dirs()?;
+        let driver_path = input.join("turn_driver.py");
+        let is_builtin;
+        #[cfg(test)]
+        if let Some(ref custom_test) = self.test_worker_script {
+            fs::copy(custom_test, &driver_path)?;
+            is_builtin = false;
+        } else {
+            fs::write(&driver_path, INKLING_TURN_DRIVER_PY)?;
+            is_builtin = true;
+        }
+        #[cfg(not(test))]
+        {
+            fs::write(&driver_path, INKLING_TURN_DRIVER_PY)?;
+            is_builtin = true;
+        }
+
+        let log_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&log_path)?;
+        let cost_path = worker_cost_path(&self.config.state)?;
+        let _ = fs::remove_file(&cost_path);
+        let metal_cache = if is_builtin {
+            self.prepare_metal_cache()
+        } else {
+            None
+        };
+        let has_metal_cache = metal_cache.is_some();
+
+        let lease_secs = self.config.turn_idle_secs.saturating_mul(2);
+        let extra_envs = [("TURN_IDLE_LEASE_SECS", lease_secs.to_string())];
+        let serve_args = vec!["--serve".to_owned()];
+        let params = SandboxedPythonParams {
+            input: &input,
+            output: &output,
+            log: &log_path,
+            checkpoint_spec: &key.checkpoint,
+            primary_checkpoint: &key.checkpoint,
+            primary_weights: weights,
+            secondary_checkpoint: &key.checkpoint,
+            secondary_weights: weights,
+            script: "turn_driver.py",
+            script_args: &serve_args,
+            extra_envs: &extra_envs,
+            metal_cache: metal_cache.as_ref(),
+            timeout: Duration::from_secs(self.config.turn_timeout_secs),
+        };
+        let mut cmd = self.sandboxed_command(&cost_path, &params);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(log_file.try_clone()?))
+            .spawn()?;
+
+        let pgid = match i32::try_from(child.id()) {
+            Ok(p) if p > 1 => p,
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io_error(format!("invalid worker pid {}", child.id())));
+            }
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = kill_and_reap_process_group(&mut child, pgid);
+            return Err(io_error("worker stdio pipe missing"));
+        };
+
+        // Construct `TurnWorker` immediately so any subsequent `?` kills and reaps the group
+        // before dropping `metal_cache`.
+        let mut worker = TurnWorker {
+            key: key.clone(),
+            input_dir: input,
+            output_dir: output,
+            out_dir,
+            log_path,
+            log_file,
+            cost_path,
+            child,
+            pgid,
+            reaped: false,
+            stdin,
+            stdout,
+            child_identity: None,
+            prev_rusage: mac_os::ProcRusageSnap::default(),
+            has_prev_rusage: false,
+            prev_gpu_ns: 0,
+            next_seq: 1,
+            load_ms: 0,
+            baseline_active_mb: None,
+            idle_since: Instant::now(),
+            metal_cache,
+            has_metal_cache,
+        };
+        set_nonblocking(worker.stdout.as_raw_fd())?;
+
+        // Discover single child immediately after spawn (exists within ~5 ms) so a timeout
+        // during load still has exact `proc_pid_rusage` cost data.
+        for _ in 0..25 {
+            if let Some(id) = mac_os::find_single_child(pgid) {
+                worker.child_identity = Some(id);
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut last_rusage = worker.sample_live_rusage();
+        let mut last_gpu_ns = 0u64;
+        match worker.wait_for_ack(deadline, &mut last_rusage, &mut last_gpu_ns)? {
+            AckOutcome::Ack(ack) if ack.seq == 0 => {
+                worker.load_ms = spawn_began.elapsed().as_millis() as u64;
+                worker.idle_since = Instant::now();
+                Ok(Ok(worker))
+            }
+            AckOutcome::Ack(ack) => {
+                let cost = worker.build_delta_cost(last_rusage, last_gpu_ns, false);
+                let log_path = worker.log_path.clone();
+                let has_mc = worker.has_metal_cache;
+                drop(worker);
+                let mut log_text = read_truncated_excerpt(&log_path)
+                    .map(|(t, _)| t)
+                    .unwrap_or_default();
+                log_text += &format!(
+                    "\n[worker startup ack mismatch: expected 0, got {}]\n",
+                    ack.seq
+                );
+                let mut h = json!({
+                    "status": "turn failed (invalid worker startup)",
+                    "kind": "turn",
+                    "checkpoint": key.checkpoint,
+                    "exit": 1,
+                    "ms": spawn_began.elapsed().as_millis() as u64,
+                    "cost": cost,
+                    "log": log_text,
+                    "bytes": 0,
+                    "metal_cache": has_mc,
+                });
+                if let Value::Object(ref mut m) = h {
+                    m.insert(
+                        "worker".to_owned(),
+                        json!({"turn": 1, "load_ms": spawn_began.elapsed().as_millis() as u64, "mlx_active_mb": ack.active_mb, "mlx_peak_mb": ack.peak_mb}),
+                    );
+                }
+                Ok(Err((h, Vec::new())))
+            }
+            AckOutcome::TimedOut => {
+                let cost = worker.build_delta_cost(last_rusage, last_gpu_ns, false);
+                let log_path = worker.log_path.clone();
+                let has_mc = worker.has_metal_cache;
+                drop(worker);
+                let (mut log_text, _) = read_truncated_excerpt(&log_path)?;
+                log_text += "\n[killed at the time limit]\n";
+                Ok(Err((
+                    json!({
+                        "status": "turn failed (exit 124)",
+                        "kind": "turn",
+                        "checkpoint": key.checkpoint,
+                        "exit": 124,
+                        "ms": spawn_began.elapsed().as_millis() as u64,
+                        "cost": cost,
+                        "log": log_text,
+                        "bytes": 0,
+                        "metal_cache": has_mc,
+                    }),
+                    Vec::new(),
+                )))
+            }
+            AckOutcome::Eof => {
+                let status = worker.reap_after_eof().ok();
+                let cost = worker.build_crash_fallback_cost(1, last_rusage, last_gpu_ns);
+                let log_path = worker.log_path.clone();
+                let has_mc = worker.has_metal_cache;
+                drop(worker);
+                let (log_text, _) = read_truncated_excerpt(&log_path)?;
+                let exit = status.map_or(1, |s| s.code().unwrap_or(137));
+                Ok(Err((
+                    json!({
+                        "status": format!("turn failed (exit {exit})"),
+                        "kind": "turn",
+                        "checkpoint": key.checkpoint,
+                        "exit": exit,
+                        "ms": spawn_began.elapsed().as_millis() as u64,
+                        "cost": cost,
+                        "log": log_text,
+                        "bytes": 0,
+                        "metal_cache": has_mc,
+                    }),
+                    Vec::new(),
+                )))
+            }
+            AckOutcome::BadAck(why) => {
+                let cost = worker.build_delta_cost(last_rusage, last_gpu_ns, false);
+                let log_path = worker.log_path.clone();
+                let has_mc = worker.has_metal_cache;
+                drop(worker);
+                let (mut log_text, _) = read_truncated_excerpt(&log_path)?;
+                log_text += &format!("\n[invalid worker startup ack: {why}]\n");
+                Ok(Err((
+                    json!({
+                        "status": "turn failed (invalid worker startup)",
+                        "kind": "turn",
+                        "checkpoint": key.checkpoint,
+                        "exit": 1,
+                        "ms": spawn_began.elapsed().as_millis() as u64,
+                        "cost": cost,
+                        "log": log_text,
+                        "bytes": 0,
+                        "metal_cache": has_mc,
+                    }),
+                    Vec::new(),
+                )))
+            }
+        }
+    }
+
     pub fn execute_script_job(
         &self,
         primary_checkpoint: &str,
@@ -2607,6 +3784,7 @@ impl InklingCollector {
         rest: &[String],
         body: &[u8],
     ) -> io::Result<(Value, Vec<u8>)> {
+        self.evict_worker();
         let weights = self
             .config
             .checkpoints
@@ -2630,7 +3808,7 @@ impl InklingCollector {
             primary_weights: weights,
             secondary_checkpoint,
             secondary_weights: other,
-            script: script,
+            script,
             script_args: rest,
             extra_envs: &[],
             metal_cache: None,
@@ -2671,6 +3849,15 @@ impl InklingCollector {
         checkpoint_name: &str,
         request_json: &[u8],
     ) -> io::Result<(Value, Vec<u8>)> {
+        self.execute_turn_job_for_run(None, checkpoint_name, request_json)
+    }
+
+    fn execute_turn_job_for_run(
+        &self,
+        run_name: Option<&str>,
+        checkpoint_name: &str,
+        request_json: &[u8],
+    ) -> io::Result<(Value, Vec<u8>)> {
         if request_json.len() as u64 > MAX_TURN_REQUEST_BYTES {
             return Err(io_error(format!(
                 "turn request {} bytes exceeds limit {} bytes",
@@ -2689,6 +3876,21 @@ impl InklingCollector {
             .get(checkpoint_name)
             .ok_or_else(|| io_error(format!("unknown checkpoint: {checkpoint_name}")))?;
 
+        if self.config.turn_idle_secs > 0 && self.config.turn_script.is_none() {
+            if let Some(run) = run_name {
+                return self.execute_turn_warm(run, checkpoint_name, weights, request_json);
+            }
+        }
+        self.execute_turn_oneshot(checkpoint_name, weights, request_json)
+    }
+
+    fn execute_turn_oneshot(
+        &self,
+        checkpoint_name: &str,
+        weights: &str,
+        request_json: &[u8],
+    ) -> io::Result<(Value, Vec<u8>)> {
+        self.evict_worker();
         let (input, output, out_dir, log) = self.prepare_work_dirs()?;
         let req_path = input.join("request.json");
         let resp_name = "response.json";
@@ -2702,8 +3904,19 @@ impl InklingCollector {
                 false
             }
             None => {
-                fs::write(&driver_path, INKLING_TURN_DRIVER_PY)?;
-                true
+                #[cfg(test)]
+                if let Some(ref custom_test) = self.test_worker_script {
+                    fs::copy(custom_test, &driver_path)?;
+                    false
+                } else {
+                    fs::write(&driver_path, INKLING_TURN_DRIVER_PY)?;
+                    true
+                }
+                #[cfg(not(test))]
+                {
+                    fs::write(&driver_path, INKLING_TURN_DRIVER_PY)?;
+                    true
+                }
             }
         };
 
@@ -2754,6 +3967,150 @@ impl InklingCollector {
         Ok((head, out))
     }
 
+    fn execute_turn_warm(
+        &self,
+        run_name: &str,
+        checkpoint_name: &str,
+        weights: &str,
+        request_json: &[u8],
+    ) -> io::Result<(Value, Vec<u8>)> {
+        let idle = Duration::from_secs(self.config.turn_idle_secs);
+        let key = WorkerKey {
+            run: run_name.to_owned(),
+            checkpoint: checkpoint_name.to_owned(),
+            fingerprint: self.worker_fingerprint(weights)?,
+        };
+
+        // Take ownership out of `Cell`: every early `?` or non-success path evicts by default.
+        let parked = self.worker.take();
+        let reusable = match parked {
+            Some(w) if w.key == key && w.is_quiet() && w.idle_since.elapsed() < idle => Some(w),
+            other => {
+                drop(other);
+                None
+            }
+        };
+
+        // Start turn timing and deadline AFTER fingerprinting and previous-worker eviction.
+        let began = Instant::now();
+        let deadline = began + Duration::from_secs(self.config.turn_timeout_secs);
+        let mut worker = match reusable {
+            Some(w) => w,
+            None => match self.spawn_turn_worker(&key, weights, deadline)? {
+                Ok(w) => w,
+                Err(startup_failure) => return Ok(startup_failure),
+            },
+        };
+
+        let run = worker.turn(request_json, deadline, began)?;
+        let (mut log_text, _) = read_truncated_excerpt(&worker.log_path)?;
+        if let Some(ref why) = run.bad_ack {
+            log_text += &format!("\n[{why}]\n");
+        }
+        let missing_ack = !run.acked && !run.timed_out && run.status.is_some_and(|s| s.success());
+        let (mut head, out) = if run.bad_ack.is_some() {
+            (
+                json!({
+                    "status": "turn failed (invalid worker ack)",
+                    "kind": "turn",
+                    "checkpoint": checkpoint_name,
+                    "exit": 1,
+                    "ms": run.python_ms,
+                    "cost": run.cost,
+                    "log": log_text,
+                    "bytes": 0,
+                }),
+                Vec::new(),
+            )
+        } else if missing_ack {
+            log_text += "\n[worker exited without acknowledgement]\n";
+            (
+                json!({
+                    "status": "turn failed (missing worker ack)",
+                    "kind": "turn",
+                    "checkpoint": checkpoint_name,
+                    "exit": 1,
+                    "ms": run.python_ms,
+                    "cost": run.cost,
+                    "log": log_text,
+                    "bytes": 0,
+                }),
+                Vec::new(),
+            )
+        } else {
+            finalize_turn_outcome_at(
+                checkpoint_name,
+                &worker.out_dir,
+                &worker.output_dir,
+                &run.resp_name,
+                run.status,
+                run.timed_out,
+                run.python_ms,
+                run.cost,
+                log_text,
+            )
+        };
+        if let Value::Object(ref mut map) = head {
+            map.insert("metal_cache".to_owned(), json!(run.metal_cache));
+            map.insert(
+                "worker".to_owned(),
+                json!({
+                    "turn": run.turn_number,
+                    "load_ms": run.load_ms,
+                    "mlx_active_mb": run.mlx_active_mb,
+                    "mlx_peak_mb": run.mlx_peak_mb,
+                }),
+            );
+        }
+
+        let keep = run.acked && !run.timed_out && !out.is_empty() && worker.memory_is_steady(run.mlx_active_mb);
+        if keep {
+            self.worker.set(Some(worker));
+        } else {
+            drop(worker);
+        }
+        Ok((head, out))
+    }
+
+    #[cfg(test)]
+    fn take_worker_for_test(&self) -> Option<TurnWorker> {
+        self.worker.take()
+    }
+
+    #[cfg(test)]
+    fn worker_is_quiet_for_test(&self) -> Option<bool> {
+        let w = self.worker.take()?;
+        let quiet = w.is_quiet();
+        self.worker.set(Some(w));
+        Some(quiet)
+    }
+
+    #[cfg(test)]
+    fn worker_pgid_for_test(&self) -> Option<i32> {
+        let w = self.worker.take()?;
+        let pgid = w.pgid;
+        self.worker.set(Some(w));
+        Some(pgid)
+    }
+
+    #[cfg(test)]
+    fn backdate_worker_idle_for_test(&self, age: Duration) {
+        if let Some(mut w) = self.worker.take() {
+            w.idle_since = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+            self.worker.set(Some(w));
+        }
+    }
+
+    #[cfg(test)]
+    fn set_test_worker_script(&mut self, path: PathBuf) {
+        self.test_worker_script = Some(path);
+    }
+
+    #[cfg(test)]
+    fn set_test_memory_healthy(&mut self, f: impl Fn() -> bool + 'static) {
+        self.test_memory_healthy = Some(Box::new(f));
+    }
+
     fn job_weights_map(
         mode: &JobMode,
         verified: &BTreeMap<String, String>,
@@ -2799,7 +4156,11 @@ impl InklingCollector {
             if !is_valid_hex16(id) || !is_valid_run_name(run) {
                 continue;
             }
-            while !is_mac_memory_healthy() {
+            while !self.memory_is_healthy() {
+                if let Some(w) = self.worker.take() {
+                    drop(w);
+                    continue;
+                }
                 thread::sleep(Duration::from_secs(5));
             }
             let Err(e) = self.process_job(journal, run, id, *epoch) else {
@@ -2927,7 +4288,7 @@ impl InklingCollector {
                             &body,
                         )?,
                         JobMode::Turn { checkpoint_name } => {
-                            self.execute_turn_job(checkpoint_name, &body)?
+                            self.execute_turn_job_for_run(Some(run), checkpoint_name, &body)?
                         }
                     };
                     if !used_weights.is_empty() {
@@ -2942,17 +4303,23 @@ impl InklingCollector {
                     Ok((h, out)) => {
                         let fenced = stamp_worker_fence_header(h, &self.config.worker_id, epoch);
                         write_file_atomic_with(&saved, |f| write_frame(f, &fenced, &out))?;
-                        journal.record_reply(
-                            permit,
-                            json!({
-                                "exit": fenced["exit"],
-                                "ms": fenced["ms"],
-                                "cost": fenced["cost"],
-                                "bytes": out.len(),
-                                "output": encode_hex(&sha256_length_prefixed(&[&out])),
-                                "weights_sha256": used_weights,
-                            }),
-                        )?;
+                        let mut reply_meta = json!({
+                            "exit": fenced["exit"],
+                            "ms": fenced["ms"],
+                            "cost": fenced["cost"],
+                            "bytes": out.len(),
+                            "output": encode_hex(&sha256_length_prefixed(&[&out])),
+                            "weights_sha256": used_weights,
+                        });
+                        if let Value::Object(ref mut m) = reply_meta {
+                            if let Some(mc) = fenced.get("metal_cache") {
+                                m.insert("metal_cache".to_owned(), mc.clone());
+                            }
+                            if let Some(w) = fenced.get("worker") {
+                                m.insert("worker".to_owned(), w.clone());
+                            }
+                        }
+                        journal.record_reply(permit, reply_meta)?;
                         println!("{run} {id} exit {} in {} ms", fenced["exit"], fenced["ms"]);
                         let mut b = Vec::new();
                         write_frame(&mut b, &fenced, &out)?;
@@ -3076,17 +4443,14 @@ pub fn parse_rusage_cost(text: &str, gpu_ns: u64) -> Value {
     RusageCost::parse(text, gpu_ns).to_json()
 }
 
-/// GPU time so far of the sandboxed child started by `timer`, as reported by `AGXDeviceUserClient`.
-pub fn sample_agx_gpu_time_ns(timer: u32) -> Option<u64> {
-    let said = |c: &str, a: &[&str]| {
-        Some(String::from_utf8_lossy(&Command::new(c).args(a).output().ok()?.stdout).into_owned())
-    };
-    let pid = said("/usr/bin/pgrep", &["-P", &timer.to_string()])?;
-    let who = format!("\"pid {}, ", pid.trim());
-    let all = said(
-        "/usr/sbin/ioreg",
-        &["-r", "-c", "AGXDeviceUserClient", "-l", "-w0"],
-    )?;
+/// GPU time so far of a specific process PID, as reported by `AGXDeviceUserClient`.
+pub fn sample_agx_gpu_time_ns_for_pid(pid: u32) -> Option<u64> {
+    let who = format!("\"pid {pid}, ");
+    let out = Command::new("/usr/sbin/ioreg")
+        .args(["-r", "-c", "AGXDeviceUserClient", "-l", "-w0"])
+        .output()
+        .ok()?;
+    let all = String::from_utf8_lossy(&out.stdout);
     let mine = all.split("+-o ").filter(|b| b.contains(&who));
     Some(
         mine.flat_map(|b| b.split("\"accumulatedGPUTime\"=").skip(1))
@@ -3098,6 +4462,19 @@ pub fn sample_agx_gpu_time_ns(timer: u32) -> Option<u64> {
             })
             .sum(),
     )
+}
+
+/// GPU time so far of the sandboxed child started by `timer`, as reported by `AGXDeviceUserClient`.
+pub fn sample_agx_gpu_time_ns(timer: u32) -> Option<u64> {
+    if let Some((child_pid, _)) = mac_os::find_single_child(timer as i32) {
+        return sample_agx_gpu_time_ns_for_pid(child_pid as u32);
+    }
+    let out = Command::new("/usr/bin/pgrep")
+        .args(["-P", &timer.to_string()])
+        .output()
+        .ok()?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    sample_agx_gpu_time_ns_for_pid(pid)
 }
 
 /// Checks macOS VM memory pressure level (`1` == normal).
@@ -3365,6 +4742,7 @@ pub fn run_collector_loop(config_path: &str, once: bool) -> io::Result<()> {
     let mut need_fence = true;
 
     loop {
+        collector.evict_worker_if_idle();
         if journal.is_poisoned() {
             return Err(io_error(
                 "collector journal is poisoned after a persistence failure; stopping",
@@ -3380,6 +4758,7 @@ pub fn run_collector_loop(config_path: &str, once: bool) -> io::Result<()> {
                 Err(e) if once => return Err(e),
                 Err(e) => {
                     eprintln!("job-fence failed: {e}");
+                    collector.evict_worker_if_idle();
                     thread::sleep(Duration::from_secs(10));
                     continue;
                 }
@@ -3392,6 +4771,7 @@ pub fn run_collector_loop(config_path: &str, once: bool) -> io::Result<()> {
             Err(e) if once => return Err(e),
             Err(_) => {
                 need_fence = true;
+                collector.evict_worker_if_idle();
                 thread::sleep(Duration::from_secs(10));
                 continue;
             }
@@ -3404,7 +4784,10 @@ pub fn run_collector_loop(config_path: &str, once: bool) -> io::Result<()> {
         }
         match answered {
             // `job-list` names the same jobs again at once.
-            Ok((0, Some(_))) => thread::sleep(Duration::from_secs(10)),
+            Ok((0, Some(_))) => {
+                collector.evict_worker_if_idle();
+                thread::sleep(Duration::from_secs(10));
+            }
             Ok(_) => {}
             Err(e) => {
                 eprintln!("{e}");
@@ -3423,7 +4806,6 @@ mod crash_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -4508,6 +5890,85 @@ mod tests {
     }
 
     #[test]
+    fn turn_idle_secs_defaults_to_zero_and_rejects_excessive_values() {
+        let base_cfg = json!({
+            "remote": ["lab"],
+            "state": "/tmp/state",
+            "profile": "/tmp/profile",
+            "python": "/tmp/python",
+            "base": "none",
+            "published": {},
+        });
+        let parsed = CollectorConfig::from_json(&base_cfg, "test").unwrap();
+        assert_eq!(
+            parsed.turn_idle_secs, 0,
+            "turn_idle_secs must default to 0"
+        );
+
+        let mut at_max = base_cfg.clone();
+        at_max["turn_idle_secs"] = json!(MAX_TURN_IDLE_SECS);
+        assert_eq!(
+            CollectorConfig::from_json(&at_max, "test")
+                .unwrap()
+                .turn_idle_secs,
+            MAX_TURN_IDLE_SECS
+        );
+
+        let mut over_max = base_cfg;
+        over_max["turn_idle_secs"] = json!(MAX_TURN_IDLE_SECS + 1);
+        let err = CollectorConfig::from_json(&over_max, "test").unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"), "{err}");
+    }
+
+    #[test]
+    fn delta_cost_subtracts_previous_cpu_and_gpu_samples() {
+        let prev = mac_os::ProcRusageSnap {
+            start_abstime: 42,
+            user_ns: 2_500_000_000,
+            sys_ns: 500_000_000,
+            instructions: 10_000,
+            cycles: 20_000,
+            pageins: 7,
+            interval_max_phys_footprint: 500 << 20,
+        };
+        let end = mac_os::ProcRusageSnap {
+            start_abstime: 42,
+            user_ns: 3_000_000_000,
+            sys_ns: 750_000_000,
+            instructions: 14_000,
+            cycles: 25_000,
+            pageins: 10,
+            interval_max_phys_footprint: 120 << 20,
+        };
+        let cost = build_delta_cost_from_snaps(
+            Some(prev),
+            Some(end),
+            4_000_000_000,
+            5_250_000_000,
+            true,
+        );
+        assert!((cost["user_seconds"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert!((cost["sys_seconds"].as_f64().unwrap() - 0.25).abs() < 1e-9);
+        assert!((cost["cpu_seconds"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert!((cost["gpu_seconds"].as_f64().unwrap() - 1.25).abs() < 1e-9);
+        assert_eq!(cost["instructions"], json!(4_000u64));
+        assert_eq!(cost["cycles"], json!(5_000u64));
+        assert_eq!(cost["page_faults"], json!(3u64));
+        assert_eq!(cost["memory_mb"], json!(120u64));
+
+        // When footprint interval reset failed, memory_mb must stay null while gpu_seconds is still a delta.
+        let no_mem = build_delta_cost_from_snaps(
+            Some(prev),
+            Some(end),
+            4_000_000_000,
+            4_500_000_000,
+            false,
+        );
+        assert!(no_mem["memory_mb"].is_null());
+        assert!((no_mem["gpu_seconds"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
     fn metal_cache_suffixes_are_28_bytes_and_state_derived() {
         let a = TempDir::new("mc-sfx-a");
         let b = TempDir::new("mc-sfx-b");
@@ -4519,6 +5980,21 @@ mod tests {
             assert_ne!(sa, sb, "distinct states must hash to distinct {kind} suffixes");
             assert!(sa.starts_with(&format!("lab-inkling-{kind}-")));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_rusage_verified_rejects_mismatched_start_time() {
+        let own = std::process::id() as i32;
+        let snap = mac_os::read_rusage(own).expect("proc_pid_rusage should succeed on own pid");
+        assert!(
+            mac_os::read_rusage_verified(own, snap.start_abstime).is_some(),
+            "matching start time must succeed"
+        );
+        assert!(
+            mac_os::read_rusage_verified(own, snap.start_abstime ^ 1).is_none(),
+            "mismatched start time must return None"
+        );
     }
 
     #[cfg(target_os = "macos")]
