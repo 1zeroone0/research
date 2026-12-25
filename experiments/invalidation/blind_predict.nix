@@ -10,12 +10,12 @@ let
   pilotSnapshot = "r1580-1";
 
   specs = [
-    { id = "neon01"; cli = "agy";   model = "gemini-4-neon-xhigh"; effort = "xhigh"; sample = 1; }
-    { id = "neon02"; cli = "agy";   model = "gemini-4-neon-xhigh"; effort = "xhigh"; sample = 2; }
-    { id = "neon03"; cli = "agy";   model = "gemini-4-neon-xhigh"; effort = "xhigh"; sample = 3; }
-    { id = "astra01"; cli = "codex"; model = "gpt-6.3-astra";      effort = "xhigh"; sample = 1; }
-    { id = "astra02"; cli = "codex"; model = "gpt-6.3-astra";      effort = "xhigh"; sample = 2; }
-    { id = "astra03"; cli = "codex"; model = "gpt-6.3-astra";      effort = "xhigh"; sample = 3; }
+    { id = "neon01"; cli = "agy";   model = "gemini-4-neon-xhigh"; effort = "xhigh"; sample = 11; }
+    { id = "neon02"; cli = "agy";   model = "gemini-4-neon-xhigh"; effort = "xhigh"; sample = 12; }
+    { id = "neon03"; cli = "agy";   model = "gemini-4-neon-xhigh"; effort = "xhigh"; sample = 13; }
+    { id = "astra01"; cli = "codex"; model = "gpt-6.3-astra";      effort = "xhigh"; sample = 11; }
+    { id = "astra02"; cli = "codex"; model = "gpt-6.3-astra";      effort = "xhigh"; sample = 12; }
+    { id = "astra03"; cli = "codex"; model = "gpt-6.3-astra";      effort = "xhigh"; sample = 13; }
   ];
 
   mkOne = s: {

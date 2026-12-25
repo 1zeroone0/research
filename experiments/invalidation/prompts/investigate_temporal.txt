@@ -1,0 +1,159 @@
+You are running a structured five-step empirical evaluation and software verification study of Inkling 2 Mini using the saved NumPy `.npz` measurement shards in `/work/out/`, the experiment specification in `/work/spec.json`, the unmodified forward-pass reference in `/work/inkrun.py`, the pair-generation helper in `/work/pairs.py`, and your assigned focus brief in `/work/brief.json`.
+
+## Workspace Inputs & Shard Schema (`invalidation-temporal/1`)
+
+Your `/work/out/` directory contains the 128-pair development-wording shards (`colors` and `bosses`, each measured on both `base` and `post` checkpoints):
+- `/work/out/colors-base/temporal_colors_base.npz`
+- `/work/out/colors-post/temporal_colors_post.npz`
+- `/work/out/bosses-base/temporal_bosses_base.npz`
+- `/work/out/bosses-post/temporal_bosses_post.npz`
+
+Each `.npz` shard contains:
+- `meta`: JSON string (`json.loads(str(z["meta"]))`) with `schema == "invalidation-temporal/1"`, `spec_sha256`, `split == "bank"`, `wording`, `visit_start == 30`, `visit_end == 41`, `patched_visits == [30..41]`, `count == 128`, `channels == ["q", "k", "v", "mlp"]`, `controller_kinds == {"q": "attn", "k": "k", "v": "v", "mlp": "mlp"}`, `score_columns == ["orig_ans", "flip_ans", "q1_ans"]`, `anchor_names == ["age_m2_m3", "age_m3_m2", "src_h11_h29", "src_h23_h17"]`, `checkpoint_names` (`["base"]` or `["post"]`), `checkpoints`, and `probe`.
+- Shared input arrays (`N = 128` matched counterfactual pairs, EOT token `199999` prepended at index `0`):
+  - `orig_ids [N, T_max]`, `flip_ids [N, T_max]` (padded with `-1` past `seq_lens[i]`), `seq_lens [N]`
+  - `fact_pos [N, 2]`, `q1_pred_pos [N]`, `q2_pred_pos [N]`
+  - `orig_ans [N]`, `flip_ans [N]`, `q1_ans [N]`, `depths [N]` (values in `{2, 3}`)
+- Per-checkpoint arrays prefixed with `f"{ckpt}:"` (`ckpt` in `meta["checkpoint_names"]`):
+  - `pass_lp [N, 2, 3, 3]`, `pass_top1 [N, 2, 3]`: untouched Pass 1, Pass 2, Pass 3 (`index 0, 1, 2`).
+  - `self_patch_lp [N, 2, 3]`, `self_patch_top1 [N, 2]`: own `m3` routed through the masked stack path (`mask=15`, no swap).
+  - `age_lp [N, 2, 16, 3]`, `age_top1 [N, 2, 16]`, `age_nll [N, 2, 16]`: Regime 1 (`age_joint`), visits 30..41 jointly; staleness bitmask `m` in `0..15`, where bit `c == 1` substitutes own `m2` for own `m3` on channel `c` (`q=1, k=2, v=4, mlp=8`) and bit `c == 0` keeps fresh own `m3`.
+  - `cfm2_lp [N, 2, 16, 3]`, `cfm2_top1 [N, 2, 16]`, `cfm2_nll [N, 2, 16]`: Regime 2 (`cf_m2_joint`), visits 30..41 jointly; staleness bitmask `m` in `0..15`, where bit `c == 1` substitutes partner `m2` for own `m3` on channel `c` and bit `c == 0` keeps fresh own `m3`.
+  - `anchor_lp [N, 2, 4, 3]`, `anchor_top1 [N, 2, 4]`: four scalar anchors in exact `anchor_names` order:
+    0. `age_m2_m3`: own `m2` in half `3A` (visits 30..35) and own `m3` in half `3B` (visits 36..41).
+    1. `age_m3_m2`: own `m3` in half `3A` (visits 30..35) and own `m2` in half `3B` (visits 36..41).
+    2. `src_h11_h29`: Pass-3 messages formed from `(h11, h29)`.
+    3. `src_h23_h17`: Pass-3 messages formed from `(h23, h17)`.
+  - Same-batch (`B=2`, pair `0`) independent controller-name probes: `probe_nat_p2_lp [2, 3]`, `probe_nat_p3_lp [2, 3]`, `probe_self_lp [2, 3]`, `probe_cached_age_lp [4, 2, 3]`, `probe_ctrl_age_lp [4, 2, 3]` (axis 0 orders single-channel masks `[1, 2, 4, 8]` / controllers `["attn", "k", "v", "mlp"]`).
+
+## Exact Metric & Bitmask Conventions
+
+Use these exact definitions consistently in all scripts, tables, reports, and JSON predictions:
+- **Direction & 3-column alignment:** axis 1 is direction `d` in `{0, 1}` (`0 = orig`, correct target `orig_ans`, flipped partner `flip_ans`; `1 = flip`, correct target `flip_ans`, flipped partner `orig_ans`). The last axis of every `*_lp` array is ALWAYS ordered `[lp(orig_ans), lp(flip_ans), lp(q1_ans)]`:
+  - Correct log-prob: `lp[:, 0, ..., 0]` for `d = 0` and `lp[:, 1, ..., 1]` for `d = 1`.
+  - Flipped-partner log-prob: `lp[:, 0, ..., 1]` for `d = 0` and `lp[:, 1, ..., 0]` for `d = 1`.
+  - Q1 log-prob: `lp[:, :, ..., 2]` for both directions.
+- **Paired exact-match accuracy & drop:**
+  - `ok(top1) = (top1[:, 0] == orig_ans) & (top1[:, 1] == flip_ans)` (mean over `N` pairs).
+  - `acc_drop = mean(nat_p3_ok.astype(float) - arm_ok.astype(float))` (positive = degradation below untouched Pass 3; equals `(losses - rescues) / N`).
+- **Pair-averaged signed log-odds & ΔLO:**
+  - `lo(lp) = 0.5 * ((lp[:, 0, 0] - lp[:, 0, 1]) + (lp[:, 1, 1] - lp[:, 1, 0]))`
+  - `dlo = mean(lo(nat_p3) - lo(arm_lp))` (positive = log-odds loss below untouched Pass 3).
+- **3-column error-token anatomy** across all `2 * N` trials (`orig` and `flip`):
+  - `CORRECT`: `(top1[:, 0] == orig_ans)` plus `(top1[:, 1] == flip_ans)`
+  - `FLIP_ANS`: `(top1[:, 0] == flip_ans)` plus `(top1[:, 1] == orig_ans)`
+  - `Q1_ANS`: `(top1[:, 0] == q1_ans)` plus `(top1[:, 1] == q1_ans)`
+  - `OTHER`: `2 * N - CORRECT - FLIP_ANS - Q1_ANS`
+- **Staleness bitmask vs. Refresh policy bitmask:**
+  - Channel bits: `q = 1 (1<<0)`, `k = 2 (1<<1)`, `v = 4 (1<<2)`, `mlp = 8 (1<<3)`.
+  - Array index `m` in `age_lp[:, :, m, :]` and `cfm2_lp[:, :, m, :]` is the **staleness bitmask** (`bit c == 1` means channel `c` is stale).
+  - Single-channel staleness (damage) evaluates `stale_mask in {1, 2, 4, 8}`.
+  - A **refresh policy bitmask** `R` in `0..15` names the channels refreshed to fresh own `m3` (leaving all other channels stale) and corresponds directly to `stale_mask = 15 ^ R`:
+    - 1-channel refresh policies: `R in {1, 2, 4, 8}` -> `stale_mask in {14, 13, 11, 7}` (recovery = `acc_drop(15) - acc_drop(15 ^ R)`).
+    - 2-channel refresh policies: `R in {3, 5, 6, 9, 10, 12}` -> `stale_mask in {12, 10, 9, 6, 5, 3}`.
+    - Optimal refresh policy minimizes residual `acc_drop(15 ^ R)` (equivalently maximizes paired accuracy, with smaller residual `dlo(15 ^ R)` as tie-breaker).
+
+## Required Five-Step Investigation Contract
+
+Analyze ALL four dev shards (`colors` and `bosses`, `base` and `post`, both `age_joint` and `cf_m2_joint`) thoroughly; use `primary_wording`, `primary_regime`, and `seed` from `/work/brief.json` for deeper per-pair / case-level inspection and deterministic resampling. Save each step's scripts and outputs under its exact folder:
+
+1. **Step 1 (`/work/steps/step_1/` — `data_and_protocol_audit`):**
+   - Audit all four shards in `/work/out/`: verify `schema == "invalidation-temporal/1"`, `spec_sha256` against `/work/spec.json` (via `pairs.spec_sha256`), shard sizes vs `maxShardBytes`, pair counts (`N = 128`), `patched_visits == 30..41`, EOT token `199999` at index `0` of every `orig_ids` and `flip_ids`, exact 3 pair diff indices (`sorted([fact_pos[0], fact_pos[1], q2_pred_pos + 1])`), `q1_ans` distinctness and alignment (`seq[q1_pred_pos + 1] == q1_ans`), `q2_pred_pos` alignment (`orig[p2] == flip[p2]`, `orig[p2 + 1] == orig_ans`, `flip[p2 + 1] == flip_ans`), depth stratification (`2` vs `3`), and exact input-array identity between `base` and `post` for each wording.
+
+2. **Step 2 (`/work/steps/step_2/` — `conservation_and_baseline_check`):**
+   - Verify exact two-endpoint conservation and numerical parity against `spec["gates"]["parityTol"]` and `spec["gates"]["crossBatchTol"]`:
+     - `self_patch_lp == nat_p3` (`pass_lp[:, :, 2, :]`),
+     - `age_lp[:, :, 0, :] == nat_p3` AND `age_lp[:, :, 15, :] == nat_p2` (`pass_lp[:, :, 1, :]`),
+     - `cfm2_lp[:, :, 0, :] == nat_p3`,
+     - `age_nll == -target_lp` and `cfm2_nll == -target_lp` in both directions,
+     - independent `B=2` controller-name probes: `probe_self_lp == probe_nat_p3_lp` and `probe_ctrl_age_lp == probe_cached_age_lp` within `parityTol`, plus cross-batch consistency of `probe_*` against full-batch row `0` within `crossBatchTol`,
+     - bidirectional patch activity (non-trivial mask-15 shifts in both `dir=0` and `dir=1`).
+   - Report Pass 1 -> Pass 2 -> Pass 3 baselines (paired accuracy, trial accuracy, signed log-odds) and 3-column error-token anatomy (`CORRECT`, `FLIP_ANS`, `Q1_ANS`, `OTHER`) for `nat_p1`, `nat_p2`, `nat_p3`, `age_joint` mask 15, and `cf_m2_joint` mask 15 across all `(wording, checkpoint, depth)` slices.
+
+3. **Step 3 (`/work/steps/step_3/` — `channel_gate_and_depth_profile`):**
+   - Analyze all 16 masks (`0..15`) across BOTH `age_joint` and `cf_m2_joint` stratified by wording (`colors` vs `bosses`), depth (`2` vs `3`), direction (`orig` vs `flip`), and checkpoint (`base` vs `post`), including pair-level loss/rescue decomposition and deep case inspection on your `brief.json` primary slice.
+   - Compare single-channel staleness (damage masks `1, 2, 4, 8`) against single-channel refresh (stale masks `14, 13, 11, 7`) and compute 16-mask interaction residuals relative to additive single-channel expectations. Classify each `(checkpoint, regime)` channel gating structure explicitly among:
+     - `v_spof`: `v` is the dominant single point of failure (large damage when `v` alone is stale, large recovery when `v` alone is refreshed),
+     - `other_spof`: a single non-`v` channel (`q`, `k`, or `mlp`) acts as the dominant single point of failure,
+     - `or_gate`: redundant backup channels (modest single-channel damage when stale alone, strong super-additive joint staleness, large single-channel refresh recovery),
+     - `and_gate`: conjunctive multi-channel requirement (large single-channel damage when any required channel is stale, weak single-channel refresh recovery until multiple channels are jointly refreshed),
+     - `additive_or_mixed`: distributed additive or mixed interactions.
+   - Analyze all 4 scalar anchors (`age_m2_m3` vs `age_m3_m2` to localize `3A` vs `3B`, and `src_h11_h29` vs `src_h23_h17` to localize message-source staleness), grounding interpretations directly in the Pass-3 forward graph in `/work/inkrun.py`.
+
+4. **Step 4 (`/work/steps/step_4/` — `refresh_policy_and_transfer`):**
+   - Evaluate all 4 single-channel refresh policies (`|R| = 1`) and all 6 two-channel refresh policies (`|R| = 2`) under:
+     a. leave-one-wording-out transfer (`colors -> bosses` and `bosses -> colors`),
+     b. cross-checkpoint transfer (`base -> post` and `post -> base`),
+     c. split-half cross-validation (deterministic odd/even and seeded repeated split-half CV using `brief["seed"]`) compared against equal-budget alternatives.
+   - Quantify error-anatomy shifts (`CORRECT`, `FLIP_ANS`, `Q1_ANS`, `OTHER` rates, plus `lp(correct) - lp(flip)` and `lp(correct) - lp(q1)` margins) under each refresh policy across `age_joint` and `cf_m2_joint`.
+
+5. **Step 5 (`/work/steps/step_5/` — `blind_holdout_predictions`):**
+   - Emit a machine-gradeable prediction file at `/work/holdout_predictions.json` predicting the **unseen holdout wording** (`N = 128` pairs per checkpoint, both `base` and `post`, both `age_joint` and `cf_m2_joint`, plus all 4 anchors). Do NOT assume transfer holds blindly: calibrate your 90% prediction intervals honestly using cross-wording spread (`colors` vs `bosses`) and pair-level sampling variance at `N = 128`.
+   - Use this EXACT JSON schema for `/work/holdout_predictions.json`:
+   ```json
+   {
+     "schema": "temporal-holdout-predict/1",
+     "history_id": "<history_id from brief.json>",
+     "primary_hypothesis": "<one crisp falsifiable mechanistic claim>",
+     "checkpoints": {
+       "base": {
+         "nat_p3_acc": {"mean": 0.0, "ci90": [0.0, 0.0]},
+         "nat_p2_acc": {"mean": 0.0, "ci90": [0.0, 0.0]},
+         "dominant_age_half": "<3A|3B>",
+         "dominant_src_staleness": "<src_h11_h29|src_h23_h17>",
+         "anchors": {
+           "age_m2_m3":   {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0, "dlo_ci90": [0.0, 0.0]},
+           "age_m3_m2":   {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0, "dlo_ci90": [0.0, 0.0]},
+           "src_h11_h29": {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0, "dlo_ci90": [0.0, 0.0]},
+           "src_h23_h17": {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0, "dlo_ci90": [0.0, 0.0]}
+         },
+         "regimes": {
+           "age_joint": {
+             "gate_class": "<or_gate|v_spof|other_spof|and_gate|additive_or_mixed>",
+             "channel_rank_by_damage_desc": ["<permutation of q, k, v, mlp>"],
+             "channel_rank_by_refresh_desc": ["<permutation of q, k, v, mlp>"],
+             "best_1ch_refresh_mask": 4,
+             "best_1ch_refresh_channels": ["v"],
+             "best_2ch_refresh_mask": 12,
+             "best_2ch_refresh_channels": ["v", "mlp"],
+             "dominant_error_token_m15": "<FLIP_ANS|Q1_ANS|OTHER>",
+             "error_anatomy_m15": {
+               "flip_rate": {"mean": 0.0, "ci90": [0.0, 0.0]},
+               "q1_rate": {"mean": 0.0, "ci90": [0.0, 0.0]}
+             },
+             "mask_predictions": {
+               "1":  {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0, "dlo_ci90": [0.0, 0.0]},
+               "...include every non-zero staleness bitmask 1..15 as string keys...": {},
+               "15": {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0, "dlo_ci90": [0.0, 0.0]}
+             }
+           },
+           "cf_m2_joint": {
+             "...same exact fields as age_joint..."
+           }
+         }
+       },
+       "post": {
+         "...same exact structure as base..."
+       }
+     },
+     "falsifiable_claims": [
+       {"id": "c1", "statement": "...", "metric": "...", "threshold": "..."}
+     ]
+   }
+   ```
+   - Ensure `mask_predictions` includes all 15 non-zero staleness bitmasks (`"1"` through `"15"`) for every `(checkpoint, regime)` (covering single-channel damage `1,2,4,8`, 2-channel refresh `3,5,6,9,10,12`, 1-channel refresh `7,11,13,14`, and all-stale `15`), that every interval satisfies `ci90[0] <= mean <= ci90[1]`, that `best_1ch_refresh_mask` and `best_2ch_refresh_mask` match their channel lists (`sum(1 << idx)` with `q=1, k=2, v=4, mlp=8`), and that `age_joint` mask `"15"` `acc_drop_mean` is consistent with `nat_p3_acc.mean - nat_p2_acc.mean`.
+
+## Deliverables, Tests & Verification
+
+Save derived summary tables in `/work/results/` and write your concise technical synthesis in `/work/report.md` and working log in `/work/notes.md`.
+
+Create two executable verification scripts in `/work/tests/` using portable paths anchored to `Path(__file__).resolve().parents[1]` (NOT hardcoded `/work/...` strings, so both scripts run cleanly from any unpacked working directory as well as `/work`):
+1. `/work/tests/test_investigation.py`: re-verifies Step 1–2 shard integrity and conservation invariants over `out/`, checks that `steps/step_1`..`steps/step_5` and `results/` outputs exist, and strictly validates `holdout_predictions.json` (schema, keys, types, mask-bitmask/channel consistency, interval bounds, and `age_joint` mask-15 conservation).
+2. `/work/tests/test_holdout.py`: standalone CLI script supporting BOTH:
+   - `python3 tests/test_holdout.py <holdout_dir>`: recursively discovers all `*.npz` shards under `<holdout_dir>` (`rglob("*.npz")`), reads `meta["wording"]` and `meta["checkpoint_names"]` dynamically (handling both per-checkpoint subdirectories and flat layouts without hardcoding any wording name), verifies shard conservation, evaluates every prediction in `holdout_predictions.json` plus `falsifiable_claims`, and prints a machine-readable JSON evaluation report to stdout.
+   - `python3 tests/test_holdout.py --selftest`: generates synthetic `invalidation-temporal/1` shards in a temporary directory (using RAII `tempfile.TemporaryDirectory`) and verifies both a passing evaluation and an intentionally perturbed/failing prediction case cleanly, exiting 0.
+
+Constraints:
+- Do not use the network.
+- Work strictly from the local files in `/work/` (`out/`, `spec.json`, `inkrun.py`, `pairs.py`, `brief.json`).
+- Before finishing, execute BOTH `python3 /work/tests/test_investigation.py` and `python3 /work/tests/test_holdout.py --selftest` from `/work` and confirm both exit 0.

@@ -1,0 +1,122 @@
+You are conducting an empirical mechanistic evaluation of Inkling 2 Mini using `/work/r1581_dev_summary.json` (the completed 34-arm Pass-3 follow-up probe on the `colors` and `bosses` dev sets), the frozen `r1580` pilot measurement shards in `/work/out/`, the exact unmodified model forward graph in `/work/inkrun.py`, `/work/spec.json`, `/work/pairs.py`, and any existing analysis scripts or files present in `/work/`.
+
+Context on the available evidence:
+- `/work/out/` contains the `r1580` pilot shards: 32 matched counterfactual pairs (`chains = 3`, depths 2 and 3, Q2 deep) for `colors` and `bosses` on both `base` and `post`, patching cross-pass controller messages `m3` across all 16 channel masks `{q, k, v, mlp}` separately in half `3A` (visits 30..35) and half `3B` (visits 36..41).
+- `/work/r1581_dev_summary.json` contains verified results from the 34-arm Pass-3 probe (`r1581`) on the exact same 32 `colors` and 32 `bosses` pairs for both `base` and `post`, with exact `0.00e+00` conservation parity across all checks. It reports native Pass 1 -> 2 -> 3 accuracy and log-odds (overall and split by depth 2 vs depth 3) plus all 34 arms (iteration age `age_m2_*` / `age_joint_{dmg,rep}_*`, message source `src_h11_h29` / `src_h23_h17`, joint counterfactual `cf_m3_*` / `cf_m2_*`, pre-loop `(h5, emb)` swaps `cf_pre_{all,fact,nonfact}_fresh_m3`, and midpoint `h35` position decompositions `h35_000`..`h35_111`).
+- Note that `/work/` may or may not contain prior analysis scripts, notes, reports, or earlier predictions from an initial pilot investigation, and your session may either continue a prior conversation or begin fresh. Treat all prior prose, hypotheses, and confidence intervals strictly as unverified hypotheses: re-check everything directly against `/work/r1581_dev_summary.json`, `/work/out/`, and `/work/inkrun.py`.
+
+Your task has three deliverables in `/work/`:
+
+1. **Evidence Reconciliation & Revision Audit (`/work/revision_audit.md`)**
+   - Write and run Python analysis scripts (e.g., under `/work/analysis/`) reconciling `/work/r1581_dev_summary.json` with `/work/out/` and `/work/inkrun.py`.
+   - If prior analysis, code, notes, reports, or predictions exist in `/work/` (or in prior conversation context), explicitly audit which prior assumptions, pathway rankings, channel claims, and confidence intervals were **confirmed** vs **falsified** by `/work/r1581_dev_summary.json`. Do not carry forward falsified prose or uncalibrated intervals. If no prior artifacts exist in `/work/`, document your fresh empirical audit directly from `/work/r1581_dev_summary.json`, `/work/out/`, and `/work/inkrun.py`.
+   - Provide a grounded mechanistic analysis addressing all three empirical discoveries in `r1581`:
+     (a) Why swapping `(h5, emb)@fact_pos` alone (`cf_pre_fact_fresh_m3`) accounts for 83-91% of the full counterfactual log-odds flip (`cf_pre_all_stale_m3`) across all 4 cells (`colors`/`bosses` x `base`/`post`) while `cf_pre_nonfact_fresh_m3` has near-zero effect.
+     (b) Why `base` and `post` diverge on `bosses` for `age_m2_m3` vs `age_m3_m2` and for single-channel damage/repair gating (`age_joint_dmg_{q,k,v,mlp}` and `age_joint_rep_{q,k,v,mlp}`).
+     (c) Why midpoint state swapping `h35_011 -> h35_111` recovers non-monotonically in both paired accuracy and log-odds across all 4 cells (`colors`/`bosses` x `base`/`post`).
+
+2. **Falsifiable Blind Predictions for the Unseen 30-Arm `probe_reread` Circuit Probe (`/work/reread_predictions.json`)**
+   A separate follow-up circuit probe (`probe_reread`, not present in `/work/`) will run on the EXACT same 32 `colors` and 32 `bosses` pilot pairs for both `base` and `post`, keeping `own m3` untouched except where noted. Recall the exact BlockAttentionResidual Pass-3 + Coda graph in `/work/inkrun.py`:
+   - Visit 30 (`i = 6`, block boundary): enters with `h = h5`, `blocks = [emb]`; attention reads `[emb, h5]`, then `blocks` becomes `[emb, h5]` and MLP reads `[emb, h5, x6]`.
+   - Visits 31..35 (`i = 7..11`, rest of `3A`): `blocks = [emb, h5]`, producing `h35`.
+   - Visits 36..41 (`i = 12..17`, `3B`): enters with `h = h35`, `blocks = [emb, h5]`; layer 12 appends `h35` so `3B` reads `[emb, h5, h35, h/x]`, producing `h41`.
+   - Visits 42..47 (`i = 18..23`, `Coda`): enters with `h = h41`, `blocks = [emb, h5, h35]`; layer 18 appends `h41` so `Coda` reads `[emb, h5, h35, h41, h/x]`, producing `h47`.
+   - Final `out_query` AttnRes: attends over the 5 depth states `fw_state_names = ["emb", "h5", "h35", "h41", "h47"]` at `q2_pred_pos`, recording normalized simplex weights `pass_fw [N, 2, 3, 5]` and `arm_fw [N, 2, 30, 5]`.
+
+   The unseen 30-arm `probe_reread` probe measures these exact 30 arms:
+   - Conservation parity (1): `self_patch`
+   - Component & AttnRes-bank vs Visit-30-entry split inside `(h5, emb)@fact_pos` (6):
+     * `pre_emb_and_h5_fact_all_stages` (equals `r1581` `cf_pre_fact_fresh_m3`: swap both `emb@fact_pos` and `h5@fact_pos` across all of Pass 3 + Coda)
+     * `pre_emb_fact_only` (swap `emb@fact_pos` only; keep own `h5`)
+     * `pre_h5_fact_only` (swap `h5@fact_pos` only; keep own `emb`)
+     * `pre_h5_entry_v30_only` (swap `h5@fact_pos` only as Visit-30 `i = 6` entry `h`; keep AttnRes bank `blocks[1]` in visits 31..47 and `out_query` as own `h5`)
+     * `pre_h5_bank_only` (keep Visit-30 `i = 6` entry as own `h5`, reusing natural `h6`; swap `h5@fact_pos` only in AttnRes bank `blocks[1]` across visits 31..47 and `out_query`)
+     * `pre_bank_emb_h5_only` (keep Visit-30 `i = 6` entry `h` as own `h5`; swap `emb@fact_pos` in `blocks[0]` across visits 30..47 + `out_query` and `h5@fact_pos` in `blocks[1]` across visits 31..47 + `out_query`)
+   - Stage read lattice `3A / 3B / Coda` inside `(h5, emb)@fact_pos` (7):
+     * `pre_fact_3a_only`, `pre_fact_3b_only`, `pre_fact_coda_only`, `pre_fact_3a_3b`, `pre_fact_3a_coda`, `pre_fact_3b_coda`, `pre_fact_3a_3b_coda`
+     (Each arm supplies partner `(emb, h5)@fact_pos` ONLY to the listed stage(s) and keeps own `(emb, h5)` in unlisted stages; downstream activations carry forward naturally.)
+   - Fact-slot `f0` vs `f1` split inside `(h5, emb)@fact_pos` (3):
+     * `pre_fact_f0_only` (swap `(emb, h5)` only at `fact_pos[:, 0]`, the Q2-queried chain `c_q2` fact token)
+     * `pre_fact_f1_only` (swap `(emb, h5)` only at `fact_pos[:, 1]`, the alternate unasked chain `c_alt` fact token)
+     * `pre_fact_f0_and_f1` (both `f0` and `f1`; conservation-equivalent to `pre_emb_and_h5_fact_all_stages`)
+   - Non-monotonic `h35_011 -> h35_111` split across `3B` input vs `Coda` AttnRes (11):
+     * `h35_100_3b_only`, `h35_100_coda_only`, `h35_100_3b_and_coda`
+     * `h35_011`, `h35_011_3b_only`, `h35_011_coda_only`, `h35_011_3b_and_coda`
+     * `h35_111`, `h35_111_3b_only`, `h35_111_coda_only`, `h35_111_3b_and_coda`
+     (`*_3b_only` feeds patched `h35` into `3B` visits 36..41 while keeping natural `h35_nat` in Coda AttnRes; `*_coda_only` keeps untouched `h41_nat` from `3B` while substituting patched `h35` only in Coda AttnRes; `*_3b_and_coda` feeds patched `h35` into both `3B` and Coda AttnRes.)
+   - Fact-slot (`f0` vs `f1`) driver of `h35_011 -> h35_111` recovery (2):
+     * `h35_f0_011` (`h35` swapped at `{f0, @q2_pred, @rest}` into `3B` + `Coda`)
+     * `h35_f1_011` (`h35` swapped at `{f1, @q2_pred, @rest}` into `3B` + `Coda`)
+
+   Write `/work/reread_predictions.json` with this EXACT JSON schema:
+   ```json
+   {
+     "schema": "reread-predict/1",
+     "primary_hypothesis": "<one crisp falsifiable mechanistic claim>",
+     "checkpoints": {
+       "base": {
+         "dominant_pre_component": "<pre_emb_fact_only | pre_h5_fact_only>",
+         "dominant_h5_route": "<pre_h5_entry_v30_only | pre_h5_bank_only>",
+         "dominant_read_stage": "<pre_fact_3a_only | pre_fact_3b_only | pre_fact_coda_only>",
+         "stage_rank_by_drop_desc": [
+           "<exact permutation of these 7 arms ordered largest to smallest mean paired accuracy drop across colors+bosses: pre_fact_3a_only, pre_fact_3b_only, pre_fact_coda_only, pre_fact_3a_3b, pre_fact_3b_coda, pre_emb_fact_only, pre_h5_fact_only>"
+         ],
+         "f0_vs_f1_direction": "<f0_hurts_f1_helps | f0_hurts_f1_neutral | both_hurt | other>",
+         "h35_recovery_mechanism": "<out_query_fw_shift | 3b_coda_cancellation | 3b_only | coda_only>",
+         "max_abs_fw_shift_h35_111": 0.0,
+         "arm_predictions": {
+           "<arm_name>": {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0}
+         }
+       },
+       "post": {
+         "dominant_pre_component": "<pre_emb_fact_only | pre_h5_fact_only>",
+         "dominant_h5_route": "<pre_h5_entry_v30_only | pre_h5_bank_only>",
+         "dominant_read_stage": "<pre_fact_3a_only | pre_fact_3b_only | pre_fact_coda_only>",
+         "stage_rank_by_drop_desc": [
+           "<same 7 arms ordered largest to smallest mean paired accuracy drop across colors+bosses>"
+         ],
+         "f0_vs_f1_direction": "<f0_hurts_f1_helps | f0_hurts_f1_neutral | both_hurt | other>",
+         "h35_recovery_mechanism": "<out_query_fw_shift | 3b_coda_cancellation | 3b_only | coda_only>",
+         "max_abs_fw_shift_h35_111": 0.0,
+         "arm_predictions": {
+           "<arm_name>": {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0}
+         }
+       }
+     },
+     "falsifiable_claims": [
+       {"id": "c1", "statement": "...", "metric": "...", "threshold": "..."}
+     ]
+   }
+   ```
+
+   Exact operational metric definitions (all averaged equally across `colors` and `bosses`, N = 32 each):
+   - `acc_drop_mean`: mean of `(nat_p3_paired_ok - arm_paired_ok)` across `colors`+`bosses` (positive = arm hurts paired accuracy; negative = arm improves accuracy).
+   - `dlo_mean`: mean of `(nat_p3_lo - arm_lo)` across `colors`+`bosses` in nats (positive = arm hurts log-odds; negative = arm helps log-odds).
+   - `dominant_pre_component`: arm in `{pre_emb_fact_only, pre_h5_fact_only}` with larger `acc_drop_mean` (tie-break by larger `dlo_mean`).
+   - `dominant_h5_route`: arm in `{pre_h5_entry_v30_only, pre_h5_bank_only}` with larger `acc_drop_mean` (tie-break by larger `dlo_mean`).
+   - `dominant_read_stage`: arm in `{pre_fact_3a_only, pre_fact_3b_only, pre_fact_coda_only}` with largest `acc_drop_mean` (tie-break by larger `dlo_mean`).
+   - `stage_rank_by_drop_desc`: exact permutation of the 7 arms `[pre_fact_3a_only, pre_fact_3b_only, pre_fact_coda_only, pre_fact_3a_3b, pre_fact_3b_coda, pre_emb_fact_only, pre_h5_fact_only]` ranked descending by `acc_drop_mean` (tie-break by `dlo_mean` descending).
+   - `f0_vs_f1_direction`: using `dlo_f0 = dlo_mean(pre_fact_f0_only)`, `dlo_f1 = dlo_mean(pre_fact_f1_only)`, and tolerance `eps = 0.05` nats:
+     * `"f0_hurts_f1_helps"` if `dlo_f0 > eps` and `dlo_f1 < -eps`;
+     * `"f0_hurts_f1_neutral"` if `dlo_f0 > eps` and `|dlo_f1| <= eps`;
+     * `"both_hurt"` if `dlo_f0 > eps` and `dlo_f1 > eps`;
+     * `"other"` otherwise.
+   - `max_abs_fw_shift_h35_111`: `max_{s in 0..4} |mean_fw(h35_111)[s] - mean_fw(nat_p3)[s]|`, where `mean_fw` is the mean Coda `out_query` AttnRes weight vector over `["emb", "h5", "h35", "h41", "h47"]` averaged across all `colors`+`bosses` pairs and both directions (`float` in `[0.0, 1.0]`).
+   - `h35_recovery_mechanism`: let `rec_all = dlo_mean(h35_011) - dlo_mean(h35_111)`, `rec_3b = dlo_mean(h35_011_3b_only) - dlo_mean(h35_111_3b_only)`, and `rec_coda = dlo_mean(h35_011_coda_only) - dlo_mean(h35_111_coda_only)`:
+     * `"out_query_fw_shift"` if `max_abs_fw_shift_h35_111 >= 0.05`;
+     * else `"3b_only"` if `rec_all > 0`, `rec_3b >= 0.75 * rec_all`, and `rec_coda < 0.25 * rec_all`;
+     * else `"coda_only"` if `rec_all > 0`, `rec_coda >= 0.75 * rec_all`, and `rec_3b < 0.25 * rec_all`;
+     * else `"3b_coda_cancellation"`.
+   - `arm_predictions`: include well-calibrated point estimates + 90% confidence intervals (`acc_drop_ci90 = [lo, hi]` with `lo <= hi`) + `dlo_mean` for AT LEAST all 14 key arms:
+     `pre_emb_fact_only`, `pre_h5_fact_only`, `pre_h5_entry_v30_only`, `pre_h5_bank_only`, `pre_fact_3a_only`, `pre_fact_3b_only`, `pre_fact_coda_only`, `pre_fact_3a_3b`, `pre_fact_3b_coda`, `pre_fact_f0_only`, `pre_fact_f1_only`, `h35_011_3b_only`, `h35_011_coda_only`, `h35_111_3b_only`.
+
+3. **Executable Verification & Falsification Test (`/work/tests/test_reread_predictions.py`)**
+   - Write a standalone CLI verification script at `/work/tests/test_reread_predictions.py` that:
+     * Locates `reread_predictions.json` relative to `Path(__file__).resolve().parent.parent / "reread_predictions.json"` (do not hardcode `/work/`).
+     * When invoked as `python3 /work/tests/test_reread_predictions.py --selftest`, strictly validates `/work/reread_predictions.json` schema, arm coverage, numeric bounds, and runs end-to-end scoring against synthetic `probe_reread` `.npz` arrays (both valid and falsified cases), printing a JSON summary and exiting 0.
+     * When invoked as `python3 /work/tests/test_reread_predictions.py <probe_reread_dir>`, recursively discovers `probe_reread_{colors,bosses}_{base,post}.npz` shards (supporting flat or `{base,post}/` nested layouts and supporting either single-checkpoint `base`-only or dual-checkpoint `base`+`post` shard sets), computes exact ground truth from `meta` (`schema == "invalidation-probe-reread/1"`, `arm_names`, `fw_state_names`), `{ckpt}:pass_lp`, `{ckpt}:pass_top1`, `{ckpt}:pass_fw`, `{ckpt}:arm_lp`, `{ckpt}:arm_top1`, `{ckpt}:arm_fw`, `orig_ans`, and `flip_ans`, evaluates every prediction and `falsifiable_claims`, and prints a JSON pass/fail report.
+
+Constraints:
+- Do not use the network.
+- Work strictly from `/work/r1581_dev_summary.json`, `/work/out/`, `/work/inkrun.py`, `/work/spec.json`, `/work/pairs.py`, and any files present in `/work/`.
+- Before finishing, run `python3 /work/tests/test_reread_predictions.py --selftest` from `/work` and verify it exits 0.
