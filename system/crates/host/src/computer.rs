@@ -1397,9 +1397,21 @@ pub fn prepare_agent_request(
 ) -> io::Result<AgentRequestSpec> {
     let c = inspect_run(run_name)?;
     let ready = is_ready(&Path::new(LAB_RUNTIME_ROOT).join(run_name))?;
-    prepare_agent_request_in(&state_path("runs"), run_name, agent, n, &c, ready)
+    let agents_uid = lab::lookup_uid("agents")?;
+    let agents_gid = lab::lookup_gid("agents")?;
+    prepare_agent_request_in(
+        &state_path("runs"),
+        run_name,
+        agent,
+        n,
+        &c,
+        ready,
+        agents_uid,
+        agents_gid,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_agent_request_in(
     runs_dir: &Path,
     run_name: &str,
@@ -1407,6 +1419,8 @@ fn prepare_agent_request_in(
     n: usize,
     c: &ComputerRun,
     ready: bool,
+    agents_uid: u32,
+    agents_gid: u32,
 ) -> io::Result<AgentRequestSpec> {
     let d = &c.definition;
     let asked = c
@@ -1429,8 +1443,6 @@ fn prepare_agent_request_in(
             "an agent is given its requests once, in order, each after the last has finished",
         ));
     }
-    let agents_uid = lab::lookup_uid("agents")?;
-    let agents_gid = lab::lookup_gid("agents")?;
 
     let conv_root = runs_dir.join(run_name).join("conversations");
     let folder = conv_root.join(agent);
@@ -1710,6 +1722,11 @@ mod tests {
         })
     }
 
+    fn test_uid_gid() -> (u32, u32) {
+        // SAFETY: geteuid/getegid are always safe POSIX getters.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
     #[test]
     fn inherit_conversations_cross_agent_and_cross_cli_reads_before_without_continuing() {
         let dir = TempDir::new("inherit-cross-agent");
@@ -1734,6 +1751,7 @@ mod tests {
         assert!(!child_conv.join("first/before/native").exists());
         assert!(!child_conv.join("second/native").exists());
 
+        let (uid, gid) = test_uid_gid();
         let mut run = ComputerRun {
             run: "r0002".to_owned(),
             active: true,
@@ -1741,11 +1759,15 @@ mod tests {
             definition: Arc::new(child_def),
             agents: BTreeMap::from([("second".to_owned(), vec![])]),
         };
-        let req1 = prepare_agent_request_in(&runs_dir, "r0002", "second", 1, &run, true).unwrap();
+        let req1 =
+            prepare_agent_request_in(&runs_dir, "r0002", "second", 1, &run, true, uid, gid)
+                .unwrap();
         assert!(!req1.continues, "new child agent must NOT continue incompatible parent session");
         // Second request within the same run still continues.
         run.agents.insert("second".to_owned(), vec![RequestState::Finished]);
-        let req2 = prepare_agent_request_in(&runs_dir, "r0002", "second", 2, &run, true).unwrap();
+        let req2 =
+            prepare_agent_request_in(&runs_dir, "r0002", "second", 2, &run, true, uid, gid)
+                .unwrap();
         assert!(req2.continues, "n > 1 within the same run must still continue");
     }
 
@@ -1770,6 +1792,7 @@ mod tests {
         );
         assert!(!child_conv.join("first/before/native").exists());
 
+        let (uid, gid) = test_uid_gid();
         let run = ComputerRun {
             run: "r0002".to_owned(),
             active: true,
@@ -1777,7 +1800,8 @@ mod tests {
             definition: Arc::new(child_def),
             agents: BTreeMap::from([("first".to_owned(), vec![])]),
         };
-        let req1 = prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true).unwrap();
+        let req1 =
+            prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true, uid, gid).unwrap();
         assert!(req1.continues, "same-name same-CLI agent must continue parent session");
     }
 
@@ -1809,6 +1833,7 @@ mod tests {
             "incompatible native/ must NOT remain in before/"
         );
 
+        let (uid, gid) = test_uid_gid();
         let mut run = ComputerRun {
             run: "r0002".to_owned(),
             active: true,
@@ -1816,10 +1841,12 @@ mod tests {
             definition: Arc::new(child_def),
             agents: BTreeMap::from([("first".to_owned(), vec![])]),
         };
-        let req1 = prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true).unwrap();
+        let req1 =
+            prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true, uid, gid).unwrap();
         assert!(!req1.continues, "same-name different-CLI agent must NOT continue");
         run.agents.insert("first".to_owned(), vec![RequestState::Finished]);
-        let req2 = prepare_agent_request_in(&runs_dir, "r0002", "first", 2, &run, true).unwrap();
+        let req2 =
+            prepare_agent_request_in(&runs_dir, "r0002", "first", 2, &run, true, uid, gid).unwrap();
         assert!(req2.continues, "n > 1 within the same run must still continue");
     }
 
@@ -1858,6 +1885,7 @@ mod tests {
                 }
             }
         });
+        let (uid, gid) = test_uid_gid();
         let run = ComputerRun {
             run: "r0001".to_owned(),
             active: true,
@@ -1865,14 +1893,16 @@ mod tests {
             definition: Arc::new(def),
             agents: BTreeMap::from([("i".to_owned(), vec![]), ("d".to_owned(), vec![])]),
         };
-        let sampled = prepare_agent_request_in(&runs_dir, "r0001", "i", 1, &run, true).unwrap();
+        let sampled =
+            prepare_agent_request_in(&runs_dir, "r0001", "i", 1, &run, true, uid, gid).unwrap();
         assert_eq!(sampled.sample, 3);
         assert_eq!(sampled.temperature, Some(0.6));
         assert_eq!(sampled.top_p, Some(0.95));
         assert_eq!(sampled.max_tokens, Some(1024));
         assert_eq!(sampled.seed, Some(99));
 
-        let default = prepare_agent_request_in(&runs_dir, "r0001", "d", 1, &run, true).unwrap();
+        let default =
+            prepare_agent_request_in(&runs_dir, "r0001", "d", 1, &run, true, uid, gid).unwrap();
         assert_eq!(default.sample, 3);
         assert_eq!(default.temperature, None);
         assert_eq!(default.top_p, None);
