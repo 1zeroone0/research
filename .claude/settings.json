@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 -I system/hosts/mac/hydrate.py --format plain",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

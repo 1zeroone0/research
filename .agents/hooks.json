@@ -1,0 +1,11 @@
+{
+  "rsc-hydrate": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/usr/bin/python3 -I ../system/hosts/mac/hydrate.py --format agy",
+        "timeout": 5
+      }
+    ]
+  }
+}
