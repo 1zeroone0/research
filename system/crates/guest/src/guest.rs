@@ -244,7 +244,7 @@ pub(crate) fn proc_status_is_live_uid(status: &str, target_uid: u32) -> bool {
 pub(crate) struct CommandRequest<'a> {
     pub command: &'a str,
     pub name: &'a str,
-    pub timeout: Duration,
+    pub timeout: Option<Duration>,
 }
 
 /// Validates a host vsock:1 command request BEFORE spawning anything.
@@ -260,21 +260,34 @@ pub(crate) fn parse_command_request(v: &Value) -> Result<CommandRequest<'_>, Str
     if !is_valid_filename_component(name) {
         return Err(format!("invalid output name: {name}"));
     }
-    let secs = match v.get("timeout") {
-        None | Some(Value::Null) => 120u64,
-        Some(t) => match t.as_u64() {
-            Some(s) if (1..=3600).contains(&s) => s,
-            _ => {
-                return Err(
-                    "invalid timeout: must be an integer between 1 and 3600".to_owned(),
-                );
-            }
-        },
+    let no_timeout = match v.get("no_timeout") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err("invalid no_timeout: must be a boolean".to_owned()),
+    };
+    let timeout = if no_timeout {
+        if !matches!(v.get("timeout"), None | Some(Value::Null)) {
+            return Err("cannot specify both timeout and no_timeout".to_owned());
+        }
+        None
+    } else {
+        let secs = match v.get("timeout") {
+            None | Some(Value::Null) => 120u64,
+            Some(t) => match t.as_u64() {
+                Some(s) if (1..=3600).contains(&s) => s,
+                _ => {
+                    return Err(
+                        "invalid timeout: must be an integer between 1 and 3600".to_owned(),
+                    );
+                }
+            },
+        };
+        Some(Duration::from_secs(secs))
     };
     Ok(CommandRequest {
         command,
         name,
-        timeout: Duration::from_secs(secs),
+        timeout,
     })
 }
 
@@ -1075,7 +1088,13 @@ pub fn handle_host_vsock_request(conn: &VsockStream) -> io::Result<Value> {
 
     // Execution has started: any failure from here onward leaves outcome unknown, never rejected.
     let pid = child.id() as i32;
-    let wait_res = wait_process_group_timeout(child, req.timeout);
+    let wait_res = match req.timeout {
+        Some(limit) => wait_process_group_timeout(child, limit),
+        None => {
+            let mut child = child;
+            child.wait().map(|status| (Some(status), false))
+        }
+    };
     managed_pids().lock().unwrap().remove(&pid);
     let (status, timed_out) = match wait_res {
         Ok(r) => r,
@@ -1469,18 +1488,25 @@ mod tests {
         let ok = parse_command_request(&ok_json).unwrap();
         assert_eq!(ok.command, "echo hi");
         assert_eq!(ok.name, "a-1");
-        assert_eq!(ok.timeout, Duration::from_secs(30));
+        assert_eq!(ok.timeout, Some(Duration::from_secs(30)));
 
         // Omitted timeout defaults to 120s.
         let default_json = json!({"command": "true", "name": "a-2"});
         let default_t = parse_command_request(&default_json).unwrap();
-        assert_eq!(default_t.timeout, Duration::from_secs(120));
+        assert_eq!(default_t.timeout, Some(Duration::from_secs(120)));
 
-        // Invalid timeout values are rejected before execution.
+        // Explicit no_timeout (host-only for cli="shell") yields unbounded execution.
+        let unbounded_json = json!({"command": "model ...", "name": "s-1", "no_timeout": true});
+        let unbounded = parse_command_request(&unbounded_json).unwrap();
+        assert_eq!(unbounded.timeout, None);
+
+        // Invalid timeout / no_timeout values are rejected before execution.
         assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "timeout": 0})).is_err());
         assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "timeout": 3601})).is_err());
         assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "timeout": "30"})).is_err());
         assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "timeout": -5})).is_err());
+        assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "no_timeout": "yes"})).is_err());
+        assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "no_timeout": true, "timeout": 30})).is_err());
 
         // Path traversal in output name is rejected.
         assert!(parse_command_request(&json!({"command": "true", "name": "../evil"})).is_err());

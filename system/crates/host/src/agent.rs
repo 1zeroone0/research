@@ -17,7 +17,7 @@ use lab_primitives::{
     hash::{encode_hex, sha256_length_prefixed},
     io::{
         fsync_dir, invalid_data_error, io_error, open_regular_nofollow, write_file_atomic,
-        write_file_atomic_with,
+        write_file_atomic_with, PollBackoff,
     },
     journal::Journal,
     validate::{is_valid_agent_name, is_valid_run_name, parse_run_number},
@@ -37,7 +37,6 @@ use std::{
 
 const DEFAULT_MAX_INKLING_TURNS: usize = 64;
 const MAX_CLASSIFY_LINE_BYTES: usize = 2 << 20;
-const INKLING_POLL_MS: u64 = 100;
 
 pub const AGY_CONFINED_AGENT_MD: &str = "\
 ---
@@ -267,6 +266,12 @@ impl AgentConfig {
             self.trace_log_path().to_string_lossy().into_owned(),
             self.about.clone(),
         ]
+    }
+
+    fn shell_execute_args(&self) -> Vec<String> {
+        let mut args = self.execute_args();
+        args.insert(1, "--unbounded".to_owned());
+        args
     }
 }
 
@@ -585,7 +590,7 @@ pub fn build_shell_request_json(prompt: &str) -> Value {
             "name": "execute",
             "arguments": {
                 "command": prompt,
-                "timeout": 3600
+                "no_timeout": true
             }
         }
     })
@@ -933,7 +938,7 @@ fn run_streaming_cli(
 fn run_shell(cfg: &AgentConfig, prompt: &str) -> io::Result<(i32, bool, Option<String>)> {
     let req = build_shell_request_json(prompt);
     let mut child = Command::new(&cfg.core_bin)
-        .args(cfg.execute_args())
+        .args(cfg.shell_execute_args())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -1227,7 +1232,9 @@ where
     let mut saw_ms = false;
     let mut last_weights_sha256 = Value::Null;
 
+    let mut poll = PollBackoff::standard();
     for turn in 1..=cfg.max_inkling_turns {
+        poll.reset();
         let (job_id, head, body) = build_inkling_turn_job(cfg, turn, &messages)?;
         let req_path = jobs_dir.join(format!("{job_id}.request"));
         let reply_path = jobs_dir.join(format!("{job_id}.reply"));
@@ -1236,7 +1243,7 @@ where
             write_file_atomic_with(&req_path, |f| write_frame(f, &head, &body))?;
         }
         while !reply_path.exists() {
-            thread::sleep(Duration::from_millis(INKLING_POLL_MS));
+            thread::sleep(poll.next_delay());
         }
 
         let (reply_head, reply_body) =
@@ -2186,5 +2193,23 @@ mod tests {
         let p_greedy: Value = serde_json::from_slice(&body_greedy).unwrap();
         assert_eq!(p_greedy["temperature"], json!(0.0));
         assert!(p_greedy.get("seed").is_none());
+    }
+
+    #[test]
+    fn shell_execute_uses_unbounded_while_llm_agents_stay_bounded() {
+        let shell_cfg = sample_cfg("shell", false);
+        assert_eq!(shell_cfg.shell_execute_args()[0], "execute");
+        assert_eq!(shell_cfg.shell_execute_args()[1], "--unbounded");
+        let req = build_shell_request_json("model in out base run.py");
+        assert_eq!(req["params"]["arguments"]["no_timeout"], true);
+        assert!(req["params"]["arguments"].get("timeout").is_none());
+
+        for cli in ["claude", "codex", "agy"] {
+            let cfg = sample_cfg(cli, false);
+            assert!(
+                !cfg.execute_args().iter().any(|a| a == "--unbounded"),
+                "LLM CLI {cli} must never receive --unbounded"
+            );
+        }
     }
 }

@@ -34,6 +34,12 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[3]
 SCHEMA = "rsc-bench/1"
 
+# The 31 live host+collector non-pgrep mutants (30 HOST_MUTANTS + C9); `mutants.rs` always runs its 3 self-checks too.
+SANDBOX_SAFE_MUTANTS = (
+    "M23,M24,M25,M26,M27,M28,M29,M30,M31,M32,M33,M34,M35,M36,M37,M38,M39,"
+    "M45,M46,M47,M48,M49,M50,M51,M52,M53,M54,M55,M56,M57,C9"
+)
+
 
 # --------------------------------------------------------------------------- Pure Statistics & Helpers
 def quantile(values: list[float], q: float) -> float | None:
@@ -661,6 +667,40 @@ def _bench_apfs_cow_file(src_path: Path, reps: int = 3) -> dict[str, Any]:
     )
 
 
+def _tool_env() -> dict[str, str]:
+    """Build subprocess env with ~/.local/bin and ~/.cargo/bin (plus /Users/engineer fallbacks) prepended."""
+    env = dict(os.environ)
+    preferred = [
+        "/Users/engineer/.local/bin",
+        "/Users/engineer/.cargo/bin",
+        str(Path.home() / ".local" / "bin"),
+        str(Path.home() / ".cargo" / "bin"),
+    ]
+    existing = [p for p in env.get("PATH", "").split(":") if p]
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for p in preferred + existing:
+        if p and p not in seen:
+            seen.add(p)
+            ordered.append(p)
+    env["PATH"] = ":".join(ordered)
+    return env
+
+
+def _pgrep_sandbox_blocked() -> bool:
+    """Detect macOS sandbox environments where `/usr/bin/pgrep` cannot read the process list."""
+    if not Path("/usr/bin/pgrep").is_file():
+        return False
+    rc, _, _ = _run_cmd(["/usr/bin/pgrep", "-f", "__rsc_bench_pgrep_probe_nonexistent__"], timeout=5.0)
+    return rc not in (0, 1)
+
+
+def _verus_runnable(env: dict[str, str]) -> bool:
+    """Return True iff `cargo verus --version` executes cleanly in the current environment."""
+    rc, _, _ = _run_cmd(["cargo", "verus", "--version"], env=env, timeout=10.0)
+    return rc == 0
+
+
 def _time_command(label: str, cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> dict[str, Any]:
     t0 = time.perf_counter()
     p = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, text=True)
@@ -673,19 +713,24 @@ def _time_command(label: str, cmd: list[str], cwd: Path, env: dict[str, str] | N
         exit_code=p.returncode,
         wall_s=round(dt, 3),
     )
-    # Extract standard Rust / Verus / inkling test counts when present.
+    # Extract standard Rust / Verus / mutant / inkling test counts when present.
     passed = sum(int(m) for m in re.findall(r"test result: ok\. (\d+) passed;", combined))
     if passed:
         info["tests_passed"] = passed
+    mut_parts = re.findall(r"^\s+(\d+)/(\d+)\s+in\s+", combined, re.M)
+    if mut_parts:
+        info["mutants_rejected"] = sum(int(a) for a, _ in mut_parts)
+        info["mutants_planted"] = sum(int(b) for _, b in mut_parts)
     m_verus = re.search(r"verification results::\s*(\d+)\s+verified,\s*(\d+)\s+errors", combined)
     if m_verus:
         info["verus_verified"] = int(m_verus.group(1))
         info["verus_errors"] = int(m_verus.group(2))
-    ink_ok = len(re.findall(r"^ok\s+", combined, re.M))
-    ink_wrong = len(re.findall(r"^WRONG\s+", combined, re.M))
-    if ink_ok or ink_wrong:
-        info["checks_ok"] = ink_ok
-        info["checks_wrong"] = ink_wrong
+    if label == "system_tests_inkling":
+        ink_ok = len(re.findall(r"^ok\s+", combined, re.M))
+        ink_wrong = len(re.findall(r"^WRONG\s+", combined, re.M))
+        if ink_ok or ink_wrong:
+            info["checks_ok"] = ink_ok
+            info["checks_wrong"] = ink_wrong
     if p.returncode != 0:
         info["stderr_tail"] = p.stderr[-1000:]
     return info
@@ -696,13 +741,14 @@ def run_mode_local(
     quick: bool = False,
     base_weights: Path | None = None,
     skip_gpu: bool = False,
+    sandbox_safe: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
-    env = dict(os.environ)
-    local_bin = str(Path.home() / ".local" / "bin")
-    cargo_bin = str(Path.home() / ".cargo" / "bin")
-    path_parts = [p for p in [local_bin, cargo_bin, env.get("PATH", "")] if p]
-    env["PATH"] = ":".join(path_parts)
+    env = _tool_env()
+    sandbox_safe_auto = False
+    if not sandbox_safe and _pgrep_sandbox_blocked():
+        sandbox_safe = True
+        sandbox_safe_auto = True
 
     sys_dir = repo / "system"
     results: dict[str, Any] = {}
@@ -715,46 +761,109 @@ def run_mode_local(
     if base_weights is not None:
         results["apfs_cow_base_weights"] = _bench_apfs_cow_file(base_weights, reps=3)
 
-    # 2. Cargo workspace release tests
-    results["cargo_test_workspace"] = _time_command(
-        "cargo_test_workspace",
-        ["cargo", "test", "--release", "--workspace"],
-        cwd=sys_dir,
-        env=env,
-    )
-
-    # 3. Mac sandbox + collector inkling regression tests (contains a tiny 3x3 MLX GPU check; skip with --no-gpu)
-    if not skip_gpu:
-        results["system_tests_inkling"] = _time_command(
-            "system_tests_inkling",
-            [sys.executable, str(sys_dir / "tests" / "inkling.py")],
-            cwd=repo,
-            env=env,
-        )
-
-    if not quick:
-        # 4. Mutant suite with Verus enabled
-        env_mut = dict(env, LAB_MUTANTS_VERUS="1")
-        results["cargo_test_mutants"] = _time_command(
-            "cargo_test_mutants",
-            ["cargo", "test", "--release", "-p", "lab-engine", "--test", "mutants"],
-            cwd=sys_dir,
-            env=env_mut,
-        )
-
-        # 5. Verus formal verification of rules crate
-        results["cargo_verus_verify"] = _time_command(
-            "cargo_verus_verify",
-            ["cargo", "verus", "verify", "-p", "rules"],
+    if sandbox_safe:
+        # 2. Sandbox-safe cargo test suite (skips pgrep-dependent lab-collect tests)
+        results["cargo_test_core"] = _time_command(
+            "cargo_test_core",
+            ["cargo", "test", "--release", "-p", "rules", "-p", "lab-primitives", "-p", "lab-guest", "-p", "lab-host"],
             cwd=sys_dir,
             env=env,
         )
+        results["cargo_test_engine_lib"] = _time_command(
+            "cargo_test_engine_lib",
+            ["cargo", "test", "--release", "-p", "lab-engine", "--lib"],
+            cwd=sys_dir,
+            env=env,
+        )
+        results["cargo_test_collect_sandbox"] = _time_command(
+            "cargo_test_collect_sandbox",
+            [
+                "cargo",
+                "test",
+                "--release",
+                "-p",
+                "lab-collect",
+                "--",
+                "--skip",
+                "crash_tests",
+                "--skip",
+                "once_mode_propagates",
+                "--skip",
+                "run_inkling_turn_rejects",
+            ],
+            cwd=sys_dir,
+            env=env,
+        )
+
+        if not quick:
+            # 3. The 31 live host+collector non-pgrep mutants + 3 self-checks
+            env_mut = dict(env, LAB_MUTANTS_ONLY=SANDBOX_SAFE_MUTANTS)
+            results["cargo_test_mutants"] = _time_command(
+                "cargo_test_mutants",
+                ["cargo", "test", "--release", "-p", "lab-engine", "--test", "mutants", "--", "--nocapture"],
+                cwd=sys_dir,
+                env=env_mut,
+            )
+
+            # 4. Run Verus only if binary is accessible inside this sandbox
+            if _verus_runnable(env):
+                results["cargo_verus_verify"] = _time_command(
+                    "cargo_verus_verify",
+                    ["cargo", "verus", "verify", "-p", "rules"],
+                    cwd=sys_dir,
+                    env=env,
+                )
+            else:
+                results["cargo_verus_verify"] = dict(
+                    label="cargo_verus_verify",
+                    ok=True,
+                    skipped=True,
+                    reason="cargo-verus unavailable or blocked by sandbox",
+                )
+    else:
+        # 2. Full unsandboxed cargo workspace release tests
+        results["cargo_test_workspace"] = _time_command(
+            "cargo_test_workspace",
+            ["cargo", "test", "--release", "--workspace"],
+            cwd=sys_dir,
+            env=env,
+        )
+
+        # 3. Mac sandbox + collector inkling regression tests (contains a tiny 3x3 MLX GPU check; skip with --no-gpu)
+        if not skip_gpu:
+            results["system_tests_inkling"] = _time_command(
+                "system_tests_inkling",
+                [sys.executable, str(sys_dir / "tests" / "inkling.py")],
+                cwd=repo,
+                env=env,
+            )
+
+        if not quick:
+            # 4. Full mutant suite with Verus enabled
+            env_mut = dict(env, LAB_MUTANTS_VERUS="1")
+            results["cargo_test_mutants"] = _time_command(
+                "cargo_test_mutants",
+                ["cargo", "test", "--release", "-p", "lab-engine", "--test", "mutants", "--", "--nocapture"],
+                cwd=sys_dir,
+                env=env_mut,
+            )
+
+            # 5. Verus formal verification of rules crate
+            results["cargo_verus_verify"] = _time_command(
+                "cargo_verus_verify",
+                ["cargo", "verus", "verify", "-p", "rules"],
+                cwd=sys_dir,
+                env=env,
+            )
 
     elapsed = round(time.perf_counter() - t0, 3)
     return dict(
         **collect_meta(repo),
         mode="local",
         quick=quick,
+        sandbox_safe=sandbox_safe,
+        sandbox_safe_auto_detected=sandbox_safe_auto,
+        no_gpu=skip_gpu,
         elapsed_sec=elapsed,
         local=results,
     )
@@ -852,10 +961,18 @@ def render_markdown_table(report: dict[str, Any]) -> str:
         if "cargo_test_workspace" in local:
             c = local["cargo_test_workspace"]
             parts.append(f"workspace **{c['wall_s']:.1f} s** ({c.get('tests_passed', '?')} tests)")
+        else:
+            sb_keys = ("cargo_test_core", "cargo_test_engine_lib", "cargo_test_collect_sandbox")
+            present = [local[k] for k in sb_keys if k in local]
+            if present:
+                tot_s = sum(float(x["wall_s"]) for x in present)
+                tot_t = sum(int(x.get("tests_passed") or 0) for x in present)
+                parts.append(f"sandbox tests **{tot_s:.1f} s** ({tot_t} tests)")
         if "cargo_test_mutants" in local:
             m = local["cargo_test_mutants"]
-            parts.append(f"mutants **{m['wall_s']:.1f} s**")
-        if "cargo_verus_verify" in local:
+            m_note = f" ({m['mutants_rejected']}/{m['mutants_planted']})" if "mutants_rejected" in m else ""
+            parts.append(f"mutants **{m['wall_s']:.1f} s**{m_note}")
+        if "cargo_verus_verify" in local and not local["cargo_verus_verify"].get("skipped"):
             v = local["cargo_verus_verify"]
             parts.append(f"Verus **{v['wall_s']:.1f} s** ({v.get('verus_verified', '?')} verified)")
         if "system_tests_inkling" in local:
@@ -1069,16 +1186,22 @@ def format_logs_summary(rep: dict[str, Any]) -> str:
 
 
 def format_local_summary(rep: dict[str, Any]) -> str:
+    sb_tag = f", sandbox_safe={rep.get('sandbox_safe', False)}"
     lines = [
-        f"=== rsc bench --mode local (quick={rep['quick']}) | HEAD={rep['git_head']} | elapsed={rep['elapsed_sec']:.2f}s ==="
+        f"=== rsc bench --mode local (quick={rep['quick']}{sb_tag}) | HEAD={rep['git_head']} | elapsed={rep['elapsed_sec']:.2f}s ==="
     ]
     for name, item in rep["local"].items():
         if "clone_ms" in item:
             cm = item["clone_ms"]
             extra = f"{item.get('size_gb', '')} GB" if "size_gb" in item else f"{item.get('size_mb', '')} MB"
-            lines.append(f"  {name:<24} : ok={item['ok']} | {extra} | med={cm['median']:.2f} ms (min={cm['min']:.2f}, max={cm['max']:.2f})")
+            lines.append(f"  {name:<26} : ok={item['ok']} | {extra} | med={cm['median']:.2f} ms (min={cm['min']:.2f}, max={cm['max']:.2f})")
+        elif item.get("skipped"):
+            lines.append(f"  {name:<26} : skipped ({item.get('reason', 'n/a')})")
         else:
-            lines.append(f"  {name:<24} : ok={item['ok']} | wall={item['wall_s']:.2f}s | exit={item['exit_code']}")
+            extra = f" | passed={item['tests_passed']}" if "tests_passed" in item else ""
+            if "mutants_rejected" in item:
+                extra += f" | mutants={item['mutants_rejected']}/{item['mutants_planted']}"
+            lines.append(f"  {name:<26} : ok={item['ok']} | wall={item['wall_s']:.2f}s | exit={item['exit_code']}{extra}")
     return "\n".join(lines)
 
 
@@ -1161,6 +1284,13 @@ def selftest() -> dict[str, Any]:
         assert cow["ok"] is True and cow["clone_ms"]["median"] >= 0.0
         assert not list(root.glob("rsc-bench-cow-*")), "TemporaryDirectory leaked after APFS CoW test"
 
+        # 6. Toolchain PATH prepending & sandbox-safe mutant roster check
+        tool_path = _tool_env()["PATH"].split(":")
+        assert tool_path[0] == "/Users/engineer/.local/bin"
+        assert tool_path[1] == "/Users/engineer/.cargo/bin"
+        sb_ids = SANDBOX_SAFE_MUTANTS.split(",")
+        assert len(sb_ids) == 31 and len(set(sb_ids)) == 31, f"expected 31 unique sandbox-safe mutants, got {len(sb_ids)}"
+
     return dict(
         ok=True,
         logs_overhead_med_ms=rep_a["jobs"]["collector_overhead_ms"]["median"],
@@ -1199,6 +1329,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs-sample", type=int, default=12, help="Recent .tar.zst runs to stream-sample in --mode logs (default: 12).")
     parser.add_argument("--quick", action="store_true", help="In --mode local, skip cargo verus & mutants suite.")
     parser.add_argument("--no-gpu", action="store_true", help="In --mode local, skip system/tests/inkling.py (avoids touching Mac GPU).")
+    parser.add_argument("--sandbox-safe", action="store_true", help="In --mode local, run sandbox-safe cargo tests + 31 non-pgrep host+collector mutants (auto-enabled if pgrep is sandbox-blocked).")
     parser.add_argument("--base-weights", type=Path, default=None, help="Optional path to Base safetensors file for APFS CoW clone timing in --mode local.")
     parser.add_argument("--in", dest="in_file", type=Path, default=None, help="Input JSON report for --mode markdown.")
     parser.add_argument("positional", nargs="*", help="Positional JSON file(s) for --mode markdown or --mode diff.")
@@ -1218,7 +1349,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "local":
-        rep = run_mode_local(REPO, quick=args.quick, base_weights=args.base_weights, skip_gpu=args.no_gpu)
+        rep = run_mode_local(
+            REPO,
+            quick=args.quick,
+            base_weights=args.base_weights,
+            skip_gpu=args.no_gpu,
+            sandbox_safe=args.sandbox_safe,
+        )
         print(format_local_summary(rep))
         if args.out:
             _write_json_atomic(args.out, rep)

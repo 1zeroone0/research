@@ -2473,28 +2473,93 @@ impl InklingCollector {
     }
 }
 
+/// Resource accounting parsed from `/usr/bin/time -l` alongside sampled AGX GPU nanoseconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RusageCost {
+    pub cpu_seconds: Option<f64>,
+    pub user_seconds: Option<f64>,
+    pub sys_seconds: Option<f64>,
+    pub gpu_seconds: f64,
+    pub instructions: Option<u64>,
+    pub cycles: Option<u64>,
+    pub memory_mb: Option<u64>,
+    pub page_faults: Option<u64>,
+    pub page_reclaims: Option<u64>,
+}
+
+impl RusageCost {
+    pub fn parse(text: &str, gpu_ns: u64) -> Self {
+        let of = |what: &str| {
+            text.lines()
+                .find_map(|l| l.trim().strip_suffix(what)?.trim().parse::<u64>().ok())
+        };
+        let (mut user_seconds, mut sys_seconds) = (None, None);
+        if let Some(line) = text
+            .lines()
+            .find(|l| l.split_whitespace().any(|w| w == "real"))
+        {
+            let toks: Vec<&str> = line.split_whitespace().collect();
+            for pair in toks.windows(2) {
+                match pair[1] {
+                    "user" => {
+                        user_seconds = pair[0]
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v >= 0.0 && !v.is_sign_negative());
+                    }
+                    "sys" => {
+                        sys_seconds = pair[0]
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v >= 0.0 && !v.is_sign_negative());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let cpu_seconds = match (user_seconds, sys_seconds) {
+            (Some(u), Some(s)) if (u + s).is_finite() => Some(u + s),
+            _ => None,
+        };
+        Self {
+            cpu_seconds,
+            user_seconds,
+            sys_seconds,
+            gpu_seconds: gpu_ns as f64 / 1e9,
+            instructions: of("instructions retired"),
+            cycles: of("cycles elapsed"),
+            memory_mb: of("peak memory footprint").map(|b| b >> 20),
+            page_faults: of("page faults"),
+            page_reclaims: of("page reclaims"),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("cpu_seconds".to_owned(), json!(self.cpu_seconds));
+        map.insert("gpu_seconds".to_owned(), json!(self.gpu_seconds));
+        map.insert("instructions".to_owned(), json!(self.instructions));
+        map.insert("cycles".to_owned(), json!(self.cycles));
+        map.insert("memory_mb".to_owned(), json!(self.memory_mb));
+        if let Some(v) = self.user_seconds {
+            map.insert("user_seconds".to_owned(), json!(v));
+        }
+        if let Some(v) = self.sys_seconds {
+            map.insert("sys_seconds".to_owned(), json!(v));
+        }
+        if let Some(v) = self.page_faults {
+            map.insert("page_faults".to_owned(), json!(v));
+        }
+        if let Some(v) = self.page_reclaims {
+            map.insert("page_reclaims".to_owned(), json!(v));
+        }
+        Value::Object(map)
+    }
+}
+
 /// Parses `time -l` resource accounting output alongside sampled AGX GPU nanoseconds.
 pub fn parse_rusage_cost(text: &str, gpu_ns: u64) -> Value {
-    let of = |what: &str| {
-        text.lines()
-            .find_map(|l| l.trim().strip_suffix(what)?.trim().parse::<u64>().ok())
-    };
-    let times: Vec<f64> = text
-        .lines()
-        .find(|l| l.contains(" real "))
-        .map(|l| {
-            l.split_whitespace()
-                .filter_map(|w| w.parse().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    json!({
-        "cpu_seconds": times.get(1).zip(times.get(2)).map(|(u, s)| u + s),
-        "gpu_seconds": gpu_ns as f64 / 1e9,
-        "instructions": of("instructions retired"),
-        "cycles": of("cycles elapsed"),
-        "memory_mb": of("peak memory footprint").map(|b| b >> 20),
-    })
+    RusageCost::parse(text, gpu_ns).to_json()
 }
 
 /// GPU time so far of the sandboxed child started by `timer`, as reported by `AGXDeviceUserClient`.
@@ -3610,5 +3675,106 @@ mod tests {
         assert_eq!(parsed_ok["usage"]["output_tokens"], json!(4));
         assert!(INKLING_TURN_DRIVER_PY.contains("def parse_generation_params"));
         assert!(INKLING_TURN_DRIVER_PY.contains("\"input_tokens\": prompt_tokens"));
+    }
+
+    #[test]
+    fn parse_rusage_cost_extracts_full_macos_time_l_and_omits_missing_optional_fields() {
+        let full = "\
+      690.36 real        30.10 user       280.23 sys
+          21368881152  maximum resident set size
+                    0  average shared memory size
+                    0  average unshared data size
+                    0  average unshared stack size
+              2135699  page reclaims
+               667183  page faults
+                    0  swaps
+                    0  block input operations
+                    0  block output operations
+                    0  messages sent
+                    0  messages received
+                    0  signals received
+                 1234  voluntary context switches
+                 5678  involuntary context switches
+         987654321000  instructions retired
+         456789012345  cycles elapsed
+          21368881152  peak memory footprint
+";
+        let cost = parse_rusage_cost(full, 549_100_000_000);
+        let obj = cost.as_object().expect("cost must be a JSON object");
+        assert!((obj["cpu_seconds"].as_f64().unwrap() - 310.33).abs() < 1e-9);
+        assert!((obj["user_seconds"].as_f64().unwrap() - 30.10).abs() < 1e-9);
+        assert!((obj["sys_seconds"].as_f64().unwrap() - 280.23).abs() < 1e-9);
+        assert!((obj["gpu_seconds"].as_f64().unwrap() - 549.1).abs() < 1e-9);
+        assert_eq!(obj["instructions"], json!(987_654_321_000u64));
+        assert_eq!(obj["cycles"], json!(456_789_012_345u64));
+        assert_eq!(obj["memory_mb"], json!(21_368_881_152u64 >> 20));
+        assert_eq!(obj["page_reclaims"], json!(2_135_699u64));
+        assert_eq!(obj["page_faults"], json!(667_183u64));
+
+        // Empty / missing input keeps legacy 5 keys and omits the 4 optional keys.
+        let empty = parse_rusage_cost("", 0);
+        let empty_obj = empty.as_object().unwrap();
+        assert_eq!(empty_obj["cpu_seconds"], Value::Null);
+        assert_eq!(empty_obj["gpu_seconds"], json!(0.0));
+        assert_eq!(empty_obj["instructions"], Value::Null);
+        assert_eq!(empty_obj["cycles"], Value::Null);
+        assert_eq!(empty_obj["memory_mb"], Value::Null);
+        for omitted in ["user_seconds", "sys_seconds", "page_faults", "page_reclaims"] {
+            assert!(
+                !empty_obj.contains_key(omitted),
+                "missing optional field {omitted} must be omitted: {empty}"
+            );
+        }
+
+        // Zero values are preserved when explicitly present; missing siblings stay omitted.
+        let partial = "0.05 real 0.01 user\n0 page faults\n";
+        let partial_obj = parse_rusage_cost(partial, 1_500_000_000);
+        let po = partial_obj.as_object().unwrap();
+        assert_eq!(po["cpu_seconds"], Value::Null);
+        assert!((po["user_seconds"].as_f64().unwrap() - 0.01).abs() < 1e-9);
+        assert!(!po.contains_key("sys_seconds"));
+        assert_eq!(po["page_faults"], json!(0u64));
+        assert!(!po.contains_key("page_reclaims"));
+        assert!((po["gpu_seconds"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parse_rusage_cost_rejects_negative_non_finite_and_overflowing_cpu_seconds() {
+        // Negative user/sys values are rejected and never produce negative cpu_seconds.
+        let neg = RusageCost::parse("1.00 real -2.50 user 1.25 sys\n", 0);
+        assert_eq!(neg.user_seconds, None);
+        assert_eq!(neg.sys_seconds, Some(1.25));
+        assert_eq!(neg.cpu_seconds, None);
+        let neg_json = neg.to_json();
+        assert_eq!(neg_json["cpu_seconds"], Value::Null);
+        assert!(!neg_json.as_object().unwrap().contains_key("user_seconds"));
+        assert_eq!(neg_json["sys_seconds"], json!(1.25));
+
+        let neg_sys = RusageCost::parse("1.00 real 0.50 user -0.10 sys\n", 0);
+        assert_eq!(neg_sys.user_seconds, Some(0.50));
+        assert_eq!(neg_sys.sys_seconds, None);
+        assert_eq!(neg_sys.cpu_seconds, None);
+
+        let neg_zero = RusageCost::parse("1.00 real -0.0 user 0.0 sys\n", 0);
+        assert_eq!(neg_zero.user_seconds, None);
+        assert_eq!(neg_zero.sys_seconds, Some(0.0));
+        assert_eq!(neg_zero.cpu_seconds, None);
+
+        // Non-finite inputs (NaN / inf) are rejected.
+        for bad in [
+            "1.00 real NaN user 1.00 sys\n",
+            "1.00 real inf user 1.00 sys\n",
+            "1.00 real 1.00 user -inf sys\n",
+        ] {
+            let parsed = RusageCost::parse(bad, 0);
+            assert_eq!(parsed.cpu_seconds, None, "{bad}");
+        }
+
+        // Finite user + sys that overflow f64 to +inf leave cpu_seconds as None (JSON null).
+        let overflow = RusageCost::parse("1.00 real 1e308 user 1e308 sys\n", 0);
+        assert_eq!(overflow.user_seconds, Some(1e308));
+        assert_eq!(overflow.sys_seconds, Some(1e308));
+        assert_eq!(overflow.cpu_seconds, None);
+        assert_eq!(overflow.to_json()["cpu_seconds"], Value::Null);
     }
 }

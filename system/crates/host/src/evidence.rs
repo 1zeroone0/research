@@ -123,6 +123,39 @@ fn make_durable(run_dir: &Path, list: &str) -> io::Result<()> {
     dirs.iter().try_for_each(|dir| fsync_dir(dir))
 }
 
+/// Fsyncs every regular file and directory under `root` (bottom-up, never following symlinks),
+/// making a newly created or cloned run/snapshot tree durable without a filesystem-wide `syncfs`.
+pub fn fsync_tree(root: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() {
+        return Ok(());
+    }
+    if meta.is_file() {
+        return open_regular_nofollow(root)?.sync_all();
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut dirs = Vec::new();
+    while let Some(dir) = stack.pop() {
+        dirs.push(dir.clone());
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                open_regular_nofollow(&entry.path())?.sync_all()?;
+            }
+        }
+    }
+    for dir in dirs.into_iter().rev() {
+        fsync_dir(&dir)?;
+    }
+    Ok(())
+}
+
 /// Whether there is a seal. Its files not being what it says is an error.
 pub fn is_as_sealed(run_dir: &Path) -> io::Result<bool> {
     let sealed = match fs::read_to_string(run_dir.join(SEAL)) {
@@ -347,5 +380,22 @@ mod tests {
             preserve_job_requests(&src_jobs, &dir.0).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn fsync_tree_syncs_files_dirs_readonly_and_ignores_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = run_dir("fsync-tree");
+        let ro_file = dir.0.join("readonly.img");
+        fs::write(&ro_file, b"image bytes").unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        // Dangling symlink must never be followed or cause fsync_tree to fail.
+        std::os::unix::fs::symlink("/nonexistent/target", dir.0.join("dangling-link")).unwrap();
+
+        fsync_tree(&dir.0).unwrap();
+        fsync_tree(&ro_file).unwrap();
+        fsync_tree(&dir.0.join("dangling-link")).unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o644)).unwrap();
     }
 }

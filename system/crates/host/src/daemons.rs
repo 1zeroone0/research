@@ -9,6 +9,7 @@
 //! - `serve_inkling_job_queue` & `handle_inkling_job_request`: guest Inkling pull-queue ingress
 //! - `request_guest_halt`: graceful guest shutdown over vsock:1
 
+use crate::evidence;
 use lab_primitives::{
     constants::{
         MAX_JOB_RESULT_BYTES, MAX_JSON_LINE_BYTES, MAX_KERNEL_TRACE_BYTES, MAX_PENDING_INKLING_JOBS,
@@ -16,8 +17,8 @@ use lab_primitives::{
     frame::{job_content_hash, read_frame, read_frame_bounded, read_json_line, write_frame},
     hash::{encode_hex, sha256_length_prefixed},
     io::{
-        exec_checked, fsync_dir, invalid_data_error, io_error, open_regular_nofollow, path_to_str,
-        write_file_atomic, write_file_atomic_with,
+        fsync_dir, invalid_data_error, io_error, open_regular_nofollow, path_to_str,
+        write_file_atomic, write_file_atomic_with, PollBackoff, POLL_BACKOFF_INITIAL_MS,
     },
     journal::{Journal, JournalAdmission},
     validate::{is_valid_relative_subpath, parse_run_number},
@@ -228,7 +229,8 @@ fn hold_guest_over_stream(conn: &UnixStream) -> io::Result<()> {
 
 /// Copies a run directory while its guest disks are frozen (`FIFREEZE`). Dropping the vsock
 /// connection automatically thaws the guest disks on any exit path. Requires explicit
-/// `{"ok": true}` hold acknowledgment and flushes the copied filesystem with `sync -f`.
+/// `{"ok": true}` hold acknowledgment and fsyncs the copied tree and its parent directory
+/// without a filesystem-wide `syncfs` that stalls unrelated VMs.
 pub fn copy_quiesced_run(socket: &str, from: &str, to: &str) -> io::Result<()> {
     let held = if Path::new(socket).symlink_metadata().is_ok() {
         let conn = connect_guest_vsock(socket, 1)?;
@@ -244,7 +246,13 @@ pub fn copy_quiesced_run(socket: &str, from: &str, to: &str) -> io::Result<()> {
     if !done.success() {
         return Err(io_error("could not copy the run"));
     }
-    exec_checked("sync", ["-f", to])
+    let to_path = Path::new(to);
+    evidence::fsync_tree(to_path)?;
+    let parent = to_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fsync_dir(parent)
 }
 
 fn collect_conversation_files(dir: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -318,9 +326,11 @@ pub fn stream_conversations_to_guest(socket: &str, dir: &str) -> io::Result<()> 
     let root = Path::new(dir);
     let mut sent = HashMap::<PathBuf, u64>::new();
     let mut notified_ready = false;
+    let mut poll = PollBackoff::new(POLL_BACKOFF_INITIAL_MS, 300);
 
     loop {
         let mut caught_up = true;
+        let mut sent_any = false;
         let mut found = Vec::new();
         collect_conversation_files(root, &mut found)?;
         found.sort();
@@ -339,6 +349,7 @@ pub fn stream_conversations_to_guest(socket: &str, dir: &str) -> io::Result<()> 
             }
             let new_offset = send_conversation_chunk(socket, relpath, *at, &chunk)?;
             *at = new_offset;
+            sent_any = true;
             caught_up &= (chunk.len() as u64) < MAX_JSON_LINE_BYTES;
         }
 
@@ -348,17 +359,28 @@ pub fn stream_conversations_to_guest(socket: &str, dir: &str) -> io::Result<()> 
             }
             notified_ready = true;
         }
-        thread::sleep(Duration::from_millis(300));
+        if !caught_up {
+            poll.reset();
+            continue;
+        }
+        if sent_any {
+            poll.reset();
+        }
+        thread::sleep(poll.next_delay());
     }
 }
 
 /// MCP JSON-RPC server exposing the single `execute` tool backed by `Journal`.
+/// `allow_unbounded` is set ONLY by host-owned `cli = "shell"` (`--unbounded`) so deterministic
+/// stage scripts waiting in the Mac GPU FIFO queue are not killed by an arbitrary 3600 s wall-clock
+/// limit; LLM MCP agents always run with `allow_unbounded = false`.
 pub fn serve_mcp_execute_tool(
     run: &str,
     agent: &str,
     socket: &str,
     log: &str,
     about: &str,
+    allow_unbounded: bool,
 ) -> io::Result<()> {
     let caller = parse_run_number(run)?;
     let journal = Arc::new(Mutex::new(Journal::open(Path::new(log))?));
@@ -409,11 +431,17 @@ Commands may run at the same time as each other. If a reply says the outcome is 
                 );
                 inflight.push(thread::spawn(move || {
                     let args = &m["params"]["arguments"];
-                    let (text, failed) =
-                        invoke_guest_command(&journal, caller, &agent, &socket, args)
-                            .unwrap_or_else(|e| {
-                                (format!("The computer could not be used: {e}"), true)
-                            });
+                    let (text, failed) = invoke_guest_command_with_mode(
+                        &journal,
+                        caller,
+                        &agent,
+                        &socket,
+                        args,
+                        allow_unbounded,
+                    )
+                    .unwrap_or_else(|e| {
+                        (format!("The computer could not be used: {e}"), true)
+                    });
                     send_reply(
                         &out,
                         json!({
@@ -454,40 +482,49 @@ fn invoke_guest_command_over_stream(
     agent: &str,
     conn: &UnixStream,
     args: &Value,
+    allow_unbounded: bool,
 ) -> io::Result<(String, bool)> {
     let command = args["command"]
         .as_str()
         .ok_or_else(|| io_error("command must be text"))?;
-    let timeout = args["timeout"].as_u64().unwrap_or(120).clamp(1, 3600);
-    conn.set_read_timeout(Some(Duration::from_secs(timeout + 30)))?;
+    let unbounded = allow_unbounded && args["no_timeout"] == Value::Bool(true);
+    let timeout = if unbounded {
+        conn.set_read_timeout(None)?;
+        None
+    } else {
+        let secs = args["timeout"].as_u64().unwrap_or(120).clamp(1, 3600);
+        conn.set_read_timeout(Some(Duration::from_secs(secs + 30)))?;
+        Some(secs)
+    };
 
     let (key, permit) = {
         let mut j = journal.lock().unwrap();
         let key = j.next_key();
         let input_hash = sha256_length_prefixed(&[command.as_bytes()]);
-        match j.admit(
-            caller,
-            key,
-            &input_hash,
-            json!({"command": command, "timeout": timeout}),
-        )? {
+        let meta = match timeout {
+            Some(secs) => json!({"command": command, "timeout": secs}),
+            None => json!({"command": command, "no_timeout": true}),
+        };
+        match j.admit(caller, key, &input_hash, meta)? {
             JournalAdmission::Fresh(p) => (key, p),
             _ => return Err(io_error("request number was used before")),
         }
     };
 
+    let wire_req = match timeout {
+        Some(secs) => json!({
+            "command": command,
+            "timeout": secs,
+            "name": format!("{agent}-{key}")
+        }),
+        None => json!({
+            "command": command,
+            "no_timeout": true,
+            "name": format!("{agent}-{key}")
+        }),
+    };
     let answer = (|| {
-        (&*conn).write_all(
-            format!(
-                "{}\n",
-                json!({
-                    "command": command,
-                    "timeout": timeout,
-                    "name": format!("{agent}-{key}")
-                })
-            )
-            .as_bytes(),
-        )?;
+        (&*conn).write_all(format!("{wire_req}\n").as_bytes())?;
         read_json_line(&mut BufReader::new(conn))
     })();
 
@@ -523,7 +560,10 @@ fn invoke_guest_command_over_stream(
             j.record_reply(permit, reply.clone())?;
             let mut text: String = reply["output"].as_str().unwrap_or("").into();
             if timed_out {
-                text += &format!("\n[killed after {timeout} s]");
+                match timeout {
+                    Some(secs) => text += &format!("\n[killed after {secs} s]"),
+                    None => text += "\n[killed after timeout]",
+                }
             } else if let Some(code) = exit_code {
                 if code != 0 {
                     text += &format!("\n[exit {code}]");
@@ -547,12 +587,23 @@ pub fn invoke_guest_command(
     socket: &str,
     args: &Value,
 ) -> io::Result<(String, bool)> {
+    invoke_guest_command_with_mode(journal, caller, agent, socket, args, false)
+}
+
+fn invoke_guest_command_with_mode(
+    journal: &Mutex<Journal>,
+    caller: u32,
+    agent: &str,
+    socket: &str,
+    args: &Value,
+    allow_unbounded: bool,
+) -> io::Result<(String, bool)> {
     // Validate arguments and dial BEFORE journal admission so pre-send errors leave zero ambiguity.
     let _ = args["command"]
         .as_str()
         .ok_or_else(|| io_error("command must be text"))?;
     let conn = connect_guest_vsock(socket, 1)?;
-    invoke_guest_command_over_stream(journal, caller, agent, &conn, args)
+    invoke_guest_command_over_stream(journal, caller, agent, &conn, args, allow_unbounded)
 }
 
 /// Accepts guest vsock:2 connections (from guest `model`) and bridges them to `/srv/lab/jobs/{run}`.
@@ -635,8 +686,9 @@ pub fn handle_inkling_job_request(
         }
     }
 
+    let mut poll = PollBackoff::standard();
     while !reply.exists() {
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(poll.next_delay());
     }
     let (reply_head, reply_body) =
         read_frame_bounded(open_regular_nofollow(&reply)?, MAX_JOB_RESULT_BYTES)?;
@@ -795,9 +847,15 @@ mod tests {
             let _ = read_json_line(&mut BufReader::new(&s1)).unwrap();
             writeln!(s1, "{{\"rejected\":\"bad command\"}}").unwrap();
         });
-        let (txt, err) =
-            invoke_guest_command_over_stream(&journal, 1, "a", &c1, &json!({"command": "x"}))
-                .unwrap();
+        let (txt, err) = invoke_guest_command_over_stream(
+            &journal,
+            1,
+            "a",
+            &c1,
+            &json!({"command": "x"}),
+            false,
+        )
+        .unwrap();
         assert_eq!(txt, "Not run: bad command");
         assert!(err);
         t1.join().unwrap();
@@ -808,9 +866,15 @@ mod tests {
             let _ = read_json_line(&mut BufReader::new(&s2)).unwrap();
             writeln!(s2, "{{\"unknown\":\"syncfs failed\"}}").unwrap();
         });
-        let (txt, err) =
-            invoke_guest_command_over_stream(&journal, 1, "a", &c2, &json!({"command": "y"}))
-                .unwrap();
+        let (txt, err) = invoke_guest_command_over_stream(
+            &journal,
+            1,
+            "a",
+            &c2,
+            &json!({"command": "y"}),
+            false,
+        )
+        .unwrap();
         assert_eq!(txt, "Outcome unknown: syncfs failed");
         assert!(err);
         t2.join().unwrap();
@@ -821,9 +885,15 @@ mod tests {
             let _ = read_json_line(&mut BufReader::new(&s_drop)).unwrap();
             drop(s_drop);
         });
-        let (txt, err) =
-            invoke_guest_command_over_stream(&journal, 1, "a", &c_drop, &json!({"command": "d"}))
-                .unwrap();
+        let (txt, err) = invoke_guest_command_over_stream(
+            &journal,
+            1,
+            "a",
+            &c_drop,
+            &json!({"command": "d"}),
+            false,
+        )
+        .unwrap();
         assert!(txt.starts_with("Outcome unknown:"));
         assert!(err);
         t_drop.join().unwrap();
@@ -834,9 +904,15 @@ mod tests {
             let _ = read_json_line(&mut BufReader::new(&s3)).unwrap();
             writeln!(s3, "{{\"exit\":0,\"timed_out\":false,\"output\":\"ok\\n\"}}").unwrap();
         });
-        let (txt, err) =
-            invoke_guest_command_over_stream(&journal, 1, "a", &c3, &json!({"command": "z"}))
-                .unwrap();
+        let (txt, err) = invoke_guest_command_over_stream(
+            &journal,
+            1,
+            "a",
+            &c3,
+            &json!({"command": "z"}),
+            false,
+        )
+        .unwrap();
         assert_eq!(txt, "ok\n");
         assert!(!err);
         t3.join().unwrap();
@@ -844,6 +920,58 @@ mod tests {
         let log_txt = fs::read_to_string(&log_path).unwrap();
         assert_eq!(log_txt.matches("\"event\":\"reply\"").count(), 2);
         assert_eq!(log_txt.matches("\"event\":\"unknown\"").count(), 2);
+    }
+
+    #[test]
+    fn invoke_guest_command_enforces_unbounded_capability_boundary() {
+        let dir = TempDir::new("unbounded-cap");
+        let log_path = dir.0.join("a.jsonl");
+        let journal = Mutex::new(Journal::open(&log_path).unwrap());
+
+        // Untrusted MCP caller (allow_unbounded=false) CANNOT bypass timeout with no_timeout=true.
+        let (c1, mut s1) = UnixStream::pair().unwrap();
+        let t1 = thread::spawn(move || {
+            let req = read_json_line(&mut BufReader::new(&s1)).unwrap();
+            assert_eq!(req["timeout"], 120);
+            assert!(req.get("no_timeout").is_none());
+            writeln!(s1, "{{\"exit\":0,\"timed_out\":false,\"output\":\"bounded\\n\"}}").unwrap();
+        });
+        let (txt, err) = invoke_guest_command_over_stream(
+            &journal,
+            1,
+            "a",
+            &c1,
+            &json!({"command": "echo hi", "no_timeout": true}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(txt, "bounded\n");
+        assert!(!err);
+        assert_eq!(c1.read_timeout().unwrap(), Some(Duration::from_secs(150)));
+        t1.join().unwrap();
+
+        // Host-owned shell caller (allow_unbounded=true) with no_timeout=true clears read timeout
+        // and forwards no_timeout=true without an arbitrary 3600 s kill deadline.
+        let (c2, mut s2) = UnixStream::pair().unwrap();
+        let t2 = thread::spawn(move || {
+            let req = read_json_line(&mut BufReader::new(&s2)).unwrap();
+            assert_eq!(req["no_timeout"], true);
+            assert!(req.get("timeout").is_none());
+            writeln!(s2, "{{\"exit\":0,\"timed_out\":false,\"output\":\"unbounded\\n\"}}").unwrap();
+        });
+        let (txt, err) = invoke_guest_command_over_stream(
+            &journal,
+            1,
+            "s",
+            &c2,
+            &json!({"command": "model ...", "no_timeout": true}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(txt, "unbounded\n");
+        assert!(!err);
+        assert_eq!(c2.read_timeout().unwrap(), None);
+        t2.join().unwrap();
     }
 
     #[test]
@@ -965,5 +1093,38 @@ mod tests {
             assert!(!is_taken(), "a job was taken that may not read back under its name: {head}");
             assert!(handled.join().unwrap().is_err());
         }
+    }
+
+    #[test]
+    fn handle_inkling_job_request_wakes_on_async_reply_with_backoff() {
+        let dir = TempDir::new("queue-async-wake");
+        fs::write(dir.0.join("limit"), b"4\n").unwrap();
+
+        let lock = Mutex::new(());
+        let head = json!({"args": ["base", "fast.py"], "again": 0, "bytes": 3});
+        let id = encode_hex(&job_content_hash(&head, b"abc")[..8]);
+        let reply_path = dir.0.join(format!("{id}.reply"));
+        let req_path = dir.0.join(format!("{id}.request"));
+
+        let writer = thread::spawn(move || {
+            let mut poll = PollBackoff::standard();
+            while !req_path.exists() {
+                thread::sleep(poll.next_delay());
+            }
+            thread::sleep(Duration::from_millis(12));
+            write_file_atomic_with(&reply_path, |f| {
+                write_frame(f, &json!({"status": "done", "exit": 0, "bytes": 4}), b"fast")
+            })
+            .unwrap();
+        });
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        write_frame(&mut client, &head, b"abc").unwrap();
+        handle_inkling_job_request(&server, &dir.0, &lock).unwrap();
+        writer.join().unwrap();
+
+        let (rh, rb) = read_frame(&client).unwrap();
+        assert_eq!(rh["status"], "done");
+        assert_eq!(rb, b"fast");
     }
 }

@@ -17,7 +17,7 @@ use lab_engine::engine::{persist_plan_json, run_wal_verify};
 use lab_primitives::{constants::LAB_STATE_ROOT, io::io_error};
 use std::{env, io, path::Path};
 
-const USAGE: &str = "usage: lab-host lab ... | agent | execute RUN AGENT SOCKET LOG ABOUT | share SOCKET DIR | queue DIR | receive FILE | sync SOCKET | copy SOCKET FROM TO | halt SOCKET | keep | run PLAN | wal-verify PLAN WAL | create | status";
+const USAGE: &str = "usage: lab-host lab ... | agent | execute [--unbounded] RUN AGENT SOCKET LOG ABOUT | share SOCKET DIR | queue DIR | receive FILE | sync SOCKET | copy SOCKET FROM TO | halt SOCKET | keep | run PLAN | wal-verify PLAN WAL | create | status";
 
 extern "C" fn exit_clean_on_signal(_sig: libc::c_int) {
     // SAFETY: `_exit` is async-signal-safe; used when PID 1 of a `PrivatePIDs=yes` daemon stops.
@@ -68,7 +68,10 @@ fn main() {
                 agent::run_agent()
             }
             ["execute", run, agent, socket, log, about] => {
-                daemons::serve_mcp_execute_tool(run, agent, socket, log, about)
+                daemons::serve_mcp_execute_tool(run, agent, socket, log, about, false)
+            }
+            ["execute", "--unbounded", run, agent, socket, log, about] => {
+                daemons::serve_mcp_execute_tool(run, agent, socket, log, about, true)
             }
             ["share", socket, dir] => {
                 install_pid1_signal_handlers(true);

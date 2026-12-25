@@ -21,6 +21,74 @@ use std::{
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Initial polling delay (ms) for adaptive backoff loops.
+pub const POLL_BACKOFF_INITIAL_MS: u64 = 5;
+/// Default idle ceiling (ms) for adaptive backoff loops.
+pub const POLL_BACKOFF_MAX_MS: u64 = 100;
+
+/// Advances an adaptive polling delay (`5 -> 10 -> 20 -> 40 -> 80 -> max_ms`),
+/// doubling on each idle iteration and clamping to `max_ms`.
+pub const fn next_poll_delay_capped_ms(cur_ms: u64, max_ms: u64) -> u64 {
+    let cap = if max_ms == 0 { 1 } else { max_ms };
+    let next = if cur_ms == 0 {
+        POLL_BACKOFF_INITIAL_MS
+    } else {
+        cur_ms.saturating_mul(2)
+    };
+    if next > cap {
+        cap
+    } else {
+        next
+    }
+}
+
+/// Advances an adaptive polling delay along `5 -> 10 -> 20 -> 40 -> 80 -> 100 ms`.
+pub const fn next_poll_delay_ms(cur_ms: u64) -> u64 {
+    next_poll_delay_capped_ms(cur_ms, POLL_BACKOFF_MAX_MS)
+}
+
+/// Adaptive exponential polling backoff (`initial_ms` doubling up to `max_ms`),
+/// resetting to `initial_ms` whenever activity or a state change is observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollBackoff {
+    initial_ms: u64,
+    cur_ms: u64,
+    max_ms: u64,
+}
+
+impl PollBackoff {
+    pub const fn new(initial_ms: u64, max_ms: u64) -> Self {
+        let init = if initial_ms == 0 { 1 } else { initial_ms };
+        let cap = if max_ms < init { init } else { max_ms };
+        Self {
+            initial_ms: init,
+            cur_ms: init,
+            max_ms: cap,
+        }
+    }
+
+    /// Standard `5 -> 10 -> 20 -> 40 -> 80 -> 100 ms` polling schedule.
+    pub const fn standard() -> Self {
+        Self::new(POLL_BACKOFF_INITIAL_MS, POLL_BACKOFF_MAX_MS)
+    }
+
+    pub const fn current_ms(&self) -> u64 {
+        self.cur_ms
+    }
+
+    /// Returns the delay to sleep for this idle iteration and advances the schedule.
+    pub fn next_delay(&mut self) -> Duration {
+        let d = Duration::from_millis(self.cur_ms);
+        self.cur_ms = next_poll_delay_capped_ms(self.cur_ms, self.max_ms);
+        d
+    }
+
+    /// Resets the polling delay back to `initial_ms` after activity or state progress.
+    pub fn reset(&mut self) {
+        self.cur_ms = self.initial_ms;
+    }
+}
+
 pub fn io_error(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
@@ -29,14 +97,19 @@ pub fn invalid_data_error(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// Fsyncs a directory path, treating an empty relative path (`""`) as `"."`.
+/// Fsyncs a directory path without following a final-component symlink
+/// (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`), treating an empty relative path (`""`) as `"."`.
 pub fn fsync_dir(dir: &Path) -> io::Result<()> {
     let target = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
     };
-    File::open(target)?.sync_all()
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(target)?
+        .sync_all()
 }
 
 pub fn path_to_str(path: &Path) -> io::Result<&str> {
@@ -286,6 +359,29 @@ mod tests {
     }
 
     #[test]
+    fn fsync_dir_syncs_real_directory_and_rejects_symlinks_and_files() {
+        let dir = TempDir::new("fsync-dir");
+        let real = dir.0.join("real");
+        let link = dir.0.join("link");
+        let file = dir.0.join("file.txt");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        fs::write(&file, b"hello").unwrap();
+
+        fsync_dir(&real).unwrap();
+        fsync_dir(Path::new("")).unwrap();
+
+        let link_err = fsync_dir(&link).expect_err("fsync_dir must reject symlink to dir");
+        assert!(
+            matches!(link_err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "expected ELOOP or ENOTDIR for symlink dir, got {link_err}"
+        );
+
+        let file_err = fsync_dir(&file).expect_err("fsync_dir must reject regular file");
+        assert_eq!(file_err.raw_os_error(), Some(libc::ENOTDIR), "{file_err}");
+    }
+
+    #[test]
     fn open_regular_nofollow_rejects_symlinks_and_directories() {
         let dir = TempDir::new("nofollow");
         let real = dir.0.join("real.txt");
@@ -323,5 +419,42 @@ mod tests {
         let (text, len) = read_truncated_excerpt(&long).unwrap();
         assert_eq!(len, (MAX_EXCERPT_BYTES + 1234) as u64);
         assert!(text.contains("1234 bytes left out"));
+    }
+
+    #[test]
+    fn poll_backoff_schedule_reset_and_bounds() {
+        assert_eq!(next_poll_delay_ms(0), 5);
+        assert_eq!(next_poll_delay_ms(5), 10);
+        assert_eq!(next_poll_delay_ms(10), 20);
+        assert_eq!(next_poll_delay_ms(20), 40);
+        assert_eq!(next_poll_delay_ms(40), 80);
+        assert_eq!(next_poll_delay_ms(80), 100);
+        assert_eq!(next_poll_delay_ms(100), 100);
+        assert_eq!(next_poll_delay_ms(u64::MAX), 100);
+
+        let mut poll = PollBackoff::standard();
+        assert_eq!(poll.current_ms(), 5);
+        let seq: Vec<u64> = (0..7).map(|_| poll.next_delay().as_millis() as u64).collect();
+        assert_eq!(seq, vec![5, 10, 20, 40, 80, 100, 100]);
+        assert_eq!(poll.current_ms(), 100);
+
+        // Activity resets immediately back to 5 ms and climbs identically.
+        poll.reset();
+        assert_eq!(poll.current_ms(), 5);
+        let after_reset: Vec<u64> = (0..4).map(|_| poll.next_delay().as_millis() as u64).collect();
+        assert_eq!(after_reset, vec![5, 10, 20, 40]);
+
+        // Custom idle ceiling (e.g. 300 ms for conversation streaming).
+        let mut wide = PollBackoff::new(POLL_BACKOFF_INITIAL_MS, 300);
+        let wide_seq: Vec<u64> = (0..8).map(|_| wide.next_delay().as_millis() as u64).collect();
+        assert_eq!(wide_seq, vec![5, 10, 20, 40, 80, 160, 300, 300]);
+
+        // Zero / inverted bounds clamp safely (never zero-spin).
+        let mut clamped = PollBackoff::new(0, 0);
+        assert_eq!(clamped.next_delay(), Duration::from_millis(1));
+        assert_eq!(clamped.next_delay(), Duration::from_millis(1));
+        let mut inverted = PollBackoff::new(50, 10);
+        assert_eq!(inverted.next_delay(), Duration::from_millis(50));
+        assert_eq!(inverted.next_delay(), Duration::from_millis(50));
     }
 }

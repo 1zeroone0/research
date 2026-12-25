@@ -5,7 +5,7 @@
 //! any command, or run another lab-host inside one, and nothing depends on timing.
 //!
 //! No guest boots here: off Linux a computer counts as ready at once, so waiting for its guest is tested
-//! only in the VMs (`tests/plans.py`, `tests/boundary.py`). And every user is the one running the test.
+//! only in the VMs (`tests/plans.py`, `tests/boundary-*.py`). And every user is the one running the test.
 
 use serde_json::{json, Value};
 use std::{

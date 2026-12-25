@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host CLI-wire smoke check for the three real CLIs signed in on this Mac, through `lab-host agent`.
 Note: This script is ONLY a host CLI-wire / tool-list smoke check on macOS; true experimental
-participant isolation is enforced in Linux KVM VMs and tested in `tests/boundary.py`.
+participant isolation is enforced in Linux KVM VMs and tested in `tests/boundary-*.py`.
 
 Run it when `lib` or `clis.nix` changes CLI versions. It costs two short requests per CLI and checks
 that each agent works exclusively through `execute`, remembers its last request, and cannot reach

@@ -252,11 +252,14 @@ pub struct AgentRequestSpec {
     pub seed: Option<u64>,
 }
 
-/// Queries systemd once for every active or reloading `computer@*`, `agent-*` and `share@*` unit.
+/// Queries systemd once for every active, reloading, or deactivating `computer@*`, `agent-*` and `share@*` unit.
 pub fn list_active_systemd_units() -> io::Result<BTreeSet<String>> {
-    Ok(list_systemd_units("active,reloading", &["computer@*", "agent-*", "share@*"])?
-        .into_keys()
-        .collect())
+    Ok(list_systemd_units(
+        "active,reloading,deactivating",
+        &["computer@*", "agent-*", "share@*"],
+    )?
+    .into_keys()
+    .collect())
 }
 
 /// The loaded units that match, each with its active state: "active", "deactivating", ...
@@ -1026,7 +1029,7 @@ pub fn create_run_indexed(input: impl Read, index: &Mutex<RunIndex>) -> io::Resu
         )
         .as_bytes(),
     )?;
-    exec_checked("sync", ["-f", LAB_STATE_ROOT])?;
+    evidence::fsync_tree(&new)?;
     let _lock = acquire_lab_lock()?;
     if let Some(run) = find(&id, Some(&name))? {
         // Another caller made the same computer meanwhile. There is only ever one.

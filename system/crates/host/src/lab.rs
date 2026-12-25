@@ -18,7 +18,7 @@ use lab_primitives::{
     frame::read_frame_bounded_exact,
     io::{
         create_new_nofollow, exec_checked, fsync_dir, invalid_data_error, io_error,
-        open_regular_nofollow, path_to_str, write_file_atomic,
+        open_regular_nofollow, path_to_str, write_file_atomic, PollBackoff,
     },
     schema::computer_id,
     validate::{
@@ -46,7 +46,6 @@ use std::{
 
 const MAX_JOB_PUT_BYTES: u64 = MAX_JOB_RESULT_BYTES + MAX_JSON_LINE_BYTES;
 const JOB_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
-const JOB_WAIT_POLL: Duration = Duration::from_millis(100);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1174,52 +1173,173 @@ fn cmd_snapshot(run: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn meta_mtime_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
+}
+
 fn newest_mtime_secs(dir: &Path) -> io::Result<u64> {
     let mut max_secs = 0u64;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        for entry in fs::read_dir(&cur)? {
-            let entry = entry?;
+        let entries = match fs::read_dir(&cur) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             if meta.file_type().is_symlink() {
                 continue;
             }
             if meta.is_dir() {
                 stack.push(path);
             } else if meta.is_file() {
-                if let Ok(mtime) = meta.modified() {
-                    if let Ok(dur) = mtime.duration_since(UNIX_EPOCH) {
-                        max_secs = max_secs.max(dur.as_secs());
-                    }
-                }
+                max_secs = max_secs.max(meta_mtime_secs(&meta));
             }
         }
     }
     Ok(max_secs)
 }
 
-fn cmd_changes() -> io::Result<()> {
-    let runs_dir = Path::new(LAB_STATE_ROOT).join("runs");
-    let active_units = computer::list_active_systemd_units()?;
+/// Computes the newest file mtime (in seconds since `UNIX_EPOCH`) for a run directory.
+///
+/// For an off run with a regular `evidence.sha256` seal (written only after the computer is
+/// stopped and all evidence files are final), short-circuits deep traversal of `conversations/`,
+/// `trace/`, and `jobs/` unless a top-level subdirectory's mtime is strictly newer than the seal,
+/// keeping `lab changes` `O(runs)` across thousands of historical runs while preserving exact
+/// timestamps for active, unsealed, discarded, or post-seal modified runs.
+fn run_change_mtime_secs(dir: &Path, is_active: bool, has_runtime_dir: bool) -> io::Result<u64> {
+    if !is_active && !has_runtime_dir {
+        if let Ok(seal_meta) = fs::symlink_metadata(dir.join(evidence::SEAL)) {
+            if seal_meta.is_file() {
+                if let Ok(seal_time) = seal_meta.modified() {
+                    let mut max_secs = meta_mtime_secs(&seal_meta);
+                    let entries = match fs::read_dir(dir) {
+                        Ok(entries) => entries,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(max_secs),
+                        Err(e) => return Err(e),
+                    };
+                    for entry in entries {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e),
+                        };
+                        let path = entry.path();
+                        let meta = match fs::symlink_metadata(&path) {
+                            Ok(meta) => meta,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                if entry.file_name() == evidence::SEAL {
+                                    return newest_mtime_secs(dir);
+                                }
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if meta.is_file() {
+                            max_secs = max_secs.max(meta_mtime_secs(&meta));
+                        } else if meta.is_dir() {
+                            let dir_newer = meta.modified().map_or(true, |t| t > seal_time);
+                            if dir_newer {
+                                max_secs = max_secs.max(newest_mtime_secs(&path)?);
+                            }
+                        }
+                    }
+                    return Ok(max_secs);
+                }
+            }
+        }
+    }
+    newest_mtime_secs(dir)
+}
+
+fn collect_changes_in(
+    runs_dir: &Path,
+    runtime_root: &Path,
+    active_units: &std::collections::BTreeSet<String>,
+) -> io::Result<Vec<(String, u64, bool)>> {
+    let mut runtime_runs = std::collections::BTreeSet::new();
+    match fs::read_dir(runtime_root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if let Some(name) = entry.file_name().to_str() {
+                    if is_valid_run_name(name) {
+                        runtime_runs.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
     let mut runs = Vec::new();
-    for entry in fs::read_dir(&runs_dir)? {
-        let entry = entry?;
+    for entry in fs::read_dir(runs_dir)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
         let fname = entry.file_name();
         if let Some(name) = fname.to_str() {
-            if is_valid_run_name(name) && entry.path().is_dir() {
-                runs.push((name.to_owned(), entry.path()));
+            if is_valid_run_name(name) {
+                let is_dir = match entry.file_type() {
+                    Ok(ft) => ft.is_dir(),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if is_dir {
+                    runs.push((name.to_owned(), entry.path()));
+                }
             }
         }
     }
     runs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut out = Vec::with_capacity(runs.len());
     for (run, path) in runs {
-        let mtime = newest_mtime_secs(&path)?;
-        let state = if active_units.contains(&format!("computer@{run}")) {
-            "on"
-        } else {
-            "off"
-        };
+        let computer_active = active_units.contains(&format!("computer@{run}"));
+        let agent_prefix = format!("agent-{run}-");
+        let agent_active = active_units
+            .range(agent_prefix.clone()..)
+            .next()
+            .is_some_and(|u| u.starts_with(&agent_prefix));
+        let is_on = computer_active || agent_active;
+        let has_rt = runtime_runs.contains(&run);
+        let mtime = run_change_mtime_secs(&path, is_on, has_rt)?;
+        out.push((run, mtime, is_on));
+    }
+    Ok(out)
+}
+
+fn cmd_changes() -> io::Result<()> {
+    let runs_dir = Path::new(LAB_STATE_ROOT).join("runs");
+    let active_units = computer::list_active_systemd_units()?;
+    for (run, mtime, is_active) in
+        collect_changes_in(&runs_dir, Path::new(LAB_RUNTIME_ROOT), &active_units)?
+    {
+        let state = if is_active { "on" } else { "off" };
         println!("{run} {mtime} {state}");
     }
     Ok(())
@@ -1328,23 +1448,38 @@ pub fn list_pending_jobs(jobs_dir: &Path) -> io::Result<Vec<(String, String)>> {
     Ok(found)
 }
 
+/// Polls `jobs_dir` for pending jobs using adaptive backoff (`5 -> 10 -> 20 -> 40 -> 80 -> 100 ms`),
+/// strictly preserving the wall-clock `timeout` deadline when `wait` is true.
+pub fn wait_for_pending_jobs(
+    jobs_dir: &Path,
+    wait: bool,
+    timeout: Duration,
+) -> io::Result<Vec<(String, String)>> {
+    let began = Instant::now();
+    let mut poll = PollBackoff::standard();
+    loop {
+        let pending = list_pending_jobs(jobs_dir)?;
+        if !pending.is_empty() || !wait {
+            return Ok(pending);
+        }
+        let remaining = timeout.saturating_sub(began.elapsed());
+        if remaining.is_zero() {
+            return Ok(Vec::new());
+        }
+        thread::sleep(poll.next_delay().min(remaining));
+    }
+}
+
 fn cmd_job_list(wait: bool) -> io::Result<()> {
     let jobs_dir = Path::new(LAB_STATE_ROOT).join("jobs");
-    let began = Instant::now();
-    loop {
-        let pending = list_pending_jobs(&jobs_dir)?;
-        if !pending.is_empty() {
-            let mut out = io::stdout().lock();
-            for (run, id) in pending {
-                writeln!(out, "{run} {id}")?;
-            }
-            return Ok(());
+    let pending = wait_for_pending_jobs(&jobs_dir, wait, JOB_WAIT_TIMEOUT)?;
+    if !pending.is_empty() {
+        let mut out = io::stdout().lock();
+        for (run, id) in pending {
+            writeln!(out, "{run} {id}")?;
         }
-        if !wait || began.elapsed() >= JOB_WAIT_TIMEOUT {
-            return Ok(());
-        }
-        thread::sleep(JOB_WAIT_POLL);
     }
+    Ok(())
 }
 
 /// Reads a validated job request into `out` via pinned dirfd `openat(..., O_NOFOLLOW | O_NONBLOCK)`.
@@ -2050,5 +2185,224 @@ mod tests {
         assert_eq!(parse_meminfo_free_gb(meminfo).unwrap(), 43);
         assert_eq!(calc_disk_percent(100, 50, 45), 53);
         assert_eq!(parse_memory_events_oom_kill("oom 1\noom_kill 3\n"), Some(3));
+    }
+
+    fn seed_test_run(run_dir: &Path, nested_files: usize) {
+        fs::create_dir_all(run_dir.join("trace/a")).unwrap();
+        fs::create_dir_all(run_dir.join("conversations/a/native/claude")).unwrap();
+        fs::write(run_dir.join("manifest.json"), b"{}\n").unwrap();
+        fs::write(run_dir.join("work.img"), b"disk").unwrap();
+        fs::write(run_dir.join("trace/kernel.txt"), b"TRACE_STATUS OK\nTRACE_EOF\n").unwrap();
+        fs::write(run_dir.join("trace/a/a.jsonl"), b"{}\n").unwrap();
+        fs::write(run_dir.join("conversations/a/1.jsonl"), b"{}\n").unwrap();
+        for i in 0..nested_files {
+            let sub = run_dir.join(format!("conversations/a/native/claude/s{}", i % 8));
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join(format!("f{i}.jsonl")), b"line\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn changes_short_circuits_sealed_off_runs_with_exact_parity() {
+        let root = TempDir::new("changes-fastpath");
+        let runs_dir = root.0.join("runs");
+        let rt_dir = root.0.join("runtime");
+        fs::create_dir_all(&runs_dir).unwrap();
+        fs::create_dir_all(&rt_dir).unwrap();
+
+        // r0001: sealed off run
+        let r1 = runs_dir.join("r0001");
+        seed_test_run(&r1, 16);
+        // Ensure seal mtime is strictly >= subdir mtimes before sealing.
+        thread::sleep(Duration::from_millis(20));
+        evidence::seal(&r1).unwrap();
+
+        // r0002: unsealed off run
+        let r2 = runs_dir.join("r0002");
+        seed_test_run(&r2, 4);
+
+        // r0003: active run (has runtime dir + active unit)
+        let r3 = runs_dir.join("r0003");
+        seed_test_run(&r3, 4);
+        fs::create_dir_all(rt_dir.join("r0003")).unwrap();
+
+        let active = std::collections::BTreeSet::from(["computer@r0003".to_owned()]);
+        let changes = collect_changes_in(&runs_dir, &rt_dir, &active).unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0], ("r0001".to_owned(), newest_mtime_secs(&r1).unwrap(), false));
+        assert_eq!(changes[1], ("r0002".to_owned(), newest_mtime_secs(&r2).unwrap(), false));
+        assert_eq!(changes[2], ("r0003".to_owned(), newest_mtime_secs(&r3).unwrap(), true));
+
+        // Structural proof (non-root): lock nested dir inside sealed off r0001 to 0o000 (chmod
+        // updates ctime, NOT parent directory mtime). Full recursive walk fails with
+        // PermissionDenied, while fast-path succeeds with the exact same timestamp because it
+        // never enters conversations/.
+        let deep = r1.join("conversations/a/native/claude/s0");
+        let expected_r1 = newest_mtime_secs(&r1).unwrap();
+        // SAFETY: geteuid is always safe.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&deep, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                newest_mtime_secs(&r1).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(run_change_mtime_secs(&r1, false, false).unwrap(), expected_r1);
+            // Active or runtime-dir run MUST still perform full traversal (not short-circuit).
+            assert_eq!(
+                run_change_mtime_secs(&r1, true, false).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(
+                run_change_mtime_secs(&r1, false, true).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            // A still-active/deactivating `agent-r0001-*` unit MUST also bypass the sealed fast path.
+            let dying_agent = std::collections::BTreeSet::from(["agent-r0001-a-1".to_owned()]);
+            assert_eq!(
+                collect_changes_in(&runs_dir, &rt_dir, &dying_agent)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            fs::set_permissions(&deep, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        // Active/deactivating `agent-r0001-*` unit marks r0001 as on even without `computer@r0001`.
+        let dying_agent = std::collections::BTreeSet::from(["agent-r0001-a-1".to_owned()]);
+        let with_dying_agent = collect_changes_in(&runs_dir, &rt_dir, &dying_agent).unwrap();
+        assert_eq!(
+            with_dying_agent[0],
+            ("r0001".to_owned(), newest_mtime_secs(&r1).unwrap(), true)
+        );
+
+        // Adding top-level `discarded` after sealing MUST advance timestamp cleanly.
+        thread::sleep(Duration::from_millis(1100));
+        fs::write(r1.join("discarded"), b"").unwrap();
+        let after_discard = run_change_mtime_secs(&r1, false, false).unwrap();
+        assert_eq!(after_discard, newest_mtime_secs(&r1).unwrap());
+        assert!(after_discard > expected_r1);
+
+        // Adding a file inside top-level `trace/` after sealing updates `trace/` mtime > seal_time,
+        // triggering fallback recursion into `trace/` and catching the new file's mtime.
+        thread::sleep(Duration::from_millis(1100));
+        fs::write(r1.join("trace/extra.txt"), b"added\n").unwrap();
+        let after_trace_add = run_change_mtime_secs(&r1, false, false).unwrap();
+        assert_eq!(after_trace_add, newest_mtime_secs(&r1).unwrap());
+        assert!(after_trace_add > after_discard);
+
+        // Adversarial symlinked evidence.sha256 MUST NOT trigger the fast path.
+        let r4 = runs_dir.join("r0004");
+        seed_test_run(&r4, 2);
+        symlink(r1.join(evidence::SEAL), r4.join(evidence::SEAL)).unwrap();
+        assert_eq!(
+            run_change_mtime_secs(&r4, false, false).unwrap(),
+            newest_mtime_secs(&r4).unwrap()
+        );
+    }
+
+    #[test]
+    fn changes_sealed_fast_path_benchmark_matches_full_walk() {
+        let root = TempDir::new("changes-bench");
+        let r1 = root.0.join("r0001");
+        seed_test_run(&r1, 400);
+        thread::sleep(Duration::from_millis(20));
+        evidence::seal(&r1).unwrap();
+
+        let t_full = Instant::now();
+        let full = newest_mtime_secs(&r1).unwrap();
+        let d_full = t_full.elapsed();
+
+        let t_fast = Instant::now();
+        let fast = run_change_mtime_secs(&r1, false, false).unwrap();
+        let d_fast = t_fast.elapsed();
+
+        assert_eq!(fast, full);
+        assert!(
+            d_fast < d_full,
+            "sealed fast path ({d_fast:?}) should beat full 400-file recursive walk ({d_full:?})"
+        );
+    }
+
+    #[test]
+    fn changes_tolerates_concurrent_unlinks_and_renames_without_aborting() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+            Arc,
+        };
+
+        let root = TempDir::new("changes-notfound-race");
+        let r1 = root.0.join("r0001");
+        seed_test_run(&r1, 8);
+        thread::sleep(Duration::from_millis(20));
+        evidence::seal(&r1).unwrap();
+        let seal_bytes = fs::read(r1.join(evidence::SEAL)).unwrap();
+
+        // Missing path skips harmlessly instead of returning NotFound.
+        assert_eq!(newest_mtime_secs(&root.0.join("gone")).unwrap(), 0);
+        assert_eq!(run_change_mtime_secs(&root.0.join("gone"), false, false).unwrap(), 0);
+
+        // Concurrently churn `.plan.tmp.*`, `evidence.sha256`, and a transient subdir while
+        // scanning via both `run_change_mtime_secs` and `newest_mtime_secs`.
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let r1_bg = r1.clone();
+        let churn = thread::spawn(move || {
+            let mut i = 0u64;
+            while !stop_bg.load(AtomicOrdering::Relaxed) {
+                let tmp = r1_bg.join(format!(".plan.tmp.{i}"));
+                let _ = fs::write(&tmp, b"tmp");
+                let _ = fs::remove_file(&tmp);
+
+                let seal_path = r1_bg.join(evidence::SEAL);
+                let _ = fs::remove_file(&seal_path);
+                let _ = fs::write(&seal_path, &seal_bytes);
+
+                let sub = r1_bg.join("trace/ephemeral");
+                let _ = fs::create_dir(&sub);
+                let _ = fs::write(sub.join("f"), b"x");
+                let _ = fs::remove_dir_all(&sub);
+                i = i.wrapping_add(1);
+            }
+        });
+
+        for _ in 0..200 {
+            let m1 = run_change_mtime_secs(&r1, false, false).unwrap();
+            let m2 = newest_mtime_secs(&r1).unwrap();
+            assert!(m1 > 0 && m2 > 0);
+        }
+        stop.store(true, AtomicOrdering::Relaxed);
+        churn.join().unwrap();
+    }
+
+    #[test]
+    fn wait_for_pending_jobs_wakes_promptly_and_preserves_wall_clock_timeout() {
+        let root = TempDir::new("job-wait-backoff");
+        let run_dir = root.0.join("r0001");
+        fs::create_dir_all(&run_dir).unwrap();
+
+        // Non-waiting poll returns immediately when empty.
+        assert!(wait_for_pending_jobs(&root.0, false, Duration::from_secs(5))
+            .unwrap()
+            .is_empty());
+
+        // Waiting poll with no arriving job honors wall-clock timeout without shortening it.
+        let t_to = Instant::now();
+        assert!(
+            wait_for_pending_jobs(&root.0, true, Duration::from_millis(60))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(t_to.elapsed() >= Duration::from_millis(55));
+
+        // Arriving job wakes promptly via adaptive backoff instead of a fixed 100 ms sleep.
+        let job_id = "0123456789abcdef";
+        let req_path = run_dir.join(format!("{job_id}.request"));
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(12));
+            write_file_atomic(&req_path, b"{\"bytes\":0}\n").unwrap();
+        });
+        let found = wait_for_pending_jobs(&root.0, true, Duration::from_secs(5)).unwrap();
+        producer.join().unwrap();
+        assert_eq!(found, vec![("r0001".to_owned(), job_id.to_owned())]);
     }
 }

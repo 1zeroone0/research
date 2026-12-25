@@ -256,23 +256,31 @@ fn umount_retry(target: &str) -> io::Result<()> {
     )))
 }
 
+/// Builds deterministic `mkfs.ext4` arguments for a brand-new kernel-zeroed sparse raw image.
+///
+/// Both `work.img` (`make@`) and fresh `scratch.img` (`!has_ext4_magic`) are freshly created
+/// zeroed sparse files on Btrfs. Passing `nodiscard` skips redundant full-disk `BLKDISCARD`
+/// punch-hole requests over virtio-blk, and `lazy_journal_init=1` skips synchronously writing
+/// 32–128 MiB of zero bytes into already-zero journal blocks while preserving full ext4
+/// journaling, crash consistency, and deterministic UUID / `hash_seed` parity (`equivalence.py`).
+pub(crate) fn build_mkfs_ext4_args(dev: &str) -> [&str; 8] {
+    [
+        "-q",
+        "-m",
+        "0",
+        "-U",
+        "00000000-0000-0000-0000-000000000002",
+        "-E",
+        "nodiscard,lazy_itable_init=1,lazy_journal_init=1,hash_seed=00000000-0000-0000-0000-000000000003",
+        dev,
+    ]
+}
+
 /// Deterministic ext4 formatting matching `tests/equivalence.py` (pinned UUID & hash_seed).
 #[cfg(target_os = "linux")]
 pub fn format_deterministic_ext4(dev: &str) -> io::Result<()> {
     let prog = resolve_guest_tool_path("mkfs.ext4");
-    exec_checked(
-        &prog,
-        [
-            "-q",
-            "-m",
-            "0",
-            "-U",
-            "00000000-0000-0000-0000-000000000002",
-            "-E",
-            "lazy_itable_init=1,hash_seed=00000000-0000-0000-0000-000000000003",
-            dev,
-        ],
-    )
+    exec_checked(&prog, build_mkfs_ext4_args(dev))
 }
 
 #[cfg(target_os = "linux")]
@@ -866,6 +874,24 @@ mod tests {
         assert_eq!(
             resolve_guest_tool_path("nonexistent_lab_guest_tool"),
             "/usr/local/bin/nonexistent_lab_guest_tool"
+        );
+    }
+
+    #[test]
+    fn build_mkfs_ext4_args_preserves_determinism_and_skips_redundant_io() {
+        let args = build_mkfs_ext4_args("/dev/vdc");
+        assert_eq!(
+            args,
+            [
+                "-q",
+                "-m",
+                "0",
+                "-U",
+                "00000000-0000-0000-0000-000000000002",
+                "-E",
+                "nodiscard,lazy_itable_init=1,lazy_journal_init=1,hash_seed=00000000-0000-0000-0000-000000000003",
+                "/dev/vdc",
+            ]
         );
     }
 }

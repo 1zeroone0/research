@@ -1,10 +1,10 @@
 # Tries to get out of a computer, and breaks things midway. "home" stands in for the home network, "web" for the internet.
-{ pkgs, name ? "boundary" }: pkgs.testers.runNixOSTest {
+{ pkgs, name ? "boundary-isolation", memorySize ? 12288, cores ? 6 }: pkgs.testers.runNixOSTest {
   inherit name;
   defaults.networking.dhcpcd.extraConfig = "interface eth0\nnoarp";   # eth0 is QEMU's own: nobody else to ask for the address, for 5 s
   nodes.box = { pkgs, lib, ... }: {
     imports = [ ../hosts/minis/computers.nix ./mac.nix ];
-    virtualisation = { vlans = [ 1 2 ]; memorySize = 12288; cores = 6; emptyDiskImages = [ 4096 ]; fileSystems."/srv/lab" = { device = "/dev/vdb"; fsType = "btrfs"; autoFormat = true; }; };
+    virtualisation = { vlans = [ 1 2 ]; inherit memorySize cores; emptyDiskImages = [ 4096 ]; fileSystems."/srv/lab" = { device = "/dev/vdb"; fsType = "btrfs"; autoFormat = true; }; };
     boot.supportedFilesystems = [ "btrfs" ];
     networking.interfaces.eth2.ipv4.addresses = [{ address = "203.0.113.1"; prefixLength = 24; }];
     services.openssh.enable = true;
