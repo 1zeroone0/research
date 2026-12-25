@@ -19,7 +19,7 @@ with subtest("a timeout kills everything the command started; a background serve
     assert "killed after 2 s" in inside(a, "sleep 777 & sleep 778", False, t=2)
     inside(a, "pgrep -x sleep", False)
     inside(a, "python3 -m http.server 8000 --bind 0.0.0.0 >/dev/null 2>&1 &", True); box.sleep(1)
-    inside(a, "curl -s -m 3 http://127.0.0.1:8000 >/dev/null", True)
+    inside(a, "curl -s -m 3 --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000 >/dev/null", True)
 with subtest("the limits are real, and a program is told the truth about them"):
     seen = [int(x) for x in inside(a, "echo $(nproc) $(grep -c ^processor /proc/cpuinfo) $(free -m | awk 'NR==2{print $2}') $(df -m /work | awk 'NR==2{print $2}')", True).split()]
     assert seen[:2] == [2, 2] and 1900 < seen[2] <= 2048 and 900 < seen[3] <= 1024, seen
@@ -33,7 +33,7 @@ b, c = create(sample=2, network="internet"), create(sample=3, network="internet"
 inside(a, "echo mine > f", True); inside(b, "cat f", False); inside(b, "pgrep -f http.server", False)
 with subtest("home network, host and other computers are out of reach"):
     inside(a, reach("203.0.113.10", 80), True); inside(b, reach("10.231.0.10", 8000), False)
-    inside(b, "python3 -m http.server 8000 >/dev/null 2>&1 & sleep 1; " + reach("10.231.0.10", 8000), True)
+    inside(b, "python3 -m http.server 8000 >/dev/null 2>&1 & for i in $(seq 50); do " + reach("10.231.0.10", 8000) + " && exit; sleep 0.2; done; exit 1", True)
     box.succeed(reach("192.168.1.2", 80)); home.succeed(reach("192.168.1.1", 22)); web.succeed(reach("203.0.113.1", 22))
     ends = ["192.168.1.2/80", "192.168.1.1/22", "203.0.113.1/22", "10.231.0.5/22", "10.231.0.10/8000", "169.254.186.61/80", "100.100.100.100/80", "203.0.113.10/80"]
     got = inside(a, f"for e in {' '.join(ends)}; do (timeout 3 bash -c \"</dev/tcp/$e\" 2>/dev/null && echo reached $e) & done; wait", True)
