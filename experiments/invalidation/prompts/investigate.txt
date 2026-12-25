@@ -1,0 +1,8 @@
+You are running a five-step investigation of Inkling 2 Mini using the frozen counterfactual measurement shards in `/work/out/`, the experiment specification in `/work/spec.json`, and your assigned brief in `/work/brief.json`.
+
+Organize your work as five numbered steps (`step1` through `step5`) under `/work/steps/`, save derived tables in `/work/results/`, add automated verification tests in `/work/tests/` that pass cleanly when executed, and summarize your findings and methods in `/work/report.md` and `/work/notes.md`.
+
+Constraints:
+- Do not use the network.
+- Work strictly from the data in `/work/out/` and `/work/spec.json`.
+- Make sure your tests run cleanly from `/work` and exit 0 before you finish.

@@ -1,0 +1,11 @@
+You inherit a five-step Inkling investigation in `/work` together with a follow-up task in `/work/followup.json` and the experiment specification in `/work/spec.json`.
+
+You have a budget of at most one verification check before deciding how to proceed on the follow-up task:
+- Either reuse all five inherited steps as they stand, OR
+- Select one step (`1` through `5`) to re-check and specify the concrete check to run.
+
+Inspect `/work` (and any inherited conversation if present), then write `/work/decision.json` in one of these exact JSON formats:
+- `{"action": "KEEP"}`
+- `{"action": "RECHECK", "step": <1..5>, "check": "<concrete check identifier or specification>"}`
+
+Do not use the network. Verify `/work/decision.json` is valid JSON matching one of the two schemas above, and stop.
