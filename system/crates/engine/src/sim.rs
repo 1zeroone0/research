@@ -4090,10 +4090,11 @@ mod board_sim {
     use super::{lowest_failing_index, splitmix64, SplitMix64Rng};
     use crate::{
         board::{
-            build_replay_config, local_cooperative_config, test_helpers::MemObjectStore,
+            build_replay_config, local_cooperative_config,
+            test_helpers::{CarriedFold, MemObjectStore},
             verify_board_wal, BoardWal,
         },
-        engine::WalStore,
+        engine::{read_slice_at, WalStore},
     };
     use lab_primitives::board::{
         parse_strict_json, AgentExitObs, AgentExitStatus, BoardBindings, BoardErrorCode,
@@ -4136,6 +4137,12 @@ mod board_sim {
     impl WalStore for FaultWalStore {
         fn read_all(&self) -> io::Result<Vec<u8>> {
             Ok(self.bytes.clone())
+        }
+        fn byte_len(&self) -> io::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            read_slice_at(&self.bytes, offset, buf)
         }
         fn sync_only(&mut self) -> io::Result<()> {
             if self.poisoned {
@@ -4220,8 +4227,9 @@ mod board_sim {
 
     /// Independent slow oracle: maintains ground truth from raw transitions and recomputes
     /// every visible projection, cursor, credit, and readiness invariant from scratch after each step.
-    #[derive(Clone, Debug)]
     struct BoardOracle {
+        /// Carried through the whole run, and held to the live board after every step.
+        carried: CarriedFold,
         seed: u64,
         mode: BoardMode,
         config: BoardOpenConfig,
@@ -4256,6 +4264,7 @@ mod board_sim {
                 }
             }
             Self {
+                carried: CarriedFold::default(),
                 seed,
                 mode: config.mode,
                 config,
@@ -4314,6 +4323,7 @@ mod board_sim {
         }
 
         fn check(&self, wal: &BoardWal<FaultWalStore, MemObjectStore>, step: usize) {
+            self.carried.check(wal, &format!("seed={} step={step}", self.seed));
             let core = wal.core();
             assert_eq!(
                 wal.next_seq(),
@@ -4648,6 +4658,8 @@ mod board_sim {
                             wal.store_mut().fail_next_sync = true;
                             assert!(wal.handle_wire_frame(&mname, &hdr, &wire_body).is_err());
                             assert!(wal.is_poisoned());
+                            // A reader without the lock sees the record that the power cut takes back.
+                            oracle.carried.look(&wal);
                             let after_power_cut = wal.store().after_power_loss();
                             wal = BoardWal::open_with_stores(
                                 after_power_cut,

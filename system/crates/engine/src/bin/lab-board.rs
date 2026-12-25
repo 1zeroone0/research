@@ -4,17 +4,14 @@
 //! + CAS store, and `lab_engine::board::BoardWal` WAL engine — with zero daemon, zero provider
 //! SDK, zero MCP, zero PTY paste, and zero locks held across file/stdin reads or waiting.
 
-use lab_engine::{
-    board::{
-        check_board_watch_predicate, local_cooperative_config, verify_board_dir, BoardWal,
-        WatchState,
-    },
-    engine::WalStore,
+use lab_engine::board::{
+    check_board_watch_predicate, local_cooperative_config, verify_board_dir, BoardFold, BoardWal,
+    WatchState,
 };
 use lab_primitives::{
     board::{
         derived_post_key, is_valid_board_name, to_canonical_json, BoardBindings, BoardWireRequest,
-        CallResultRecord, TrustDomain, MAX_BOARD_WAL_BYTES,
+        CallResultRecord, TrustDomain,
     },
     hash::{decode_hex_32, encode_hex},
     io::{invalid_data_error, io_error},
@@ -179,7 +176,7 @@ fn run(args: &[String]) -> io::Result<i32> {
             let dir_path = Path::new(dir);
             let mut wal = BoardWal::open_local_in_dir(dir_path)?;
             let (seq, root, already_closed) = wal.close(CloseReason::Normal)?;
-            let wal_bytes = wal.store().read_bounded(MAX_BOARD_WAL_BYTES)?.len() as u64;
+            let wal_bytes = wal.wal_len();
             let events = seq + 1;
             drop(wal);
             let out = to_canonical_json(&json!({
@@ -409,8 +406,9 @@ fn watch_board(dir: &Path, member: &str, after: u64) -> io::Result<i32> {
         return Err(io::Error::last_os_error());
     }
 
+    let mut fold = BoardFold::default();
     loop {
-        let state = check_board_watch_predicate(dir, member, after)?;
+        let state = check_board_watch_predicate(dir, member, after, &mut fold)?;
         if let Some(code) = handle_watch_state(state) {
             return Ok(code);
         }
@@ -453,8 +451,9 @@ fn watch_board(dir: &Path, member: &str, after: u64) -> io::Result<i32> {
     use std::thread;
 
     let mut poll = PollBackoff::new(10, 200);
+    let mut fold = BoardFold::default();
     loop {
-        let state = check_board_watch_predicate(dir, member, after)?;
+        let state = check_board_watch_predicate(dir, member, after, &mut fold)?;
         if let Some(code) = handle_watch_state(state) {
             return Ok(code);
         }

@@ -2184,12 +2184,12 @@ const BOARD_MUTANTS: &[Mutant] = &[
     },
     Mutant {
         id: "B12",
-        desc: "engine::board::replay_board_raw skips CAS object verification",
+        desc: "engine::board::BoardFold::fold_line skips CAS object verification",
         file: BOARD_ENG,
         test_filter: "board::tests::board_wal_commit_replay",
         expected_reason: "unrooted_evidence",
-        real: "        // Verify every referenced CAS object exists and matches its exact digest & size!\n        for blob in ev.referenced_blobs() {\n            objects.verify(&blob.sha256, blob.bytes).map_err(|e| {",
-        wrong: "        // B12: skipped CAS verification\n        for blob in Vec::<BlobRef>::new() {\n            objects.verify(&blob.sha256, blob.bytes).map_err(|e| {",
+        real: "        // Verify every referenced CAS object exists and matches its exact digest & size!\n        for blob in ev.referenced_blobs() {",
+        wrong: "        // B12: skipped CAS verification\n        for blob in Vec::<BlobRef>::new() {",
         ..PLAIN
     },
     Mutant {
@@ -2300,7 +2300,7 @@ const BOARD_MUTANTS: &[Mutant] = &[
     // Astra P0/P1 engine & watch durability/trust mutants (B22..B25):
     Mutant {
         id: "B22",
-        desc: "engine::board::check_board_watch_with_stores checks ready before closed",
+        desc: "engine::board::check_board_watch_locked checks ready before closed",
         file: BOARD_ENG,
         test_filter: "board::tests::board_wal_quarantine_failure",
         expected_reason: "closed_ready",
@@ -2310,17 +2310,17 @@ const BOARD_MUTANTS: &[Mutant] = &[
     },
     Mutant {
         id: "B23",
-        desc: "engine::board::check_board_watch_with_stores ignores quarantine failure and truncates WAL",
+        desc: "engine::board::check_board_watch_locked ignores quarantine failure and truncates WAL",
         file: BOARD_ENG,
         test_filter: "board::tests::board_wal_quarantine_failure",
         expected_reason: "tail_lost",
-        real: "        if let Some(dir) = quarantine_dir {\n            persist_quarantine_tail(dir, out.good_offset, &out.truncated_tail)?;\n        }\n        store.truncate_and_sync(out.good_offset)?;",
-        wrong: "        if let Some(dir) = quarantine_dir {\n            let _ = persist_quarantine_tail(dir, out.good_offset, &out.truncated_tail);\n        }\n        store.truncate_and_sync(out.good_offset)?;",
+        real: "        if let Some(dir) = quarantine_dir {\n            persist_quarantine_tail(dir, fold.good_offset, &truncated_tail)?;\n        }\n        store.truncate_and_sync(fold.good_offset)?;",
+        wrong: "        if let Some(dir) = quarantine_dir {\n            let _ = persist_quarantine_tail(dir, fold.good_offset, &truncated_tail);\n        }\n        store.truncate_and_sync(fold.good_offset)?;",
         ..PLAIN
     },
     Mutant {
         id: "B24",
-        desc: "engine::board::check_board_watch_with_stores skips clean-prefix sync before reporting ready",
+        desc: "engine::board::check_board_watch_locked skips clean-prefix sync before reporting ready",
         file: BOARD_ENG,
         test_filter: "board::tests::board_wal_quarantine_failure",
         expected_reason: "dirty_ready",
@@ -2330,7 +2330,7 @@ const BOARD_MUTANTS: &[Mutant] = &[
     },
     Mutant {
         id: "B25",
-        desc: "engine::board::check_board_watch_with_stores omits local-trust gate before repair",
+        desc: "engine::board::check_board_watch_locked omits local-trust gate before repair",
         file: BOARD_ENG,
         test_filter: "board::tests::board_wal_quarantine_failure",
         expected_reason: "trust_mismatch",
@@ -2358,6 +2358,97 @@ const BOARD_MUTANTS: &[Mutant] = &[
         expected_reason: "wal_envelope",
         real: "        let read_charge = if is_read_or_get {\n            let charge = normalized_read_wal_charge(self.next_seq, encoded_line.len());\n            let per_member_read_budget = READ_WAL_POOL_BYTES / (self.spec.members.len() as u64);\n            if self.member_read_wal_bytes[m_idx].saturating_add(charge) > per_member_read_budget {\n                return Self::non_wal_error_dispatch(BoardErrorCode::Exhausted);\n            }\n            charge\n        } else {\n            0\n        };",
         wrong: "        let read_charge = if false && is_read_or_get {\n            let _ = READ_WAL_POOL_BYTES;\n            0\n        } else {\n            0\n        };",
+        ..PLAIN
+    },
+    // Streaming fold, head start and fast decoder (B28..B35):
+    Mutant {
+        id: "B28",
+        desc: "engine::board::BoardFold::catch_up keeps a head start taken from another history",
+        file: BOARD_ENG,
+        test_filter: "board::tests::head_start_on_another_history",
+        expected_reason: "stale_prefix",
+        real: "        if !self.is_prefix_of(store)? {",
+        wrong: "        if false && !self.is_prefix_of(store)? {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B29",
+        desc: "engine::board::BoardFold::advance keeps a half-applied state after an error",
+        file: BOARD_ENG,
+        test_filter: "board::tests::failed_head_start",
+        expected_reason: "half_folded",
+        real: "        if res.is_err() {\n            *self = Self::default();",
+        wrong: "        if false && res.is_err() {\n            *self = Self::default();",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B30",
+        desc: "engine::board::BoardFold::fold_line takes a checked digest at any claimed size",
+        file: BOARD_ENG,
+        test_filter: "board::tests::records_with_a_right_hash",
+        expected_reason: "unrooted_evidence",
+        real: "if self.verified_objects.contains(&(blob.sha256, blob.bytes)) {",
+        wrong: "if self.verified_objects.iter().any(|(sha256, _)| *sha256 == blob.sha256) {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B31",
+        desc: "primitives::board::decode_canonical_call accepts numbers with leading zeros",
+        file: BOARD_PRIM,
+        test_filter: "board::tests::fast_decoder_takes_every_call",
+        expected_reason: "fast_path_unsound",
+        real: "if digits.len() > 1 && digits.starts_with('0') {",
+        wrong: "if false && digits.starts_with('0') {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B32",
+        desc: "primitives::board::decode_canonical_call accepts a header that is not lowercase hex",
+        file: BOARD_PRIM,
+        test_filter: "board::tests::fast_decoder_takes_every_call",
+        expected_reason: "fast_path_unsound",
+        real: "if !all_hex || !hex.len()",
+        wrong: "if (false && !all_hex) || !hex.len()",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B33",
+        desc: "engine::board::BoardFold::fold_line does not compare the recorded reply header",
+        file: BOARD_ENG,
+        test_filter: "board::tests::records_with_a_right_hash",
+        expected_reason: "forged_reply",
+        real: "|| !hex_encodes(&rec_rep.header_hex, &derived_rep.header)",
+        wrong: "|| (false && !hex_encodes(&rec_rep.header_hex, &derived_rep.header))",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B34",
+        desc: "engine::board::BoardFold::fold_line trusts the hash a fast-decoded record claims",
+        file: BOARD_ENG,
+        test_filter: "board::tests::records_with_a_right_hash",
+        expected_reason: "chain_break",
+        real: "let computed = self.check_chain(rec.seq, &rec.prev, &rec.hash, rec.ev)?;",
+        wrong: "let computed = rec.hash;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B35",
+        desc: "engine::board::BoardFold::advance has no bound on an unfinished record",
+        file: BOARD_ENG,
+        test_filter: "board::tests::fold_keeps_the_record_bound",
+        expected_reason: "record_bound",
+        real: "if held > MAX_BOARD_WAL_RECORD_BYTES {",
+        wrong: "if false && held > MAX_BOARD_WAL_RECORD_BYTES {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B36",
+        desc: "engine::board::prelock_head_start opens objects/ before checking expected_mode",
+        file: BOARD_ENG,
+        test_filter: "board::tests::pre_trust_gate_never_opens_or_reads_objects",
+        expected_reason: "trust_mismatch",
+        real: "    if already_ok {\n        if let Ok(objects) = open_objects() {",
+        wrong: "    if true || already_ok {\n        if let Ok(objects) = open_objects() {",
         ..PLAIN
     },
 ];

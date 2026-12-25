@@ -35,7 +35,7 @@ use std::{
         fd::AsRawFd,
         unix::fs::{FileExt, OpenOptionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -484,6 +484,13 @@ pub trait WalStore {
         }
         Ok(data)
     }
+    fn byte_len(&self) -> io::Result<u64> {
+        Ok(self.read_all()?.len() as u64)
+    }
+    /// Fills `buf` from `offset` and returns how much there was; less than asked only at the end.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        read_slice_at(&self.read_all()?, offset, buf)
+    }
     fn sync_only(&mut self) -> io::Result<()> {
         let len = self.read_all()?.len() as u64;
         self.truncate_and_sync(len)
@@ -558,31 +565,6 @@ impl FileWalStore {
         })
     }
 
-    /// Opens an EXISTING regular WAL file under blocking `flock(LOCK_EX)` WITHOUT `O_CREAT`.
-    /// Fails closed (`NotFound` / `InvalidData`) if the file is missing or not a regular file.
-    pub fn open_existing(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .append(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("WAL {} is not a regular file", path.display()),
-            ));
-        }
-        Self::lock_file(&file, path, false)?;
-        let good_offset = file.metadata()?.len();
-        Ok(Self {
-            file,
-            good_offset,
-            poisoned: false,
-        })
-    }
-
     /// Opens or creates a private (`0600`) WAL file under blocking `flock(LOCK_EX)` and fsyncs
     /// its parent directory. Used by resumable `init`.
     pub fn open_or_create_private(path: &Path) -> io::Result<Self> {
@@ -628,6 +610,77 @@ impl FileWalStore {
     }
 }
 
+/// Copies from `bytes` at `offset`, like a read of a file with that content.
+pub fn read_slice_at(bytes: &[u8], offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let rest = usize::try_from(offset).ok().and_then(|o| bytes.get(o..)).unwrap_or(&[]);
+    let n = rest.len().min(buf.len());
+    buf[..n].copy_from_slice(&rest[..n]);
+    Ok(n)
+}
+
+/// Reads until `buf` is full or the file ends.
+pub fn read_file_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match file.read_at(&mut buf[got..], offset + got as u64) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+/// An existing WAL that is open but not locked. Reading it can save time later under the lock but
+/// decides nothing: a writer may be in the middle of an append.
+pub struct UnlockedWal {
+    file: File,
+    path: PathBuf,
+}
+
+impl UnlockedWal {
+    /// Opens an EXISTING regular WAL file WITHOUT `O_CREAT`. Fails closed (`NotFound` /
+    /// `InvalidData`) if the file is missing or not a regular file.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WAL {} is not a regular file", path.display()),
+            ));
+        }
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn byte_len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        read_file_at(&self.file, offset, buf)
+    }
+
+    /// Waits for the exclusive `flock` on this same open file.
+    pub fn lock(self) -> io::Result<FileWalStore> {
+        FileWalStore::lock_file(&self.file, &self.path, false)?;
+        let good_offset = self.file.metadata()?.len();
+        Ok(FileWalStore {
+            file: self.file,
+            good_offset,
+            poisoned: false,
+        })
+    }
+}
+
 impl WalStore for FileWalStore {
     fn read_all(&self) -> io::Result<Vec<u8>> {
         let len_u64 = self.file.metadata()?.len();
@@ -644,6 +697,14 @@ impl WalStore for FileWalStore {
             off += n;
         }
         Ok(buf)
+    }
+
+    fn byte_len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        read_file_at(&self.file, offset, buf)
     }
 
     fn read_bounded(&self, max_bytes: u64) -> io::Result<Vec<u8>> {

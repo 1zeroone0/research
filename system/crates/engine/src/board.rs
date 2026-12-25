@@ -8,6 +8,9 @@
 //! - Recovery verifies every complete record's strict JSON (no duplicate keys), canonical form,
 //!   SHA-256 chain hash, CAS object digests, and deterministic `BoardCore` replay equivalence
 //!   (including exact recorded reply frames), applying the same admission bounds as live ingress.
+//! - Recovery streams the WAL (`BoardFold`). Most of it is done before waiting for the lock; that
+//!   head start decides nothing. Under the lock it counts only if the WAL still begins with exactly
+//!   the records it covered, and otherwise everything is folded again.
 //! - Local-trust gate runs BEFORE any repair/sync/mutation.
 //! - Torn trailing fragments on an unclosed board are persisted to an immutable
 //!   `quarantine-<offset>-<hash12>.wal` file (fsynced + dir-synced) BEFORE truncating the WAL;
@@ -16,18 +19,18 @@
 //! - `root = sha256(exact closed WAL bytes)` once `Close` has committed; never stored alongside
 //!   the WAL (no `root.json` verdict file).
 
-use crate::engine::{FileWalStore, WalStore};
+use crate::engine::{read_file_at, read_slice_at, FileWalStore, UnlockedWal, WalStore};
 use lab_primitives::{
     board::{
-        board_record_hash, decode_hex_bytes_bounded, digest_to_halves, halves_to_digest,
-        parse_strict_json, parse_wire_request_header, to_canonical_json, AgentExitObs,
+        board_record_hash, decode_canonical_call, decode_hex_bytes_bounded, digest_to_halves,
+        halves_to_digest, parse_strict_json, parse_wire_request_header, to_canonical_json, AgentExitObs,
         AgentExitStatus, BlobRef, BoardBindings, BoardErrorCode, BoardOpenConfig, BoardWalEvent,
         BoardWireReply, BoardWireRequest, CallResultRecord, CompiledBoardSpec, FileObjectStore,
         FrameRecord, ObjectStore, ReadEntryJson, ReplayOpenConfig, ReplaySourcePub, TrustDomain,
         BOARD_GENESIS_PREV_HASH, MAX_BOARD_HEADER_BYTES, MAX_BOARD_WAL_BYTES,
         MAX_BOARD_WAL_RECORD_BYTES, MAX_REPLAY_SOURCE_PUBS, READ_WAL_POOL_BYTES,
     },
-    hash::{decode_hex_32, encode_hex},
+    hash::{decode_hex_32, encode_hex, hex_encodes, sha256, Sha256},
     io::{create_new_nofollow, fsync_dir, invalid_data_error, io_error, open_regular_nofollow},
 };
 use rules::board::{
@@ -35,7 +38,6 @@ use rules::board::{
     MAX_BOARD_REQUESTS_PER_MEMBER, MAX_BODY_BYTES,
 };
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
@@ -120,21 +122,36 @@ pub struct BoardVerifySummary {
     pub ready_members: Vec<String>,
 }
 
+/// Read size of the streaming fold: room for an unfinished record and one more of any legal size.
+const FOLD_BUFFER_BYTES: usize = 2 * MAX_BOARD_WAL_RECORD_BYTES;
+
 struct ReplayedBoard {
     trust: TrustDomain,
     config: BoardOpenConfig,
     bindings: BoardBindings,
     spec: CompiledBoardSpec,
     core: BoardCore,
+    /// For every committed publication in `core`, its `(from_name, channel_name)` labels.
+    pub_labels: Vec<(String, String)>,
+    close_reason: Option<CloseReason>,
+    /// Cumulative WAL bytes consumed by each member's committed `read`/`get` calls.
+    member_read_wal_bytes: Vec<u64>,
+}
+
+/// The state after a prefix of whole WAL records, which can be carried on from there.
+pub struct BoardFold {
+    board: Option<ReplayedBoard>,
     next_seq: u64,
     last_hash: [u8; 32],
     good_offset: u64,
-    truncated_tail: Vec<u8>,
-    close_reason: Option<CloseReason>,
-    /// For every committed publication in `core`, its `(from_name, channel_name)` labels.
-    pub_labels: Vec<(String, String)>,
-    /// Cumulative WAL bytes consumed by each member's committed `read`/`get` calls.
-    member_read_wal_bytes: Vec<u64>,
+    /// The exact bytes of the last record folded. It holds the hash of the chain up to here, so no
+    /// other history can have these bytes at this place. (Damage to older bytes since they were
+    /// folded is not looked for: the next process to open the board, or `verify`, finds it.)
+    last_line: Vec<u8>,
+    /// Objects already checked against their digest and size: each is read once per fold.
+    verified_objects: BTreeSet<([u8; 32], u64)>,
+    /// SHA-256 of all bytes folded, kept only if the caller needs the root of a closed board.
+    raw_hash: Option<Sha256>,
 }
 
 /// Number of base-10 digits in `n` (1..=20 for `u64`).
@@ -179,31 +196,53 @@ fn encode_board_wal_line(seq: u64, prev: &[u8; 32], ev: &BoardWalEvent) -> io::R
     Ok((line, hash))
 }
 
-fn sorted_write_channels(spec: &CompiledBoardSpec, member_idx: usize) -> Vec<String> {
-    let mut out: Vec<String> = spec
+fn sorted_write_channels(spec: &CompiledBoardSpec, member_idx: usize) -> Vec<&str> {
+    let mut out: Vec<&str> = spec
         .channels
         .iter()
         .enumerate()
         .filter(|(_, ch)| ch.from == member_idx)
-        .map(|(i, _)| spec.channel_names[i].clone())
+        .map(|(i, _)| spec.channel_names[i].as_str())
         .collect();
     out.sort();
     out
 }
 
+/// A reply as it goes on the wire: the header line and, for `get`, which object follows it.
+struct EncodedReply {
+    header: Vec<u8>,
+    body: Option<BlobRef>,
+}
+
+impl EncodedReply {
+    fn new(reply: &BoardWireReply, body: Option<BlobRef>) -> io::Result<Self> {
+        Ok(Self {
+            header: reply.encode_header()?,
+            body,
+        })
+    }
+
+    fn record(&self) -> FrameRecord {
+        FrameRecord {
+            header_hex: encode_hex(&self.header),
+            body: self.body,
+        }
+    }
+}
+
 /// Evaluates a wire frame against `core` (mutating `core` directly — caller MUST pass a clone
 /// during live commit so WAL-before-Core is preserved, or pass the replay core during replay).
-fn eval_call_on_core<O: ObjectStore>(
+/// `body` names the request body, whose bytes the caller has hashed or checked against the CAS.
+fn eval_call_on_core(
     core: &mut BoardCore,
     spec: &CompiledBoardSpec,
     pub_labels: &mut Vec<(String, String)>,
-    objects: &O,
     attempt: u64,
     member_idx: usize,
     raw_header: &[u8],
-    raw_body: &[u8],
+    body: Option<BlobRef>,
     disconnected: bool,
-) -> io::Result<(CallResultRecord, Option<BoardWireReply>, Option<BlobRef>)> {
+) -> io::Result<(CallResultRecord, Option<EncodedReply>)> {
     if !core.can_admit_call(attempt, member_idx) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -211,16 +250,18 @@ fn eval_call_on_core<O: ObjectStore>(
         ));
     }
 
-    let make_refusal = |core: &mut BoardCore, code: BoardErrorCode| -> io::Result<(CallResultRecord, Option<BoardWireReply>, Option<BlobRef>)> {
+    let refused = |code: BoardErrorCode| -> io::Result<(CallResultRecord, Option<EncodedReply>)> {
+        let reply = EncodedReply::new(&BoardWireReply::Error(code), None)?;
+        Ok((CallResultRecord::Refused { error: code }, Some(reply)))
+    };
+    let make_refusal = |core: &mut BoardCore, code: BoardErrorCode| {
         if !core.call_invalid(attempt, member_idx) {
             return Err(io_error("call_invalid rejected unexpectedly"));
         }
-        let reply = if disconnected {
-            None
-        } else {
-            Some(BoardWireReply::Error(code))
-        };
-        Ok((CallResultRecord::Refused { error: code }, reply, None))
+        if disconnected {
+            return Ok((CallResultRecord::Refused { error: code }, None));
+        }
+        refused(code)
     };
 
     if disconnected {
@@ -232,7 +273,7 @@ fn eval_call_on_core<O: ObjectStore>(
         Err(code) => return make_refusal(core, code),
     };
 
-    if raw_body.len() as u64 != parsed.expected_body_bytes() {
+    if body.map_or(0, |b| b.bytes) != parsed.expected_body_bytes() {
         return make_refusal(core, BoardErrorCode::Invalid);
     }
 
@@ -242,14 +283,7 @@ fn eval_call_on_core<O: ObjectStore>(
                 .call_read(attempt, member_idx, after)
                 .ok_or_else(|| io_error("call_read rejected"))?;
             match res {
-                ReadResult::Err(err) => {
-                    let code: BoardErrorCode = err.into();
-                    Ok((
-                        CallResultRecord::Refused { error: code },
-                        Some(BoardWireReply::Error(code)),
-                        None,
-                    ))
-                }
+                ReadResult::Err(err) => refused(err.into()),
                 ReadResult::Ok {
                     turn,
                     entries,
@@ -261,11 +295,11 @@ fn eval_call_on_core<O: ObjectStore>(
                         let (from_name, chan_name) = match core.mode() {
                             BoardMode::KvmReplay => {
                                 let meta = &spec.replay_pub_meta[e.channel];
-                                (meta.from.clone(), meta.channel.clone())
+                                (meta.from.as_str(), meta.channel.as_str())
                             }
                             BoardMode::KvmLive | BoardMode::LocalCooperative => (
-                                spec.member_names[e.from].clone(),
-                                spec.channel_names[e.channel].clone(),
+                                spec.member_names[e.from].as_str(),
+                                spec.channel_names[e.channel].as_str(),
                             ),
                         };
                         json_entries.push(ReadEntryJson {
@@ -273,7 +307,7 @@ fn eval_call_on_core<O: ObjectStore>(
                             from: from_name,
                             channel: chan_name,
                             bytes: e.body_bytes,
-                            sha256: encode_hex(&halves_to_digest(e.body_hash)),
+                            sha256: halves_to_digest(e.body_hash),
                         });
                     }
                     let count = json_entries.len() as u64;
@@ -282,16 +316,10 @@ fn eval_call_on_core<O: ObjectStore>(
                         write,
                         entries: json_entries,
                     };
-                    if reply.encode_parts().is_err() {
-                        return Ok((
-                            CallResultRecord::Refused {
-                                error: BoardErrorCode::TooLarge,
-                            },
-                            Some(BoardWireReply::Error(BoardErrorCode::TooLarge)),
-                            None,
-                        ));
+                    match EncodedReply::new(&reply, None) {
+                        Ok(reply) => Ok((CallResultRecord::Read { after, count }, Some(reply))),
+                        Err(_) => refused(BoardErrorCode::TooLarge),
                     }
-                    Ok((CallResultRecord::Read { after, count }, Some(reply), None))
                 }
             }
         }
@@ -300,32 +328,17 @@ fn eval_call_on_core<O: ObjectStore>(
                 .call_get(attempt, member_idx, i)
                 .ok_or_else(|| io_error("call_get rejected"))?;
             match res {
-                GetResult::Err(err) => {
-                    let code: BoardErrorCode = err.into();
-                    Ok((
-                        CallResultRecord::Refused { error: code },
-                        Some(BoardWireReply::Error(code)),
-                        None,
-                    ))
-                }
+                GetResult::Err(err) => refused(err.into()),
                 GetResult::Found { entry, .. } => {
-                    let digest = halves_to_digest(entry.body_hash);
-                    let body = objects.get(&digest, entry.body_bytes)?;
-                    let blob_ref = Some(BlobRef {
-                        sha256: digest,
+                    let blob = BlobRef {
+                        sha256: halves_to_digest(entry.body_hash),
                         bytes: entry.body_bytes,
-                    });
-                    let reply = BoardWireReply::Get { body };
-                    if reply.encode_parts().is_err() {
-                        return Ok((
-                            CallResultRecord::Refused {
-                                error: BoardErrorCode::TooLarge,
-                            },
-                            Some(BoardWireReply::Error(BoardErrorCode::TooLarge)),
-                            None,
-                        ));
+                    };
+                    let reply = BoardWireReply::Get { body_bytes: blob.bytes };
+                    match EncodedReply::new(&reply, Some(blob)) {
+                        Ok(reply) => Ok((CallResultRecord::Get { local_index: i }, Some(reply))),
+                        Err(_) => refused(BoardErrorCode::TooLarge),
                     }
-                    Ok((CallResultRecord::Get { local_index: i }, Some(reply), blob_ref))
                 }
             }
         }
@@ -335,8 +348,9 @@ fn eval_call_on_core<O: ObjectStore>(
             turn,
             bytes,
         } => {
-            let body_digest: [u8; 32] = Sha256::digest(raw_body).into();
-            let halves = digest_to_halves(&body_digest);
+            // The length check above matched a declared size of at least 1.
+            let body = body.ok_or_else(|| io_error("post reached the core without a body"))?;
+            let halves = digest_to_halves(&body.sha256);
             let chan_idx = spec
                 .channel_to_idx
                 .get(&channel)
@@ -349,32 +363,21 @@ fn eval_call_on_core<O: ObjectStore>(
                 PostResult::Fresh { key, .. } => {
                     let from_name = spec.member_names[member_idx].clone();
                     pub_labels.push((from_name, channel.clone()));
-                    Ok((
-                        CallResultRecord::Fresh { channel, key },
-                        Some(BoardWireReply::Post { key }),
-                        None,
-                    ))
+                    let reply = EncodedReply::new(&BoardWireReply::Post { key }, None)?;
+                    Ok((CallResultRecord::Fresh { channel, key }, Some(reply)))
                 }
-                PostResult::Retry { key, .. } => Ok((
-                    CallResultRecord::Retry { channel, key },
-                    Some(BoardWireReply::Post { key }),
-                    None,
-                )),
-                PostResult::Err(err) => {
-                    let code: BoardErrorCode = err.into();
-                    Ok((
-                        CallResultRecord::Refused { error: code },
-                        Some(BoardWireReply::Error(code)),
-                        None,
-                    ))
+                PostResult::Retry { key, .. } => {
+                    let reply = EncodedReply::new(&BoardWireReply::Post { key }, None)?;
+                    Ok((CallResultRecord::Retry { channel, key }, Some(reply)))
                 }
+                PostResult::Err(err) => refused(err.into()),
             }
         }
     }
 }
 
 fn persist_quarantine_tail(dir: &Path, good_offset: u64, tail: &[u8]) -> io::Result<PathBuf> {
-    let tail_hash: [u8; 32] = Sha256::digest(tail).into();
+    let tail_hash: [u8; 32] = sha256(tail);
     let short = encode_hex(&tail_hash[..6]);
     let target = dir.join(format!("quarantine-{good_offset}-{short}.wal"));
     if target.symlink_metadata().is_ok() {
@@ -427,116 +430,137 @@ fn persist_quarantine_tail(dir: &Path, good_offset: u64, tail: &[u8]) -> io::Res
     }
 }
 
-fn replay_board_raw<O: ObjectStore>(raw: &[u8], objects: &O) -> io::Result<Option<ReplayedBoard>> {
-    if raw.len() as u64 > MAX_BOARD_WAL_BYTES {
-        return Err(invalid_data_error(format!(
-            "board WAL exceeds aggregate size ceiling ({} > {MAX_BOARD_WAL_BYTES})",
-            raw.len()
-        )));
-    }
-    let mut good_offset: u64 = 0;
-    let mut truncated_tail: Vec<u8> = Vec::new();
-    let mut expected_seq: u64 = 0;
-    let mut expected_prev = BOARD_GENESIS_PREV_HASH;
-
-    let mut state: Option<(
-        TrustDomain,
-        BoardOpenConfig,
-        BoardBindings,
-        CompiledBoardSpec,
-        BoardCore,
-        Vec<(String, String)>,
-        Option<CloseReason>,
-        Vec<u64>,
-    )> = None;
-
-    for chunk in raw.split_inclusive(|&b| b == b'\n') {
-        if !chunk.ends_with(b"\n") {
-            if chunk.len() > MAX_BOARD_WAL_RECORD_BYTES {
-                return Err(invalid_data_error(
-                    "board WAL trailing fragment exceeds record bound",
-                ));
-            }
-            truncated_tail = chunk.to_vec();
-            break;
+impl Default for BoardFold {
+    fn default() -> Self {
+        Self {
+            board: None,
+            next_seq: 0,
+            last_hash: BOARD_GENESIS_PREV_HASH,
+            good_offset: 0,
+            last_line: Vec::new(),
+            verified_objects: BTreeSet::new(),
+            raw_hash: None,
         }
+    }
+}
+
+impl BoardFold {
+    /// Folds every whole record between the current offset and `end`, holding at most
+    /// `FOLD_BUFFER_BYTES` of the WAL at a time, and returns the bytes of an unfinished last record.
+    /// After an error the fold is empty again: a half-applied record can never be carried on from.
+    fn advance<O: ObjectStore>(
+        &mut self,
+        end: u64,
+        read_at: impl Fn(u64, &mut [u8]) -> io::Result<usize>,
+        objects: &O,
+    ) -> io::Result<Vec<u8>> {
+        let res = self.advance_inner(end, read_at, objects);
+        if res.is_err() {
+            *self = Self::default();
+        }
+        res
+    }
+
+    fn advance_inner<O: ObjectStore>(
+        &mut self,
+        end: u64,
+        read_at: impl Fn(u64, &mut [u8]) -> io::Result<usize>,
+        objects: &O,
+    ) -> io::Result<Vec<u8>> {
+        if end > MAX_BOARD_WAL_BYTES {
+            return Err(invalid_data_error(format!(
+                "board WAL exceeds aggregate size ceiling ({end} > {MAX_BOARD_WAL_BYTES})"
+            )));
+        }
+        let left = end.saturating_sub(self.good_offset);
+        let mut buf = vec![0u8; left.min(FOLD_BUFFER_BYTES as u64) as usize];
+        // `buf[..held]` holds the WAL from `good_offset` on.
+        let mut held = 0usize;
+        loop {
+            let left = end.saturating_sub(self.good_offset + held as u64);
+            let want = left.min((buf.len() - held) as u64) as usize;
+            let got = read_at(self.good_offset + held as u64, &mut buf[held..held + want])?;
+            held += got;
+            let mut used = 0usize;
+            let mut last = 0..0;
+            while let Some(len) = line_len(&buf[used..held]) {
+                last = used..used + len;
+                self.fold_line(&buf[last.clone()], objects)?;
+                used = last.end;
+            }
+            if !last.is_empty() {
+                self.last_line.clear();
+                self.last_line.extend_from_slice(&buf[last]);
+            }
+            buf.copy_within(used..held, 0);
+            held -= used;
+            if held > MAX_BOARD_WAL_RECORD_BYTES {
+                return Err(invalid_data_error(format!(
+                    "board WAL record or trailing fragment at seq {} exceeds record bound",
+                    self.next_seq
+                )));
+            }
+            if got == 0 {
+                buf.truncate(held);
+                return Ok(buf);
+            }
+        }
+    }
+
+    /// Reads ahead without the lock. A failure is not a finding, because a writer may be at work.
+    fn head_start<O: ObjectStore>(&mut self, wal: &UnlockedWal, objects: &O) {
+        if let Ok(end) = wal.byte_len() {
+            let _ = self.advance(end, |off, buf| wal.read_at(off, buf), objects);
+        }
+    }
+
+    /// With the WAL locked: folds what the head start has not seen, or everything if the WAL does
+    /// not begin with what it saw. Returns the bytes of an unfinished last record.
+    fn catch_up<S: WalStore, O: ObjectStore>(
+        &mut self,
+        store: &S,
+        objects: &O,
+    ) -> io::Result<Vec<u8>> {
+        if !self.is_prefix_of(store)? {
+            *self = Self::default();
+        }
+        self.advance(store.byte_len()?, |off, buf| store.read_at(off, buf), objects)
+    }
+
+    fn is_prefix_of<S: WalStore>(&self, store: &S) -> io::Result<bool> {
+        let mut there = vec![0u8; self.last_line.len()];
+        let start = self.good_offset - self.last_line.len() as u64;
+        let got = store.read_at(start, &mut there)?;
+        Ok(got == there.len() && there == self.last_line)
+    }
+
+    /// Checks one whole record against everything before it and applies it.
+    fn fold_line<O: ObjectStore>(&mut self, chunk: &[u8], objects: &O) -> io::Result<()> {
+        let seq = self.next_seq;
         if chunk.len() > MAX_BOARD_WAL_RECORD_BYTES {
             return Err(invalid_data_error(format!(
-                "board WAL line seq {expected_seq} exceeds record bound"
+                "board WAL line seq {seq} exceeds record bound"
             )));
         }
-        let line = std::str::from_utf8(chunk).map_err(|e| {
-            invalid_data_error(format!(
-                "board WAL line seq {expected_seq} invalid UTF-8: {e}"
-            ))
-        })?;
-        let line_no_lf = &line[..line.len() - 1];
-        let env_val = parse_strict_json(line_no_lf).map_err(|e| {
-            invalid_data_error(format!(
-                "board WAL line seq {expected_seq} invalid strict JSON: {e}"
-            ))
-        })?;
-        let env_obj = env_val.as_object().ok_or_else(|| {
-            invalid_data_error(format!("board WAL line seq {expected_seq} not an object"))
-        })?;
-        if env_obj.len() != 4 {
-            return Err(invalid_data_error(format!(
-                "board WAL line seq {expected_seq} must have exact keys seq, prev, ev, hash"
-            )));
-        }
-
-        let seq = env_obj
-            .get("seq")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| invalid_data_error(format!("board WAL seq {expected_seq} missing seq")))?;
-        if seq != expected_seq {
-            return Err(invalid_data_error(format!(
-                "board WAL seq mismatch: expected {expected_seq}, got {seq}"
-            )));
-        }
-        let prev_str = env_obj
-            .get("prev")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} missing prev")))?;
-        let prev_bytes = decode_hex_32(prev_str)
-            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} malformed prev")))?;
-        if prev_bytes != expected_prev {
-            return Err(invalid_data_error(format!(
-                "board WAL prev hash mismatch at seq {seq}"
-            )));
-        }
-        let hash_str = env_obj
-            .get("hash")
-            .and_then(Value::as_str)
-            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} missing hash")))?;
-        let hash_bytes = decode_hex_32(hash_str)
-            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} malformed hash")))?;
-        let ev_val = env_obj
-            .get("ev")
-            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} missing ev")))?;
-        let canonical_ev = to_canonical_json(ev_val)?;
-        let computed = board_record_hash(seq, &expected_prev, &canonical_ev);
-        if hash_bytes != computed {
-            return Err(invalid_data_error(format!(
-                "board WAL hash mismatch at seq {seq}"
-            )));
-        }
-        let canonical_line = to_canonical_json(&env_val)?;
-        if line_no_lf != canonical_line {
-            return Err(invalid_data_error(format!(
-                "board WAL seq {seq} is not in canonical JSON form"
-            )));
-        }
-
-        let ev = BoardWalEvent::from_value(ev_val)?;
+        let (computed, ev) = match decode_canonical_call(chunk) {
+            Some(rec) => {
+                let computed = self.check_chain(rec.seq, &rec.prev, &rec.hash, rec.ev)?;
+                (computed, rec.event)
+            }
+            None => self.decode_strict(chunk)?,
+        };
         // Verify every referenced CAS object exists and matches its exact digest & size!
         for blob in ev.referenced_blobs() {
+            if self.verified_objects.contains(&(blob.sha256, blob.bytes)) {
+                continue;
+            }
             objects.verify(&blob.sha256, blob.bytes).map_err(|e| {
                 invalid_data_error(format!(
                     "unrooted_evidence: missing or corrupt CAS object {} at seq {seq}: {e}",
                     encode_hex(&blob.sha256)
                 ))
             })?;
+            self.verified_objects.insert((blob.sha256, blob.bytes));
         }
 
         match ev {
@@ -546,7 +570,7 @@ fn replay_board_raw<O: ObjectStore>(raw: &[u8], objects: &O) -> io::Result<Optio
                 config,
                 bindings,
             } => {
-                if seq != 0 || state.is_some() {
+                if seq != 0 || self.board.is_some() {
                     return Err(invalid_data_error("board WAL Open may only appear at seq 0"));
                 }
                 let spec = config.compile(trust)?;
@@ -579,19 +603,27 @@ fn replay_board_raw<O: ObjectStore>(raw: &[u8], objects: &O) -> io::Result<Optio
                     .map(|p| (p.from.clone(), p.channel.clone()))
                     .collect();
                 let member_read_wal_bytes = vec![0u64; spec.members.len()];
-                state = Some((
+                self.board = Some(ReplayedBoard {
                     trust,
                     config,
                     bindings,
                     spec,
                     core,
                     pub_labels,
-                    None,
+                    close_reason: None,
                     member_read_wal_bytes,
-                ));
+                });
             }
             other => {
-                let (_, _, _, spec, core, pub_labels, close_reason, member_read_wal_bytes) = state
+                let ReplayedBoard {
+                    spec,
+                    core,
+                    pub_labels,
+                    close_reason,
+                    member_read_wal_bytes,
+                    ..
+                } = self
+                    .board
                     .as_mut()
                     .ok_or_else(|| invalid_data_error("board WAL missing Open at seq 0"))?;
                 let attempt = core.attempt();
@@ -685,27 +717,20 @@ fn replay_board_raw<O: ObjectStore>(raw: &[u8], objects: &O) -> io::Result<Optio
                                         "bad or oversized Call header_hex at seq {seq}"
                                     ))
                                 })?;
-                        let raw_body = match request.body {
-                            None => Vec::new(),
-                            Some(b) => {
-                                if b.bytes > MAX_BODY_BYTES {
-                                    return Err(invalid_data_error(format!(
-                                        "Call request body exceeds max body ceiling at seq {seq}"
-                                    )));
-                                }
-                                objects.get(&b.sha256, b.bytes)?
-                            }
-                        };
+                        if request.body.is_some_and(|b| b.bytes > MAX_BODY_BYTES) {
+                            return Err(invalid_data_error(format!(
+                                "Call request body exceeds max body ceiling at seq {seq}"
+                            )));
+                        }
                         let disconnected = reply.is_none();
-                        let (got_result, got_reply, got_reply_blob) = eval_call_on_core(
+                        let (got_result, got_reply) = eval_call_on_core(
                             core,
                             spec,
                             pub_labels,
-                            objects,
                             attempt,
                             m_idx,
                             &raw_header,
-                            &raw_body,
+                            request.body,
                             disconnected,
                         )?;
                         if got_result != result {
@@ -731,19 +756,9 @@ fn replay_board_raw<O: ObjectStore>(raw: &[u8], objects: &O) -> io::Result<Optio
                         match (reply, got_reply) {
                             (None, None) => {}
                             (Some(rec_rep), Some(derived_rep)) => {
-                                let (hdr, body) = derived_rep.encode_parts()?;
-                                let expected_rec = FrameRecord {
-                                    header_hex: encode_hex(&hdr),
-                                    body: if body.is_empty() {
-                                        None
-                                    } else {
-                                        Some(got_reply_blob.unwrap_or_else(|| BlobRef {
-                                            sha256: Sha256::digest(&body).into(),
-                                            bytes: body.len() as u64,
-                                        }))
-                                    },
-                                };
-                                if rec_rep != expected_rec {
+                                if rec_rep.body != derived_rep.body
+                                    || !hex_encodes(&rec_rep.header_hex, &derived_rep.header)
+                                {
                                     return Err(invalid_data_error(format!(
                                         "Call replay reply mismatch at seq {seq}"
                                     )));
@@ -808,51 +823,136 @@ fn replay_board_raw<O: ObjectStore>(raw: &[u8], objects: &O) -> io::Result<Optio
             }
         }
 
-        good_offset += chunk.len() as u64;
-        expected_seq += 1;
-        expected_prev = computed;
+        if let Some(raw_hash) = &mut self.raw_hash {
+            raw_hash.update(chunk);
+        }
+        self.good_offset += chunk.len() as u64;
+        self.next_seq += 1;
+        self.last_hash = computed;
+        Ok(())
     }
 
-    match state {
-        Some((
-            trust,
-            config,
-            bindings,
-            spec,
-            core,
-            pub_labels,
-            close_reason,
-            member_read_wal_bytes,
-        )) => Ok(Some(ReplayedBoard {
-            trust,
-            config,
-            bindings,
-            spec,
-            core,
-            next_seq: expected_seq,
-            last_hash: expected_prev,
-            good_offset,
-            truncated_tail,
-            close_reason,
-            pub_labels,
-            member_read_wal_bytes,
-        })),
-        None => Ok(None),
+    fn check_chain(
+        &self,
+        seq: u64,
+        prev: &[u8; 32],
+        hash: &[u8; 32],
+        canonical_ev: &str,
+    ) -> io::Result<[u8; 32]> {
+        if seq != self.next_seq {
+            return Err(invalid_data_error(format!(
+                "board WAL seq mismatch: expected {}, got {seq}",
+                self.next_seq
+            )));
+        }
+        if *prev != self.last_hash {
+            return Err(invalid_data_error(format!(
+                "board WAL prev hash mismatch at seq {seq}"
+            )));
+        }
+        let computed = board_record_hash(seq, &self.last_hash, canonical_ev);
+        if *hash != computed {
+            return Err(invalid_data_error(format!(
+                "board WAL hash mismatch at seq {seq}"
+            )));
+        }
+        Ok(computed)
+    }
+
+    /// The reference decoder, for every record that `decode_canonical_call` does not take: parses
+    /// strict JSON, then requires the line to be exactly the canonical form of what was parsed.
+    fn decode_strict(&self, chunk: &[u8]) -> io::Result<([u8; 32], BoardWalEvent)> {
+        let expected_seq = self.next_seq;
+        let line = std::str::from_utf8(chunk).map_err(|e| {
+            invalid_data_error(format!(
+                "board WAL line seq {expected_seq} invalid UTF-8: {e}"
+            ))
+        })?;
+        let line_no_lf = &line[..line.len() - 1];
+        let env_val = parse_strict_json(line_no_lf).map_err(|e| {
+            invalid_data_error(format!(
+                "board WAL line seq {expected_seq} invalid strict JSON: {e}"
+            ))
+        })?;
+        let env_obj = env_val.as_object().ok_or_else(|| {
+            invalid_data_error(format!("board WAL line seq {expected_seq} not an object"))
+        })?;
+        if env_obj.len() != 4 {
+            return Err(invalid_data_error(format!(
+                "board WAL line seq {expected_seq} must have exact keys seq, prev, ev, hash"
+            )));
+        }
+
+        let seq = env_obj
+            .get("seq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| invalid_data_error(format!("board WAL seq {expected_seq} missing seq")))?;
+        let prev_str = env_obj
+            .get("prev")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} missing prev")))?;
+        let prev_bytes = decode_hex_32(prev_str)
+            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} malformed prev")))?;
+        let hash_str = env_obj
+            .get("hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} missing hash")))?;
+        let hash_bytes = decode_hex_32(hash_str)
+            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} malformed hash")))?;
+        let ev_val = env_obj
+            .get("ev")
+            .ok_or_else(|| invalid_data_error(format!("board WAL seq {seq} missing ev")))?;
+        let canonical_ev = to_canonical_json(ev_val)?;
+        let computed = self.check_chain(seq, &prev_bytes, &hash_bytes, &canonical_ev)?;
+        let canonical_line = to_canonical_json(&env_val)?;
+        if line_no_lf != canonical_line {
+            return Err(invalid_data_error(format!(
+                "board WAL seq {seq} is not in canonical JSON form"
+            )));
+        }
+
+        Ok((computed, BoardWalEvent::from_value(ev_val)?))
     }
 }
 
-/// Peeks at seq 0 (`Open`) mode directly from raw WAL bytes without opening or creating `objects/`.
-fn peek_open_mode(raw: &[u8]) -> io::Result<BoardMode> {
-    let Some(first_chunk) = raw.split_inclusive(|&b| b == b'\n').next() else {
-        return Err(invalid_data_error(
-            "board WAL contains no complete records (missing Open)",
-        ));
-    };
-    if !first_chunk.ends_with(b"\n") {
-        return Err(invalid_data_error(
-            "board WAL contains no complete records (missing Open)",
-        ));
+/// Length of the first line of `bytes`, with its `\n`, if there is a whole one.
+fn line_len(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
     }
+    // SAFETY: `memchr` reads at most `bytes.len()` bytes from a non-empty valid slice, and the
+    // pointer it returns is null or points into that slice.
+    let at = unsafe { libc::memchr(bytes.as_ptr().cast(), i32::from(b'\n'), bytes.len()) };
+    (!at.is_null()).then(|| at as usize - bytes.as_ptr() as usize + 1)
+}
+
+fn no_complete_records() -> io::Error {
+    invalid_data_error("board WAL contains no complete records (missing Open)")
+}
+
+/// Reads seq 0 (`Open`) mode directly via `read_at` without opening or creating `objects/`.
+fn peek_open_mode_at(
+    read_at: impl Fn(u64, &mut [u8]) -> io::Result<usize>,
+) -> io::Result<BoardMode> {
+    let mut raw = Vec::new();
+    // Any real `Open` fits the first size; the second is the most a record may have.
+    for size in [16 * 1024, MAX_BOARD_WAL_RECORD_BYTES + 1] {
+        raw.resize(size, 0);
+        let got = read_at(0, &mut raw)?;
+        raw.truncate(got);
+        if got < size || line_len(&raw).is_some() {
+            break;
+        }
+    }
+    let Some(len) = line_len(&raw) else {
+        if raw.len() > MAX_BOARD_WAL_RECORD_BYTES {
+            return Err(invalid_data_error(
+                "board WAL line seq 0 exceeds record bound",
+            ));
+        }
+        return Err(no_complete_records());
+    };
+    let first_chunk = &raw[..len];
     if first_chunk.len() > MAX_BOARD_WAL_RECORD_BYTES {
         return Err(invalid_data_error(
             "board WAL line seq 0 exceeds record bound",
@@ -868,6 +968,33 @@ fn peek_open_mode(raw: &[u8]) -> io::Result<BoardMode> {
     match BoardWalEvent::from_value(ev_val)? {
         BoardWalEvent::Open { config, .. } => Ok(config.mode),
         _ => Err(invalid_data_error("board WAL seq 0 is not Open")),
+    }
+}
+
+/// Reads seq 0 (`Open`) mode directly from the WAL without opening or creating `objects/`.
+fn peek_open_mode<S: WalStore>(store: &S) -> io::Result<BoardMode> {
+    peek_open_mode_at(|off, buf| store.read_at(off, buf))
+}
+
+/// Runs a speculative unlocked `head_start` only after verifying seq 0 matches `expected_mode`
+/// (or reusing an already-validated fold), so `open_objects` is NEVER called on a wrong-mode dir.
+fn prelock_head_start<O: ObjectStore>(
+    fold: &mut BoardFold,
+    wal: &UnlockedWal,
+    expected_mode: Option<BoardMode>,
+    open_objects: impl FnOnce() -> io::Result<O>,
+) {
+    let already_ok = match expected_mode {
+        None => true,
+        Some(want) => {
+            fold.board.as_ref().is_some_and(|b| b.config.mode == want)
+                || peek_open_mode_at(|off, buf| wal.read_at(off, buf)).ok() == Some(want)
+        }
+    };
+    if already_ok {
+        if let Ok(objects) = open_objects() {
+            fold.head_start(wal, &objects);
+        }
     }
 }
 
@@ -967,12 +1094,18 @@ impl BoardWal<FileWalStore, FileObjectStore> {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(invalid_data_error("board path is not a real directory"));
         }
-        let wal_path = board_dir.join("board.wal");
-        let store = FileWalStore::open_existing(&wal_path)?;
+        let wal = UnlockedWal::open(&board_dir.join("board.wal"))?;
+        let objects_dir = board_dir.join("objects");
+        // Fold what is there before waiting for the lock, so that peers do this work side by side —
+        // but never open or read `objects/` unless seq 0 matches `expected_mode`.
+        let mut fold = BoardFold::default();
+        prelock_head_start(&mut fold, &wal, expected_mode, || {
+            FileObjectStore::open_readonly(&objects_dir)
+        });
+        let store = wal.lock()?;
         // Enforce trust/mode gate BEFORE opening or touching `objects/` (never creates `objects/`!).
         if let Some(want) = expected_mode {
-            let raw = store.read_bounded(MAX_BOARD_WAL_BYTES)?;
-            let actual_mode = peek_open_mode(&raw)?;
+            let actual_mode = peek_open_mode(&store)?;
             if actual_mode != want {
                 return Err(invalid_data_error(format!(
                     "trust_mismatch: board mode is {:?}, expected {:?}",
@@ -980,12 +1113,13 @@ impl BoardWal<FileWalStore, FileObjectStore> {
                 )));
             }
         }
-        let objects = FileObjectStore::open_existing(&board_dir.join("objects"))?;
-        Self::open_with_stores_expected_mode(
+        let objects = FileObjectStore::open_existing(&objects_dir)?;
+        Self::open_with_fold(
             store,
             objects,
             Some(board_dir.to_path_buf()),
             expected_mode,
+            fold,
         )
     }
 }
@@ -1099,19 +1233,19 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         objects: O,
         quarantine_dir: Option<PathBuf>,
     ) -> io::Result<Self> {
-        Self::open_with_stores_expected_mode(store, objects, quarantine_dir, None)
+        Self::open_with_fold(store, objects, quarantine_dir, None, BoardFold::default())
     }
 
-    pub fn open_with_stores_expected_mode(
+    /// `store` is locked. `fold` is a head start or empty.
+    fn open_with_fold(
         mut store: S,
         objects: O,
         quarantine_dir: Option<PathBuf>,
         expected_mode: Option<BoardMode>,
+        mut fold: BoardFold,
     ) -> io::Result<Self> {
-        let raw = store.read_bounded(MAX_BOARD_WAL_BYTES)?;
-        let out = replay_board_raw(&raw, &objects)?.ok_or_else(|| {
-            invalid_data_error("board WAL contains no complete records (missing Open)")
-        })?;
+        let truncated_tail = fold.catch_up(&store, &objects)?;
+        let out = fold.board.ok_or_else(no_complete_records)?;
         // Enforce trust/mode gate BEFORE any quarantine, truncation, or sync!
         if let Some(want) = expected_mode {
             if out.config.mode != want {
@@ -1121,7 +1255,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
                 )));
             }
         }
-        let truncated_tail_bytes = out.truncated_tail.len() as u64;
+        let truncated_tail_bytes = truncated_tail.len() as u64;
         if truncated_tail_bytes > 0 {
             if out.core.is_closed() {
                 return Err(invalid_data_error(
@@ -1130,9 +1264,9 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             }
             if let Some(dir) = &quarantine_dir {
                 // Propagate quarantine failure WITHOUT truncating or discarding bytes!
-                persist_quarantine_tail(dir, out.good_offset, &out.truncated_tail)?;
+                persist_quarantine_tail(dir, fold.good_offset, &truncated_tail)?;
             }
-            store.truncate_and_sync(out.good_offset)?;
+            store.truncate_and_sync(fold.good_offset)?;
         } else {
             // Re-sync clean prefix without gratuitous `set_len` (prevents spurious kqueue wakes).
             store.sync_only()?;
@@ -1148,9 +1282,9 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             core: out.core,
             pub_labels: out.pub_labels,
             member_read_wal_bytes: out.member_read_wal_bytes,
-            wal_len: out.good_offset,
-            next_seq: out.next_seq,
-            last_hash: out.last_hash,
+            wal_len: fold.good_offset,
+            next_seq: fold.next_seq,
+            last_hash: fold.last_hash,
             close_reason: out.close_reason,
             poisoned,
             quarantine_dir,
@@ -1335,13 +1469,13 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
     }
 
     fn non_wal_error_dispatch(code: BoardErrorCode) -> io::Result<CallDispatch> {
-        let (reply_header, reply_body) = BoardWireReply::Error(code).encode_parts()?;
+        let reply_header = BoardWireReply::Error(code).encode_header()?;
         Ok(CallDispatch {
             seq: 0,
             committed: false,
             result: CallResultRecord::Refused { error: code },
             reply_header,
-            reply_body,
+            reply_body: Vec::new(),
         })
     }
 
@@ -1367,10 +1501,10 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
                     for e in &entries {
                         json_entries.push(ReadEntryJson {
                             i: e.local_index,
-                            from: self.spec.member_names[e.from].clone(),
-                            channel: self.spec.channel_names[e.channel].clone(),
+                            from: &self.spec.member_names[e.from],
+                            channel: &self.spec.channel_names[e.channel],
                             bytes: e.body_bytes,
-                            sha256: encode_hex(&halves_to_digest(e.body_hash)),
+                            sha256: halves_to_digest(e.body_hash),
                         });
                     }
                     let count = json_entries.len() as u64;
@@ -1379,13 +1513,13 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
                         write,
                         entries: json_entries,
                     };
-                    match reply.encode_parts() {
-                        Ok((reply_header, reply_body)) => Ok(CallDispatch {
+                    match reply.encode_header() {
+                        Ok(reply_header) => Ok(CallDispatch {
                             seq: 0,
                             committed: false,
                             result: CallResultRecord::Read { after, count },
                             reply_header,
-                            reply_body,
+                            reply_body: Vec::new(),
                         }),
                         Err(_) => Self::non_wal_error_dispatch(BoardErrorCode::TooLarge),
                     }
@@ -1395,10 +1529,10 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
                 GetResult::Err(err) => Self::non_wal_error_dispatch(err.into()),
                 GetResult::Found { entry, .. } => {
                     let digest = halves_to_digest(entry.body_hash);
-                    let body = self.objects.get(&digest, entry.body_bytes)?;
-                    let reply = BoardWireReply::Get { body };
-                    match reply.encode_parts() {
-                        Ok((reply_header, reply_body)) => Ok(CallDispatch {
+                    let reply_body = self.objects.get(&digest, entry.body_bytes)?;
+                    let reply = BoardWireReply::Get { body_bytes: entry.body_bytes };
+                    match reply.encode_header() {
+                        Ok(reply_header) => Ok(CallDispatch {
                             seq: 0,
                             committed: false,
                             result: CallResultRecord::Get { local_index: i },
@@ -1468,51 +1602,30 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         // 1. Evaluate transition on a clone FIRST (never mutate live core before WAL sync!).
         let mut prospective = self.core.clone();
         let mut next_labels = self.pub_labels.clone();
-        let (result, reply_opt, existing_reply_blob) = eval_call_on_core(
+        let req_blob = (!raw_body.is_empty()).then(|| BlobRef {
+            sha256: sha256(raw_body),
+            bytes: raw_body.len() as u64,
+        });
+        let (result, reply) = eval_call_on_core(
             &mut prospective,
             &self.spec,
             &mut next_labels,
-            &self.objects,
             attempt,
             m_idx,
             raw_header,
-            raw_body,
+            req_blob,
             disconnected,
         )?;
-
-        // 2. Install & fsync any new request/reply CAS objects BEFORE WAL append.
-        let req_blob = if raw_body.is_empty() {
-            None
-        } else {
-            let h = self.objects.put(raw_body)?;
-            Some(BlobRef {
-                sha256: h,
-                bytes: raw_body.len() as u64,
-            })
-        };
-        let (reply_record, reply_header, reply_body) = match reply_opt {
-            None => (None, Vec::new(), Vec::new()),
-            Some(rep) => {
-                let (hdr, body) = rep.encode_parts()?;
-                let rep_blob = if body.is_empty() {
-                    None
-                } else if let Some(existing) = existing_reply_blob {
-                    Some(existing)
-                } else {
-                    let h = self.objects.put(&body)?;
-                    Some(BlobRef {
-                        sha256: h,
-                        bytes: body.len() as u64,
-                    })
-                };
-                let rec = FrameRecord {
-                    header_hex: encode_hex(&hdr),
-                    body: rep_blob,
-                };
-                (Some(rec), hdr, body)
-            }
+        // A `get` replies with an object that must still be there and intact.
+        let reply_body = match reply.as_ref().and_then(|r| r.body) {
+            Some(blob) => self.objects.get(&blob.sha256, blob.bytes)?,
+            None => Vec::new(),
         };
 
+        // 2. Install & fsync any new request CAS object BEFORE WAL append.
+        if !raw_body.is_empty() {
+            self.objects.put(raw_body)?;
+        }
         let n = match self.core.mode() {
             BoardMode::LocalCooperative => 0,
             BoardMode::KvmLive | BoardMode::KvmReplay => self.core.member_state(m_idx).active_turn,
@@ -1524,7 +1637,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
                 header_hex: encode_hex(raw_header),
                 body: req_blob,
             },
-            reply: reply_record,
+            reply: reply.as_ref().map(EncodedReply::record),
             result: result.clone(),
         };
 
@@ -1562,7 +1675,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             seq,
             committed: true,
             result,
-            reply_header,
+            reply_header: reply.map(|r| r.header).unwrap_or_default(),
             reply_body,
         })
     }
@@ -1604,8 +1717,17 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         if !self.core.is_closed() {
             return Ok(None);
         }
-        let raw = self.store.read_bounded(MAX_BOARD_WAL_BYTES)?;
-        Ok(Some(Sha256::digest(&raw).into()))
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; FOLD_BUFFER_BYTES];
+        let mut offset = 0u64;
+        loop {
+            let got = self.store.read_at(offset, &mut buf)?;
+            if got == 0 {
+                return Ok(Some(hasher.finalize()));
+            }
+            hasher.update(&buf[..got]);
+            offset += got as u64;
+        }
     }
 
     pub fn core(&self) -> &BoardCore {
@@ -1683,9 +1805,21 @@ pub fn verify_board_wal<O: ObjectStore>(
     raw: &[u8],
     objects: &O,
 ) -> io::Result<BoardVerifySummary> {
-    let out = replay_board_raw(raw, objects)?.ok_or_else(|| {
-        invalid_data_error("board WAL contains no complete records (missing Open)")
-    })?;
+    verify_stream(raw.len() as u64, |off, buf| read_slice_at(raw, off, buf), objects)
+}
+
+/// Verifies the first `len` bytes of a WAL from a single pass over them, always from seq 0.
+fn verify_stream<O: ObjectStore>(
+    len: u64,
+    read_at: impl Fn(u64, &mut [u8]) -> io::Result<usize>,
+    objects: &O,
+) -> io::Result<BoardVerifySummary> {
+    let mut fold = BoardFold {
+        raw_hash: Some(Sha256::new()),
+        ..BoardFold::default()
+    };
+    let truncated_tail_bytes = fold.advance(len, read_at, objects)?.len() as u64;
+    let out = fold.board.ok_or_else(no_complete_records)?;
     let ready_members: Vec<String> = out
         .spec
         .member_names
@@ -1694,11 +1828,10 @@ pub fn verify_board_wal<O: ObjectStore>(
         .filter(|(i, _)| out.core.is_member_ready(*i))
         .map(|(_, name)| name.clone())
         .collect();
-    let truncated_tail_bytes = out.truncated_tail.len() as u64;
     let (status, ok, root) = if truncated_tail_bytes > 0 {
         (BoardStatus::TornTail, false, None)
     } else if out.core.is_closed() {
-        (BoardStatus::Closed, true, Some(Sha256::digest(raw).into()))
+        (BoardStatus::Closed, true, fold.raw_hash.map(Sha256::finalize))
     } else {
         (BoardStatus::LiveOpen, true, None)
     };
@@ -1708,14 +1841,14 @@ pub fn verify_board_wal<O: ObjectStore>(
         trust: out.trust,
         mode: out.config.mode,
         attempt: out.core.attempt(),
-        events: out.next_seq,
+        events: fold.next_seq,
         truncated_tail_bytes,
-        last_hash: out.last_hash,
+        last_hash: fold.last_hash,
         closed: out.core.is_closed(),
         close_reason: out.close_reason,
         had_failure: out.core.had_failure(),
         root,
-        wal_bytes: out.good_offset,
+        wal_bytes: fold.good_offset,
         publications: out.core.pub_len(),
         members: out.spec.member_names,
         ready_members,
@@ -1737,11 +1870,8 @@ pub fn verify_board_dir(
             "board WAL exceeds size ceiling ({len} > {MAX_BOARD_WAL_BYTES})"
         )));
     }
-    let mut raw = Vec::with_capacity(len as usize);
-    f.take(MAX_BOARD_WAL_BYTES.saturating_add(1))
-        .read_to_end(&mut raw)?;
     let objects = FileObjectStore::open_readonly(&board_dir.join("objects"))?;
-    let summary = verify_board_wal(&raw, &objects)?;
+    let summary = verify_stream(len, |off, buf| read_file_at(&f, off, buf), &objects)?;
     if let Some(exp) = expected_root {
         if summary.status != BoardStatus::Closed || summary.root != Some(*exp) {
             return Err(invalid_data_error(format!(
@@ -1755,38 +1885,50 @@ pub fn verify_board_dir(
     Ok(summary)
 }
 
-/// Shared locked preflight for `watch` (also directly unit-testable with fault-injected stores):
-/// 1. Validates `LocalCooperative` trust BEFORE any quarantine/sync/mutation.
-/// 2. Persists any torn tail (propagating errors) before truncation, or re-syncs clean WAL via
-///    `sync_only` (without `set_len`) so no dirty record can ever emit `Ready`.
-/// 3. Checks `Closed` BEFORE `Ready` (and refuses to advertise `Ready` when `calls_left <= reserve`).
-pub fn check_board_watch_with_stores<S: WalStore, O: ObjectStore>(
+/// `check_board_watch_locked` without a head start, for tests with fault-injected stores.
+#[cfg(test)]
+fn check_board_watch_with_stores<S: WalStore, O: ObjectStore>(
     store: &mut S,
     objects: &O,
     quarantine_dir: Option<&Path>,
     member: &str,
     after_local: u64,
 ) -> io::Result<WatchState> {
-    let raw = store.read_bounded(MAX_BOARD_WAL_BYTES)?;
-    let out = replay_board_raw(&raw, objects)?.ok_or_else(|| {
-        invalid_data_error("board WAL contains no complete records")
-    })?;
+    let mut fold = BoardFold::default();
+    check_board_watch_locked(store, objects, &mut fold, quarantine_dir, member, after_local)
+}
+
+/// Shared locked preflight for `watch`. `fold` is what this watcher already knows of the WAL.
+/// 1. Validates `LocalCooperative` trust BEFORE any quarantine/sync/mutation.
+/// 2. Persists any torn tail (propagating errors) before truncation, or re-syncs clean WAL via
+///    `sync_only` (without `set_len`) so no dirty record can ever emit `Ready`.
+/// 3. Checks `Closed` BEFORE `Ready` (and refuses to advertise `Ready` when `calls_left <= reserve`).
+fn check_board_watch_locked<S: WalStore, O: ObjectStore>(
+    store: &mut S,
+    objects: &O,
+    fold: &mut BoardFold,
+    quarantine_dir: Option<&Path>,
+    member: &str,
+    after_local: u64,
+) -> io::Result<WatchState> {
+    let truncated_tail = fold.catch_up(store, objects)?;
+    let out = fold.board.as_ref().ok_or_else(no_complete_records)?;
     if out.config.mode != BoardMode::LocalCooperative {
         return Err(invalid_data_error(format!(
             "trust_mismatch: watch requires LocalCooperative mode, got {:?}",
             out.config.mode
         )));
     }
-    if !out.truncated_tail.is_empty() {
+    if !truncated_tail.is_empty() {
         if out.core.is_closed() {
             return Err(invalid_data_error(
                 "sealed_tail: trailing bytes after Close",
             ));
         }
         if let Some(dir) = quarantine_dir {
-            persist_quarantine_tail(dir, out.good_offset, &out.truncated_tail)?;
+            persist_quarantine_tail(dir, fold.good_offset, &truncated_tail)?;
         }
-        store.truncate_and_sync(out.good_offset)?;
+        store.truncate_and_sync(fold.good_offset)?;
     } else {
         store.sync_only()?;
     }
@@ -1826,48 +1968,35 @@ pub fn check_board_watch_with_stores<S: WalStore, O: ObjectStore>(
         let req_hdr = BoardWireRequest::Read { after: after_local }.encode_header_line()?;
         let mut sim_core = out.core.clone();
         let mut sim_labels = out.pub_labels.clone();
-        let (res, rep_opt, _) = eval_call_on_core(
+        let (result, reply) = eval_call_on_core(
             &mut sim_core,
             &out.spec,
             &mut sim_labels,
-            objects,
             out.core.attempt(),
             m_idx,
             &req_hdr,
-            b"",
+            None,
             false,
         )?;
-        if let Some(rep) = rep_opt {
-            if let Ok((hdr, _)) = rep.encode_parts() {
-                let ev = BoardWalEvent::Call {
-                    member: member.to_owned(),
-                    n: 0,
-                    request: FrameRecord {
-                        header_hex: encode_hex(&req_hdr),
-                        body: None,
-                    },
-                    reply: Some(FrameRecord {
-                        header_hex: encode_hex(&hdr),
-                        body: None,
-                    }),
-                    result: res,
-                };
-                if let Ok((encoded_line, _)) =
-                    encode_board_wal_line(out.next_seq, &out.last_hash, &ev)
-                {
-                    let charge = normalized_read_wal_charge(out.next_seq, encoded_line.len());
-                    let per_member_read_budget =
-                        READ_WAL_POOL_BYTES / (out.spec.members.len() as u64);
-                    if out.member_read_wal_bytes[m_idx].saturating_add(charge)
-                        > per_member_read_budget
-                    {
-                        return Ok(WatchState::Exhausted {
-                            visible_total,
-                            calls_left,
-                            post_reserve,
-                        });
-                    }
-                }
+        let ev = BoardWalEvent::Call {
+            member: member.to_owned(),
+            n: 0,
+            request: FrameRecord {
+                header_hex: encode_hex(&req_hdr),
+                body: None,
+            },
+            reply: reply.as_ref().map(EncodedReply::record),
+            result,
+        };
+        if let Ok((encoded_line, _)) = encode_board_wal_line(fold.next_seq, &fold.last_hash, &ev) {
+            let charge = normalized_read_wal_charge(fold.next_seq, encoded_line.len());
+            let per_member_read_budget = READ_WAL_POOL_BYTES / (out.spec.members.len() as u64);
+            if out.member_read_wal_bytes[m_idx].saturating_add(charge) > per_member_read_budget {
+                return Ok(WatchState::Exhausted {
+                    visible_total,
+                    calls_left,
+                    post_reserve,
+                });
             }
         }
         Ok(WatchState::Ready { visible_total })
@@ -1878,16 +2007,40 @@ pub fn check_board_watch_with_stores<S: WalStore, O: ObjectStore>(
 
 /// Inspects an existing local board directory under short exclusive `flock` (NEVER creating a
 /// missing `board.wal`), re-syncs surviving bytes before advertising visibility, and returns
-/// `WatchState`.
+/// `WatchState`. `fold` carries what this watcher has seen from one call to the next, so that a
+/// wake costs only the new records.
 pub fn check_board_watch_predicate(
     board_dir: &Path,
     member: &str,
     after_local: u64,
+    fold: &mut BoardFold,
 ) -> io::Result<WatchState> {
-    let wal_path = board_dir.join("board.wal");
-    let mut store = FileWalStore::open_existing(&wal_path)?;
-    let objects = FileObjectStore::open_readonly(&board_dir.join("objects"))?;
-    check_board_watch_with_stores(&mut store, &objects, Some(board_dir), member, after_local)
+    let meta = fs::symlink_metadata(board_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(invalid_data_error("board path is not a real directory"));
+    }
+    let wal = UnlockedWal::open(&board_dir.join("board.wal"))?;
+    let objects_dir = board_dir.join("objects");
+    prelock_head_start(fold, &wal, Some(BoardMode::LocalCooperative), || {
+        FileObjectStore::open_readonly(&objects_dir)
+    });
+    let mut store = wal.lock()?;
+    let still_local = fold
+        .board
+        .as_ref()
+        .is_some_and(|b| b.config.mode == BoardMode::LocalCooperative)
+        && fold.is_prefix_of(&store)?;
+    if !still_local {
+        let actual_mode = peek_open_mode(&store)?;
+        if actual_mode != BoardMode::LocalCooperative {
+            return Err(invalid_data_error(format!(
+                "trust_mismatch: watch requires LocalCooperative mode, got {:?}",
+                actual_mode
+            )));
+        }
+    }
+    let objects = FileObjectStore::open_readonly(&objects_dir)?;
+    check_board_watch_locked(&mut store, &objects, fold, Some(board_dir), member, after_local)
 }
 
 /// Derives a subtractive `ReplayOpenConfig` + referenced CAS blobs from a verified, closed,
@@ -1905,9 +2058,16 @@ pub fn build_replay_config<O: ObjectStore>(
             "replay max_requests out of range (1..=100)",
         ));
     }
-    let out = replay_board_raw(source_raw_wal, source_objects)?
+    let mut fold = BoardFold::default();
+    let tail = fold.advance(
+        source_raw_wal.len() as u64,
+        |off, buf| read_slice_at(source_raw_wal, off, buf),
+        source_objects,
+    )?;
+    let out = fold
+        .board
         .ok_or_else(|| invalid_data_error("source board WAL is empty"))?;
-    if !out.core.is_closed() || !out.truncated_tail.is_empty() {
+    if !out.core.is_closed() || !tail.is_empty() {
         return Err(invalid_data_error(
             "replay source must be a cleanly closed board",
         ));
@@ -1998,7 +2158,7 @@ pub fn build_replay_config<O: ObjectStore>(
     for sp in &kept_pubs {
         blobs.push(source_objects.get(&sp.body.sha256, sp.body.bytes)?);
     }
-    let root: [u8; 32] = Sha256::digest(source_raw_wal).into();
+    let root = sha256(source_raw_wal);
     Ok((
         ReplayOpenConfig {
             root,
@@ -2067,7 +2227,63 @@ pub fn write_wire_bytes(mut out: impl Write, header: &[u8], body: &[u8]) -> io::
 #[cfg(test)]
 pub(crate) mod test_helpers {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
+
+    /// Everything replay derives, compared with the live board that wrote the WAL.
+    pub fn assert_fold_matches<S: WalStore, O: ObjectStore>(
+        fold: &BoardFold,
+        wal: &BoardWal<S, O>,
+        reason: &str,
+    ) {
+        let b = fold.board.as_ref().unwrap_or_else(|| panic!("{reason}: empty fold"));
+        assert_eq!(fold.next_seq, wal.next_seq, "{reason}: next_seq");
+        assert_eq!(fold.last_hash, wal.last_hash, "{reason}: last_hash");
+        assert_eq!(fold.good_offset, wal.wal_len, "{reason}: good_offset");
+        assert_eq!(b.config, wal.config, "{reason}: config");
+        assert_eq!(b.bindings, wal.bindings, "{reason}: bindings");
+        assert_eq!(b.pub_labels, wal.pub_labels, "{reason}: pub_labels");
+        assert_eq!(b.close_reason, wal.close_reason, "{reason}: close_reason");
+        assert_eq!(b.member_read_wal_bytes, wal.member_read_wal_bytes, "{reason}: read share");
+        let (x, y) = (&b.core, &wal.core);
+        assert_eq!(
+            (x.wal_seq(), x.opened_batch(), x.is_closed(), x.had_failure(), x.pub_len()),
+            (y.wal_seq(), y.opened_batch(), y.is_closed(), y.had_failure(), y.pub_len()),
+            "{reason}: core"
+        );
+        for i in 0..x.pub_len() {
+            assert_eq!(x.get_pub(i), y.get_pub(i), "{reason}: publication {i}");
+        }
+        for m in 0..x.num_members() {
+            assert_eq!(x.member_state(m), y.member_state(m), "{reason}: member {m}");
+        }
+    }
+
+    /// One fold carried through a whole simulated life, like a watcher's, across refusals, crashes,
+    /// torn tails and records that a power loss takes back.
+    #[derive(Default)]
+    pub struct CarriedFold(std::cell::RefCell<BoardFold>);
+
+    impl CarriedFold {
+        /// What a reader without the lock may see: whatever is in the file right now.
+        pub fn look<S: WalStore, O: ObjectStore>(&self, wal: &BoardWal<S, O>) {
+            let end = wal.store.byte_len().unwrap();
+            let _ = self.0.borrow_mut().advance(
+                end,
+                |off, buf| wal.store.read_at(off, buf),
+                &wal.objects,
+            );
+        }
+
+        pub fn check<S: WalStore, O: ObjectStore>(&self, wal: &BoardWal<S, O>, at: &str) {
+            let mut fold = self.0.borrow_mut();
+            let tail = fold
+                .catch_up(&wal.store, &wal.objects)
+                .unwrap_or_else(|e| panic!("carried_fold {at}: {e}"));
+            assert!(tail.is_empty(), "carried_fold {at}: torn tail");
+            assert_fold_matches(&fold, wal, &format!("carried_fold {at}"));
+        }
+    }
 
     #[derive(Clone, Default)]
     pub struct MemObjectStore {
@@ -2117,8 +2333,12 @@ pub(crate) mod test_helpers {
 
 #[cfg(test)]
 mod tests {
-    use super::{test_helpers::MemObjectStore, *};
+    use super::{
+        test_helpers::{assert_fold_matches, MemObjectStore},
+        *,
+    };
     use lab_primitives::board::{AgentSlotConfig, ChannelConfig, MemberConfig};
+    use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
 
     #[derive(Clone, Default)]
@@ -2158,6 +2378,23 @@ mod tests {
         }
         fn is_poisoned(&self) -> bool {
             self.poisoned
+        }
+    }
+
+    /// A new private directory that is removed when dropped, also if the test fails.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("lab-board-{name}-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -2545,7 +2782,167 @@ mod tests {
             !tmp.join("objects").exists(),
             "open_local_in_dir created objects/ before trust check!"
         );
+        // `check_board_watch_predicate` MUST ALSO reject with `trust_mismatch` (not NotFound)
+        // when `objects/` is missing on a KvmLive dir!
+        let mut watch_fold = BoardFold::default();
+        let werr = check_board_watch_predicate(&tmp, "a", 0, &mut watch_fold)
+            .expect_err("trust_mismatch: check_board_watch_predicate accepted KvmLive dir");
+        assert!(
+            werr.to_string().contains("trust_mismatch"),
+            "trust_mismatch expected from watch on KvmLive with missing objects/, got: {werr}"
+        );
+        assert_eq!(
+            fs::read(tmp.join("board.wal")).unwrap(),
+            kvm_bytes,
+            "watch modified KvmLive torn WAL before trust check"
+        );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pre_trust_gate_never_opens_or_reads_objects_on_kvm_boards() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. KvmLive board with a real post + KvmReplay board with a real source_pub blob.
+        let mut kvm = BoardWal::create_with_stores(
+            MemWalStore::default(),
+            MemObjectStore::default(),
+            TrustDomain::KvmComputer,
+            1,
+            live_two_peer_config(),
+            BoardBindings::default(),
+        )
+        .unwrap();
+        kvm.grant_opening_batch().unwrap();
+        kvm.issue("a", 1, "main").unwrap();
+        kvm.issue("b", 1, "main").unwrap();
+        let post_hdr = BoardWireRequest::Post {
+            channel: "a".into(),
+            key: 1,
+            turn: 1,
+            bytes: 5,
+        }
+        .encode_header_line()
+        .unwrap();
+        kvm.handle_wire_frame("a", &post_hdr, b"hello").unwrap();
+        let ok_exit = vec![AgentExitObs {
+            agent: "main".into(),
+            status: AgentExitStatus::Ok,
+            evidence: None,
+        }];
+        kvm.finish("a", 1, ok_exit.clone()).unwrap();
+        kvm.finish("b", 1, ok_exit).unwrap();
+        kvm.close(CloseReason::Cancelled).unwrap();
+        let (rc, _) = build_replay_config(
+            &kvm.store().bytes,
+            kvm.objects(),
+            "b",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut replay_objs = MemObjectStore::default();
+        replay_objs.put(b"hello").unwrap();
+        let replay = BoardWal::create_with_stores(
+            MemWalStore::default(),
+            replay_objs,
+            TrustDomain::KvmComputer,
+            1,
+            BoardOpenConfig {
+                mode: BoardMode::KvmReplay,
+                channels: Vec::new(),
+                members: vec![MemberConfig {
+                    name: "b".into(),
+                    agents: vec![AgentSlotConfig { name: "main".into(), max_requests: 1 }],
+                }],
+                limits: Default::default(),
+                replay: Some(rc),
+            },
+            BoardBindings::default(),
+        )
+        .unwrap();
+
+        let hello_hex = encode_hex(&sha256(b"hello"));
+        for (label, wal_bytes) in [
+            ("kvm_live", &kvm.store().bytes),
+            ("kvm_replay", &replay.store().bytes),
+        ] {
+            let tmp = TempDir::new(&format!("pretrust-{label}"));
+            let dir = &tmp.0;
+            fs::write(dir.join("board.wal"), wal_bytes).unwrap();
+
+            // A) Direct `prelock_head_start` proof: closure opening objects MUST NOT be invoked!
+            let unlocked = UnlockedWal::open(&dir.join("board.wal")).unwrap();
+            let mut fold = BoardFold::default();
+            let mut opened = 0usize;
+            prelock_head_start(
+                &mut fold,
+                &unlocked,
+                Some(BoardMode::LocalCooperative),
+                || {
+                    opened += 1;
+                    Ok::<_, io::Error>(MemObjectStore::default())
+                },
+            );
+            assert_eq!(
+                opened, 0,
+                "trust_mismatch: prelock_head_start opened objects/ on {label} board"
+            );
+            assert!(fold.board.is_none());
+
+            // B) Missing `objects/`: BOTH open_local_in_dir and check_board_watch_predicate must
+            //    return `trust_mismatch` (never NotFound).
+            for (op, res) in [
+                ("open", BoardWal::open_local_in_dir(dir).map(|_| ())),
+                (
+                    "watch",
+                    check_board_watch_predicate(dir, "b", 0, &mut BoardFold::default()).map(|_| ()),
+                ),
+            ] {
+                let err = res.expect_err("trust_mismatch expected on missing objects/");
+                assert!(
+                    err.to_string().contains("trust_mismatch"),
+                    "{label}/{op} missing objects/: expected trust_mismatch, got: {err}"
+                );
+            }
+
+            // C) Symlinked `objects`: MUST return `trust_mismatch` (never "not a real directory").
+            std::os::unix::fs::symlink(dir.join("nonexistent"), dir.join("objects")).unwrap();
+            for (op, res) in [
+                ("open", BoardWal::open_local_in_dir(dir).map(|_| ())),
+                (
+                    "watch",
+                    check_board_watch_predicate(dir, "b", 0, &mut BoardFold::default()).map(|_| ()),
+                ),
+            ] {
+                let err = res.expect_err("trust_mismatch expected on symlink objects/");
+                assert!(
+                    err.to_string().contains("trust_mismatch"),
+                    "{label}/{op} symlink objects/: expected trust_mismatch, got: {err}"
+                );
+            }
+            fs::remove_file(dir.join("objects")).unwrap();
+
+            // D) Existing `objects/` with corrupt blob + chmod 0000: MUST return `trust_mismatch`
+            //    (never `unrooted_evidence` or `PermissionDenied`).
+            let obj_dir = dir.join("objects");
+            fs::create_dir(&obj_dir).unwrap();
+            fs::write(obj_dir.join(&hello_hex), b"WRONG").unwrap();
+            fs::set_permissions(&obj_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let open_res = BoardWal::open_local_in_dir(dir).map(|_| ());
+            let watch_res =
+                check_board_watch_predicate(dir, "b", 0, &mut BoardFold::default()).map(|_| ());
+            // Restore permissions before asserting so TempDir drop always cleans up.
+            let _ = fs::set_permissions(&obj_dir, fs::Permissions::from_mode(0o700));
+            for (op, res) in [("open", open_res), ("watch", watch_res)] {
+                let err = res.expect_err("trust_mismatch expected on 0000 objects/");
+                assert!(
+                    err.to_string().contains("trust_mismatch"),
+                    "{label}/{op} 0000 objects/: expected trust_mismatch, got: {err}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2777,5 +3174,480 @@ mod tests {
             kvm_torn.bytes, kvm_orig,
             "trust_mismatch: KvmLive board was mutated before local-trust check"
         );
+    }
+
+    fn local_board(members: &[&str]) -> BoardWal<MemWalStore, MemObjectStore> {
+        let members: Vec<String> = members.iter().map(|m| (*m).to_owned()).collect();
+        BoardWal::create_with_stores(
+            MemWalStore::default(),
+            MemObjectStore::default(),
+            TrustDomain::LocalCooperative,
+            1,
+            local_cooperative_config(&members).unwrap(),
+            BoardBindings::default(),
+        )
+        .unwrap()
+    }
+
+    fn call(wal: &mut BoardWal<MemWalStore, MemObjectStore>, member: &str, req: BoardWireRequest, body: &[u8]) -> CallDispatch {
+        let d = wal.handle_wire_frame(member, &req.encode_header_line().unwrap(), body).unwrap();
+        assert!(d.committed);
+        d
+    }
+
+    fn post(wal: &mut BoardWal<MemWalStore, MemObjectStore>, member: &str, key: u64, body: &[u8]) -> CallDispatch {
+        let req = BoardWireRequest::Post {
+            channel: member.into(),
+            key,
+            turn: 0,
+            bytes: body.len() as u64,
+        };
+        call(wal, member, req, body)
+    }
+
+    /// A local board with every kind of call result, and `reads` full reads.
+    fn busy_board(reads: usize) -> BoardWal<MemWalStore, MemObjectStore> {
+        let mut wal = local_board(&["a", "b", "c"]);
+        for k in 0..12u64 {
+            for m in ["a", "b", "c"] {
+                post(&mut wal, m, k, format!("{m}{k}").as_bytes());
+            }
+        }
+        post(&mut wal, "a", 0, b"a0"); // retry
+        post(&mut wal, "a", 0, b"other"); // conflict
+        call(&mut wal, "b", BoardWireRequest::Get { i: 3 }, b"");
+        call(&mut wal, "b", BoardWireRequest::Get { i: 999 }, b""); // invalid
+        wal.record_disconnected_malformed("c", b"not json", b"").unwrap();
+        for r in 0..reads {
+            let after = (r % 5) as u64;
+            call(&mut wal, ["a", "b", "c"][r % 3], BoardWireRequest::Read { after }, b"");
+        }
+        wal
+    }
+
+    fn fold_of(wal: &BoardWal<MemWalStore, MemObjectStore>, end: usize) -> BoardFold {
+        let bytes = &wal.store.bytes[..end];
+        let mut fold = BoardFold::default();
+        fold.advance(end as u64, |off, buf| read_slice_at(bytes, off, buf), &wal.objects).unwrap();
+        fold
+    }
+
+    #[test]
+    fn fold_is_the_same_however_the_wal_is_cut_or_read() {
+        // Longer than two read buffers, with records of many sizes, so that records straddle them.
+        let wal = busy_board(300);
+        let bytes = &wal.store.bytes;
+        assert!(bytes.len() > 2 * FOLD_BUFFER_BYTES, "{}", bytes.len());
+        assert_fold_matches(&fold_of(&wal, bytes.len()), &wal, "stream");
+        // Short reads, which a file may always give.
+        for most in [1usize, 4093, 65_536] {
+            let small = busy_board(if most == 1 { 0 } else { 200 });
+            let raw = &small.store.bytes;
+            let mut fold = BoardFold::default();
+            let tail = fold
+                .advance(
+                    raw.len() as u64,
+                    |off, buf| {
+                        let n = buf.len().min(most);
+                        read_slice_at(raw, off, &mut buf[..n])
+                    },
+                    &small.objects,
+                )
+                .unwrap();
+            assert!(tail.is_empty());
+            assert_fold_matches(&fold, &small, "short reads");
+        }
+        // A head start that ends at any byte of the last records, then the rest under the lock.
+        let small = busy_board(3);
+        let raw = &small.store.bytes;
+        let last_three = raw.iter().enumerate().rev().filter(|(_, &b)| b == b'\n').nth(3).unwrap().0;
+        for end in (0..=600).chain(last_three..=raw.len()) {
+            let mut fold = fold_of(&small, end);
+            assert!(fold.catch_up(&small.store, &small.objects).unwrap().is_empty());
+            assert_fold_matches(&fold, &small, "head start");
+        }
+        // The root of a closed board is the plain SHA-256 of its bytes, streamed or not.
+        let mut closed = wal;
+        let (_, root, _) = closed.close(CloseReason::Normal).unwrap();
+        let expected: [u8; 32] = Sha256::digest(&closed.store.bytes).into();
+        assert_eq!(root, expected);
+        let summary = verify_board_wal(&closed.store.bytes, &closed.objects).unwrap();
+        assert_eq!(summary.root, Some(expected));
+    }
+
+    #[test]
+    fn fold_keeps_the_record_bound_when_streaming() {
+        let wal = busy_board(0);
+        for (extra, newline, ok) in [
+            (MAX_BOARD_WAL_RECORD_BYTES, false, true), // a torn tail of the largest size
+            (MAX_BOARD_WAL_RECORD_BYTES + 1, false, false),
+            (3 * MAX_BOARD_WAL_RECORD_BYTES, false, false),
+            (MAX_BOARD_WAL_RECORD_BYTES, true, false),
+            (3 * MAX_BOARD_WAL_RECORD_BYTES, true, false),
+        ] {
+            let mut bytes = wal.store.bytes.clone();
+            bytes.resize(bytes.len() + extra, b' ');
+            if newline {
+                bytes.push(b'\n');
+            }
+            let res = verify_board_wal(&bytes, &wal.objects);
+            assert_eq!(res.is_ok(), ok, "record_bound: {extra} bytes, newline {newline}");
+            if let Ok(s) = res {
+                assert_eq!((s.ok, s.truncated_tail_bytes), (false, extra as u64));
+            }
+        }
+        let err = BoardFold::default()
+            .advance(MAX_BOARD_WAL_BYTES + 1, |_, _| panic!("read past the ceiling"), &wal.objects)
+            .unwrap_err();
+        assert!(err.to_string().contains("size ceiling"), "{err}");
+    }
+
+    #[test]
+    fn open_record_of_any_legal_size_shows_its_mode() {
+        let names: Vec<String> = (0..32).map(|k| format!("{:x<32}", format!("m{k}_"))).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for (members, first_read_is_enough) in [(&names[..2], true), (&names[..], false)] {
+            let mut store = local_board(members).store;
+            let open = store.bytes.clone();
+            assert_eq!(open.len() <= 16 * 1024, first_read_is_enough, "{}", open.len());
+            assert_eq!(peek_open_mode(&store).unwrap(), BoardMode::LocalCooperative);
+            store.bytes.extend_from_slice(&open);
+            assert_eq!(peek_open_mode(&store).unwrap(), BoardMode::LocalCooperative);
+            for cut in [0, 1, 16 * 1024 - 1, 16 * 1024, 16 * 1024 + 1, open.len() - 1] {
+                store.bytes = open[..cut.min(open.len() - 1)].to_vec();
+                let err = peek_open_mode(&store).unwrap_err();
+                assert!(err.to_string().contains("no complete records"), "{cut}: {err}");
+            }
+        }
+        let mut store = MemWalStore::default();
+        for newline_at in [MAX_BOARD_WAL_RECORD_BYTES, 2 * MAX_BOARD_WAL_RECORD_BYTES] {
+            store.bytes = vec![b' '; newline_at];
+            store.bytes.push(b'\n');
+            let err = peek_open_mode(&store).unwrap_err();
+            assert!(err.to_string().contains("record bound"), "{err}");
+        }
+    }
+
+    #[test]
+    fn head_start_on_another_history_is_thrown_away() {
+        // Same Open record, then different histories with records of the same sizes.
+        let history = |bodies: &[&[u8]]| {
+            let mut wal = local_board(&["a", "b"]);
+            for (k, body) in bodies.iter().enumerate() {
+                post(&mut wal, "a", k as u64, body);
+            }
+            wal
+        };
+        let now = history(&[b"one", b"two", b"six"]);
+        for (what, before) in [
+            ("another last record of the same length", history(&[b"one", b"two", b"ten"])),
+            ("another first record of the same length", history(&[b"uno", b"two", b"six"])),
+            ("another middle record, one longer", history(&[b"one", b"2", b"six", b"xyz"])),
+            ("a rolled back last record", history(&[b"one", b"two", b"six", b"new"])),
+            ("a shorter other history", history(&[b"uno"])),
+            ("another board", local_board(&["a", "b", "c"])),
+        ] {
+            let mut objects = now.objects.clone();
+            objects.blobs.extend(before.objects.blobs.clone());
+            let mut fold = fold_of(&before, before.store.bytes.len());
+            fold.catch_up(&now.store, &objects)
+                .unwrap_or_else(|e| panic!("stale_prefix: {what}: {e}"));
+            assert_fold_matches(&fold, &now, &format!("stale_prefix: {what}"));
+        }
+        // A true prefix is kept.
+        let mut fold = fold_of(&now, now.store.bytes.len());
+        assert_reads_only_the_last_record(&mut fold, &now);
+    }
+
+    /// `catch_up` on a WAL it has seen reads the last record and nothing before it.
+    fn assert_reads_only_the_last_record(fold: &mut BoardFold, wal: &BoardWal<MemWalStore, MemObjectStore>) {
+        struct Watched<'a>(&'a [u8], std::cell::Cell<u64>);
+        impl WalStore for Watched<'_> {
+            fn read_all(&self) -> io::Result<Vec<u8>> {
+                panic!("read the whole WAL again")
+            }
+            fn byte_len(&self) -> io::Result<u64> {
+                Ok(self.0.len() as u64)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                self.1.set(self.1.get().min(offset));
+                read_slice_at(self.0, offset, buf)
+            }
+            fn truncate_and_sync(&mut self, _: u64) -> io::Result<()> {
+                unreachable!()
+            }
+            fn append_and_sync(&mut self, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+            fn free_bytes(&self) -> io::Result<u64> {
+                unreachable!()
+            }
+            fn is_poisoned(&self) -> bool {
+                false
+            }
+        }
+        let last = fold.good_offset - fold.last_line.len() as u64;
+        let store = Watched(&wal.store.bytes, std::cell::Cell::new(u64::MAX));
+        fold.catch_up(&store, &wal.objects).unwrap();
+        assert_eq!(store.1.get(), last);
+        assert_fold_matches(fold, wal, "true prefix");
+    }
+
+    #[test]
+    fn failed_head_start_leaves_nothing_behind() {
+        // The object of the last post is missing at first: the fold fails after 36 good records.
+        let wal = busy_board(0);
+        let mut partial = MemObjectStore::default();
+        let missing: [u8; 32] = Sha256::digest(b"c11").into();
+        partial.blobs = wal.objects.blobs.clone();
+        partial.blobs.remove(&missing);
+        let raw = &wal.store.bytes;
+        let mut fold = BoardFold::default();
+        let err = fold
+            .advance(raw.len() as u64, |off, buf| read_slice_at(raw, off, buf), &partial)
+            .expect_err("unrooted_evidence: accepted a missing object");
+        assert!(err.to_string().contains("unrooted_evidence"), "{err}");
+        assert!(
+            fold.board.is_none() && fold.next_seq == 0 && fold.good_offset == 0,
+            "half_folded: state survived a failed fold (next_seq {})",
+            fold.next_seq
+        );
+        fold.catch_up(&wal.store, &wal.objects)
+            .unwrap_or_else(|e| panic!("half_folded: {e}"));
+        assert_fold_matches(&fold, &wal, "half_folded");
+    }
+
+    /// The WAL of `wal` with one `Call` record changed and every later hash made right again, so
+    /// that only replay can object.
+    fn forge(
+        wal: &BoardWal<MemWalStore, MemObjectStore>,
+        at: usize,
+        change: impl Fn(&mut BoardWalEvent),
+    ) -> Vec<u8> {
+        let (mut out, mut prev) = (Vec::new(), BOARD_GENESIS_PREV_HASH);
+        for (seq, line) in wal.store.bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+            let v = parse_strict_json(std::str::from_utf8(line).unwrap().trim_end()).unwrap();
+            let mut ev = BoardWalEvent::from_value(&v["ev"]).unwrap();
+            if seq == at {
+                change(&mut ev);
+            }
+            let (text, hash) = encode_board_wal_line(seq as u64, &prev, &ev).unwrap();
+            assert!(!matches!(ev, BoardWalEvent::Call { .. }) || decode_canonical_call(text.as_bytes()).is_some());
+            out.extend_from_slice(text.as_bytes());
+            prev = hash;
+        }
+        out
+    }
+
+    #[test]
+    fn records_with_a_right_hash_and_a_wrong_claim_are_rejected() {
+        let mut wal = local_board(&["a", "b", "c"]);
+        post(&mut wal, "a", 1, b"hello"); // seq 1
+        post(&mut wal, "c", 1, b"world"); // seq 2
+        call(&mut wal, "b", BoardWireRequest::Read { after: 0 }, b""); // seq 3
+        call(&mut wal, "b", BoardWireRequest::Get { i: 1 }, b""); // seq 4
+        assert_eq!(forge(&wal, 99, |_| ()), wal.store.bytes);
+        let other = BlobRef { sha256: Sha256::digest(b"world").into(), bytes: 5 };
+
+        type Change = fn(&mut BoardWalEvent, BlobRef);
+        let changes: &[(&str, usize, Change)] = &[
+            ("another member", 3, |ev, _| {
+                let BoardWalEvent::Call { member, .. } = ev else { panic!() };
+                *member = "a".into();
+            }),
+            ("a turn", 3, |ev, _| {
+                let BoardWalEvent::Call { n, .. } = ev else { panic!() };
+                *n = 1;
+            }),
+            ("another count", 3, |ev, _| {
+                let BoardWalEvent::Call { result, .. } = ev else { panic!() };
+                *result = CallResultRecord::Read { after: 0, count: 1 };
+            }),
+            ("one other digit in the manifest", 3, |ev, _| {
+                let BoardWalEvent::Call { reply: Some(r), .. } = ev else { panic!() };
+                let at = r.header_hex.len() / 2;
+                let digit = if r.header_hex.as_bytes()[at] == b'0' { "1" } else { "0" };
+                r.header_hex.replace_range(at..=at, digit);
+            }),
+            ("a shorter manifest", 3, |ev, _| {
+                let BoardWalEvent::Call { reply: Some(r), .. } = ev else { panic!() };
+                r.header_hex.truncate(r.header_hex.len() - 2);
+            }),
+            ("a body on a read reply", 3, |ev, blob| {
+                let BoardWalEvent::Call { reply: Some(r), .. } = ev else { panic!() };
+                r.body = Some(blob);
+            }),
+            ("no reply", 3, |ev, _| {
+                let BoardWalEvent::Call { reply, .. } = ev else { panic!() };
+                *reply = None;
+            }),
+            ("another object for the get", 4, |ev, blob| {
+                let BoardWalEvent::Call { reply: Some(r), .. } = ev else { panic!() };
+                r.body = Some(blob);
+            }),
+            ("no object for the get", 4, |ev, _| {
+                let BoardWalEvent::Call { reply: Some(r), .. } = ev else { panic!() };
+                r.body = None;
+            }),
+            ("another object for the post", 1, |ev, blob| {
+                let BoardWalEvent::Call { request, .. } = ev else { panic!() };
+                request.body = Some(blob);
+            }),
+            ("no object for the post", 1, |ev, _| {
+                let BoardWalEvent::Call { request, .. } = ev else { panic!() };
+                request.body = None;
+            }),
+        ];
+        for (what, at, change) in changes {
+            let forged = forge(&wal, *at, |ev| change(ev, other));
+            assert_ne!(forged, wal.store.bytes);
+            assert!(
+                verify_board_wal(&forged, &wal.objects).is_err(),
+                "forged_reply: replay accepted {what} at seq {at}"
+            );
+        }
+
+        // A digest that was checked at one size says nothing about another size.
+        let forged = forge(&wal, 4, |ev| {
+            let BoardWalEvent::Call { reply: Some(r), .. } = ev else { panic!() };
+            r.body.as_mut().unwrap().bytes = 4;
+        });
+        let err = verify_board_wal(&forged, &wal.objects).unwrap_err();
+        assert!(
+            err.to_string().contains("unrooted_evidence"),
+            "unrooted_evidence: took a checked digest at another size: {err}"
+        );
+
+        // `seq`, `prev`, `hash` and `ev` of a record each break the chain on the fast path too.
+        let lines: Vec<&[u8]> = wal.store.bytes.split_inclusive(|&b| b == b'\n').collect();
+        let line = std::str::from_utf8(lines[3]).unwrap();
+        let hash_at = line.find(r#""hash":""#).unwrap() + 8;
+        let prev_at = line.find(r#""prev":""#).unwrap() + 8;
+        let hex_at = line.find(r#""header_hex":""#).unwrap() + 14;
+        for (what, at) in [
+            ("hash", hash_at),
+            ("prev", prev_at),
+            ("ev", hex_at),
+            ("seq", line.len() - 3),
+        ] {
+            let mut bad = lines[3].to_vec();
+            bad[at] = if bad[at] == b'7' { b'8' } else { b'7' };
+            assert!(decode_canonical_call(&bad).is_some(), "{what} must reach the chain check");
+            let mut raw = lines[..3].concat();
+            raw.extend_from_slice(&bad);
+            let err = verify_board_wal(&raw, &wal.objects)
+                .map(|_| ())
+                .expect_err(&format!("chain_break: replay accepted a changed {what}"));
+            assert!(err.to_string().contains("mismatch"), "{what}: {err}");
+        }
+    }
+
+    #[test]
+    fn peers_that_fold_without_the_lock_lose_and_invent_nothing() {
+        const EACH: u64 = 8;
+        const TORN: &str = "{\"ev\":\"a0";
+        let tmp = TempDir::new("peers");
+        let dir = tmp.0.join("board");
+        let members: Vec<String> = ["a", "b", "c", "d", "e"].map(str::to_owned).to_vec();
+        let config = local_cooperative_config(&members).unwrap();
+        let bindings = BoardBindings::default();
+        drop(BoardWal::create_in_dir(&dir, TrustDomain::LocalCooperative, 1, config, bindings, &[]).unwrap());
+        std::thread::scope(|s| {
+            for m in &members {
+                let dir = &dir;
+                s.spawn(move || {
+                    let mut fold = BoardFold::default();
+                    for key in 0..EACH {
+                        let body = format!("{m}{key}");
+                        let req = BoardWireRequest::Post {
+                            channel: m.clone(),
+                            key,
+                            turn: 0,
+                            bytes: body.len() as u64,
+                        };
+                        for (req, body) in [(req, body.as_bytes()), (BoardWireRequest::Read { after: 0 }, b"")] {
+                            let header = req.encode_header_line().unwrap();
+                            let mut wal = BoardWal::open_local_in_dir(dir).unwrap();
+                            assert!(wal.handle_wire_frame(m, &header, body).unwrap().committed);
+                        }
+                        // A watcher's view never goes back, and a new process sees the same.
+                        let seen = fold.next_seq;
+                        check_board_watch_predicate(dir, m, 0, &mut fold).unwrap();
+                        assert!(fold.next_seq >= seen + 2, "peers: lost records");
+                        if key % 3 == 0 {
+                            // Die in the middle of an append, with the lock.
+                            let mut wal = UnlockedWal::open(&dir.join("board.wal")).unwrap().lock().unwrap();
+                            wal.append_and_sync(format!("{{\"ev\":\"{m}{key}").as_bytes()).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        drop(BoardWal::open_local_in_dir(&dir).unwrap());
+        let summary = verify_board_dir(&dir, None).unwrap();
+        let peers = members.len() as u64;
+        assert!(summary.ok);
+        assert_eq!(summary.publications as u64, peers * EACH);
+        assert_eq!(summary.events, 1 + 2 * peers * EACH);
+        // Two deaths in a row leave one longer tail, so count torn bytes and not files.
+        let mut kept: Vec<String> = Vec::new();
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.file_name().unwrap().to_string_lossy().starts_with("quarantine-") {
+                let tail = fs::read_to_string(path).unwrap();
+                kept.extend(tail.split_inclusive("{\"ev\":\"").skip(1).map(|t| t[..2].to_owned()));
+                assert_eq!(tail.len() % TORN.len(), 0, "peers: part of a torn tail is gone");
+            }
+        }
+        kept.sort();
+        let torn: Vec<String> =
+            members.iter().flat_map(|m| (0..EACH).step_by(3).map(move |k| format!("{m}{k}"))).collect();
+        assert_eq!(kept, torn, "peers: every torn tail is kept once");
+    }
+
+    #[test]
+    fn watcher_that_carries_its_fold_answers_like_a_new_one() {
+        let tmp = TempDir::new("carry");
+        let dir = &tmp.0;
+        let mut wal = local_board(&["a", "b", "c"]);
+        let mut store = MemWalStore::default();
+        let mut fold = BoardFold::default();
+        for step in 0..24u64 {
+            match step % 6 {
+                0 => drop(post(&mut wal, "a", step, format!("s{step}").as_bytes())),
+                1 => drop(post(&mut wal, "b", step, b"mine does not wake me")),
+                2 => drop(call(&mut wal, "b", BoardWireRequest::Read { after: 0 }, b"")),
+                _ => {}
+            }
+            store.bytes = wal.store.bytes.clone();
+            store.synced.clear();
+            if step % 6 == 4 {
+                // A writer died in the middle of an append.
+                store.bytes.extend_from_slice(b"{\"ev\":{\"torn");
+            }
+            for after in 0..3 {
+                let mut fresh = store.clone();
+                let expected =
+                    check_board_watch_with_stores(&mut fresh, &wal.objects, Some(dir), "b", after);
+                let got = check_board_watch_locked(
+                    &mut store,
+                    &wal.objects,
+                    &mut fold,
+                    Some(dir),
+                    "b",
+                    after,
+                );
+                assert_eq!(got.unwrap(), expected.unwrap(), "carried_watch: step {step}");
+                assert_eq!(store.bytes, wal.store.bytes, "carried_watch: torn tail stayed");
+                assert_eq!(store.synced, store.bytes, "dirty_ready: carried watcher did not sync");
+                store.synced.clear();
+            }
+            assert_fold_matches(&fold, &wal, "carried_watch");
+        }
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 4, "one quarantine file per torn tail");
+        wal.close(CloseReason::Normal).unwrap();
+        store.bytes = wal.store.bytes.clone();
+        let state = check_board_watch_locked(&mut store, &wal.objects, &mut fold, None, "b", 0);
+        assert!(matches!(state.unwrap(), WatchState::Closed { .. }), "closed_ready");
     }
 }

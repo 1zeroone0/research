@@ -5,13 +5,16 @@
 //! - Duplicate JSON object keys are rejected BEFORE parsing into any map (`parse_strict_json`).
 //! - Canonical WAL JSON recursively sorts keys, uses `serde_json` string escaping, allows only
 //!   unsigned `u64` numbers, and NEVER sends raw untrusted message bodies through JSON.
+//! - `decode_canonical_call` reads the `Call` records that make up nearly all of a WAL without a JSON
+//!   tree. It can only say yes, and only to the exact bytes the writer makes; every other line goes
+//!   to the strict decoder, which alone rejects.
 //! - Wire frames enforce exact closed schemas (`v=1`, `op` in `read|get|post`, never accepts `from`),
 //!   1 KiB header ceiling, 64 KiB body ceiling, and 128 KiB total reply ceiling BEFORE allocation.
 //! - CAS object installs use `O_CREAT|O_EXCL|O_NOFOLLOW` temp -> `sync_all` -> no-clobber
 //!   `hard_link` -> `fsync_dir`, failing closed if an existing object has mismatched bytes.
 
 use crate::{
-    hash::{decode_hex_32, encode_hex, sha256_length_prefixed},
+    hash::{decode_hex_32, encode_hex, sha256, sha256_length_prefixed, Sha256},
     io::{create_new_nofollow, fsync_dir, invalid_data_error, open_regular_nofollow},
 };
 use rules::board::{
@@ -20,9 +23,9 @@ use rules::board::{
     MAX_BODY_BYTES, MAX_CALLS_PER_MEMBER, MAX_FRESH_POSTS_PER_MEMBER,
 };
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     fs,
     io::{self, Read, Write},
     os::unix::fs::DirBuilderExt,
@@ -95,9 +98,9 @@ pub fn decode_hex_bytes(s: &str) -> Option<Vec<u8>> {
 pub fn derived_post_key(channel: &str, body: &[u8]) -> u64 {
     let mut hasher = Sha256::new();
     hasher.update(channel.as_bytes());
-    hasher.update([0u8]);
+    hasher.update(&[0u8]);
     hasher.update(body);
-    let digest: [u8; 32] = hasher.finalize().into();
+    let digest = hasher.finalize();
     let raw = u64::from_le_bytes(digest[..8].try_into().unwrap());
     raw & ((1u64 << 53) - 1)
 }
@@ -393,14 +396,7 @@ fn write_canonical_json(v: &Value, out: &mut String, depth: usize) -> io::Result
             out.push_str(&u.to_string());
         }
         Value::String(s) => {
-            if s.len() > MAX_JSON_STRING_BYTES {
-                return Err(invalid_data_error(
-                    "wal_envelope: canonical JSON string exceeds size ceiling",
-                ));
-            }
-            let escaped = serde_json::to_string(s)
-                .map_err(|e| invalid_data_error(format!("string escape failed: {e}")))?;
-            out.push_str(&escaped);
+            push_json_string(out, s)?;
         }
         Value::Array(items) => {
             if items.len() > MAX_JSON_ARRAY_LEN {
@@ -442,6 +438,25 @@ fn write_canonical_json(v: &Value, out: &mut String, depth: usize) -> io::Result
             }
             out.push('}');
         }
+    }
+    Ok(())
+}
+
+/// Appends `s` as a canonical JSON string. Names, digests and hex need no escapes and are copied.
+fn push_json_string(out: &mut String, s: &str) -> io::Result<()> {
+    if s.len() > MAX_JSON_STRING_BYTES {
+        return Err(invalid_data_error(
+            "wal_envelope: canonical JSON string exceeds size ceiling",
+        ));
+    }
+    if s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    } else {
+        let escaped = serde_json::to_string(s)
+            .map_err(|e| invalid_data_error(format!("string escape failed: {e}")))?;
+        out.push_str(&escaped);
     }
     Ok(())
 }
@@ -644,24 +659,25 @@ pub fn parse_wire_request_header(header_with_lf: &[u8]) -> Result<BoardWireReque
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadEntryJson {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadEntryJson<'a> {
     pub i: u64,
-    pub from: String,
-    pub channel: String,
+    pub from: &'a str,
+    pub channel: &'a str,
     pub bytes: u64,
-    pub sha256: String,
+    pub sha256: [u8; 32],
 }
 
+/// A reply frame. A `Get` body is named by its length only: the bytes go to the wire as they are.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BoardWireReply {
+pub enum BoardWireReply<'a> {
     Read {
         turn: u64,
-        write: Vec<String>,
-        entries: Vec<ReadEntryJson>,
+        write: Vec<&'a str>,
+        entries: Vec<ReadEntryJson<'a>>,
     },
     Get {
-        body: Vec<u8>,
+        body_bytes: u64,
     },
     Post {
         key: u64,
@@ -669,66 +685,75 @@ pub enum BoardWireReply {
     Error(BoardErrorCode),
 }
 
-impl BoardWireReply {
-    /// Encodes this reply into `(header_with_lf, body_bytes)`, checking `MAX_BOARD_REPLY_BYTES`.
-    pub fn encode_parts(&self) -> io::Result<(Vec<u8>, Vec<u8>)> {
-        let (head_val, body) = match self {
+impl BoardWireReply<'_> {
+    /// Encodes the reply header line (with its `\n`), checking `MAX_BOARD_REPLY_BYTES` for header
+    /// and body together.
+    pub fn encode_header(&self) -> io::Result<Vec<u8>> {
+        let (mut line, body_bytes) = match self {
             BoardWireReply::Read { turn, write, entries } => {
-                let ents: Vec<Value> = entries
-                    .iter()
-                    .map(|e| {
-                        serde_json::json!({
-                            "i": e.i,
-                            "from": e.from,
-                            "channel": e.channel,
-                            "bytes": e.bytes,
-                            "sha256": e.sha256,
-                        })
-                    })
-                    .collect();
-                (
-                    serde_json::json!({
-                        "ok": true,
-                        "bytes": 0u64,
-                        "turn": turn,
-                        "write": write,
-                        "entries": ents,
-                    }),
-                    Vec::new(),
-                )
+                (encode_read_header(*turn, write, entries)?, 0)
             }
-            BoardWireReply::Get { body } => (
-                serde_json::json!({
-                    "ok": true,
-                    "bytes": body.len() as u64,
-                }),
-                body.clone(),
+            BoardWireReply::Get { body_bytes } => (
+                to_canonical_json(&serde_json::json!({"ok": true, "bytes": body_bytes}))?,
+                *body_bytes,
             ),
             BoardWireReply::Post { key } => (
-                serde_json::json!({
-                    "ok": true,
-                    "bytes": 0u64,
-                    "key": key,
-                }),
-                Vec::new(),
+                to_canonical_json(&serde_json::json!({"ok": true, "bytes": 0u64, "key": key}))?,
+                0,
             ),
             BoardWireReply::Error(code) => (
-                serde_json::json!({
-                    "ok": false,
-                    "bytes": 0u64,
-                    "error": code.as_str(),
-                }),
-                Vec::new(),
+                to_canonical_json(
+                    &serde_json::json!({"ok": false, "bytes": 0u64, "error": code.as_str()}),
+                )?,
+                0,
             ),
         };
-        let mut line = to_canonical_json(&head_val)?;
         line.push('\n');
-        let total = (line.len() as u64).saturating_add(body.len() as u64);
-        if total > MAX_BOARD_REPLY_BYTES {
+        if (line.len() as u64).saturating_add(body_bytes) > MAX_BOARD_REPLY_BYTES {
             return Err(invalid_data_error("wire reply exceeds 128 KiB limit"));
         }
-        Ok((line.into_bytes(), body))
+        Ok(line.into_bytes())
     }
+}
+
+/// Writes `{"bytes":0,"entries":[..],"ok":true,"turn":..,"write":[..]}` directly in canonical form.
+/// Replaying a board derives every recorded `read` reply again, so this must not build a tree.
+fn encode_read_header(turn: u64, write: &[&str], entries: &[ReadEntryJson]) -> io::Result<String> {
+    if write.len() > MAX_JSON_ARRAY_LEN || entries.len() > MAX_JSON_ARRAY_LEN {
+        return Err(invalid_data_error(
+            "wal_envelope: canonical JSON array exceeds maximum element bound",
+        ));
+    }
+    let mut out = String::with_capacity(128 + entries.len() * 200);
+    out.push_str(r#"{"bytes":0,"entries":["#);
+    for (k, e) in entries.iter().enumerate() {
+        out.push_str(if k == 0 { r#"{"bytes":"# } else { r#",{"bytes":"# });
+        push_u64(&mut out, e.bytes);
+        out.push_str(r#","channel":"#);
+        push_json_string(&mut out, e.channel)?;
+        out.push_str(r#","from":"#);
+        push_json_string(&mut out, e.from)?;
+        out.push_str(r#","i":"#);
+        push_u64(&mut out, e.i);
+        out.push_str(r#","sha256":""#);
+        out.push_str(&encode_hex(&e.sha256));
+        out.push_str(r#""}"#);
+    }
+    out.push_str(r#"],"ok":true,"turn":"#);
+    push_u64(&mut out, turn);
+    out.push_str(r#","write":["#);
+    for (k, name) in write.iter().enumerate() {
+        if k > 0 {
+            out.push(',');
+        }
+        push_json_string(&mut out, name)?;
+    }
+    out.push_str("]}");
+    Ok(out)
+}
+
+fn push_u64(out: &mut String, n: u64) {
+    write!(out, "{n}").expect("writing to a String cannot fail");
 }
 
 // ============================================================================
@@ -851,7 +876,7 @@ impl FileObjectStore {
         let mut existing = Vec::new();
         f.take(MAX_BOARD_REPLY_BYTES.saturating_add(1))
             .read_to_end(&mut existing)?;
-        let actual_hash: [u8; 32] = Sha256::digest(&existing).into();
+        let actual_hash = sha256(&existing);
         if actual_hash != *expected_hash || existing != expected_bytes {
             return Err(invalid_data_error(format!(
                 "corrupt existing CAS object {}",
@@ -869,7 +894,7 @@ impl ObjectStore for FileObjectStore {
                 "CAS object size out of range (1..=131072)",
             ));
         }
-        let hash: [u8; 32] = Sha256::digest(bytes).into();
+        let hash = sha256(bytes);
         let hex = encode_hex(&hash);
         let target = self.dir.join(&hex);
         if target.symlink_metadata().is_ok() {
@@ -934,7 +959,7 @@ impl ObjectStore for FileObjectStore {
                 buf.len()
             )));
         }
-        let actual: [u8; 32] = Sha256::digest(&buf).into();
+        let actual = sha256(&buf);
         if actual != *hash {
             return Err(invalid_data_error(format!(
                 "CAS object {hex} digest mismatch"
@@ -2082,6 +2107,170 @@ impl BoardWalEvent {
     }
 }
 
+/// A `Call` record read without building a JSON tree.
+pub struct CanonicalCall<'a> {
+    pub seq: u64,
+    pub prev: [u8; 32],
+    pub hash: [u8; 32],
+    /// The exact canonical text of `ev`, which the chain hash covers.
+    pub ev: &'a str,
+    pub event: BoardWalEvent,
+}
+
+/// Reads a WAL line (with its `\n`) that has exactly the bytes the writer gives a `Call` record.
+///
+/// `Some` is exact and `None` decides nothing. Every byte is matched against one fixed template
+/// whose only holes are board names, canonical `u64`s, lowercase hex and closed word lists, none of
+/// which JSON escapes. So an accepted line is canonical JSON with no duplicate, missing or extra
+/// key, and the strict decoder would read the same record from it. The caller must hand every
+/// refused line to the strict decoder, which alone may reject it.
+pub fn decode_canonical_call(line: &[u8]) -> Option<CanonicalCall<'_>> {
+    let text = std::str::from_utf8(line).ok()?;
+    let mut t = Template { rest: text };
+    t.lit(r#"{"ev":"#)?;
+    let ev_start = text.len() - t.rest.len();
+    t.lit(r#"{"member":""#)?;
+    let member = t.name()?;
+    t.lit(r#"","n":"#)?;
+    let n = t.number()?;
+    t.lit(r#","op":"call","reply":"#)?;
+    let reply = match t.lit("null") {
+        Some(()) => None,
+        None => Some(t.frame(MAX_BOARD_REPLY_BYTES as usize)?),
+    };
+    t.lit(r#","request":"#)?;
+    let request = t.frame(MAX_BOARD_HEADER_BYTES)?;
+    t.lit(r#","result":"#)?;
+    let result = t.call_result()?;
+    t.lit("}")?;
+    let ev = &text[ev_start..text.len() - t.rest.len()];
+    t.lit(r#","hash":""#)?;
+    let hash = t.digest()?;
+    t.lit(r#"","prev":""#)?;
+    let prev = t.digest()?;
+    t.lit(r#"","seq":"#)?;
+    let seq = t.number()?;
+    t.lit("}\n")?;
+    if !t.rest.is_empty() {
+        return None;
+    }
+    let event = BoardWalEvent::Call {
+        member: member.to_owned(),
+        n,
+        request,
+        reply,
+        result,
+    };
+    Some(CanonicalCall { seq, prev, hash, ev, event })
+}
+
+/// What is left of a line being matched left to right by `decode_canonical_call`.
+struct Template<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Template<'a> {
+    fn lit(&mut self, expected: &str) -> Option<()> {
+        self.rest = self.rest.strip_prefix(expected)?;
+        Some(())
+    }
+
+    /// Everything up to the next `"`, which is left in place.
+    fn until_quote(&mut self) -> Option<&'a str> {
+        let (inside, rest) = self.rest.split_at(self.rest.find('"')?);
+        self.rest = rest;
+        Some(inside)
+    }
+
+    fn name(&mut self) -> Option<&'a str> {
+        self.until_quote().filter(|s| is_valid_board_name(s))
+    }
+
+    /// A `u64` in its only canonical spelling: no sign, no leading zero.
+    fn number(&mut self) -> Option<u64> {
+        let end = self
+            .rest
+            .bytes()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(self.rest.len());
+        let (digits, rest) = self.rest.split_at(end);
+        if digits.len() > 1 && digits.starts_with('0') {
+            return None;
+        }
+        self.rest = rest;
+        digits.parse().ok()
+    }
+
+    fn digest(&mut self) -> Option<[u8; 32]> {
+        decode_hex_32(self.until_quote()?)
+    }
+
+    fn blob(&mut self) -> Option<BlobRef> {
+        self.lit(r#"{"bytes":"#)?;
+        let bytes = self.number()?;
+        self.lit(r#","sha256":""#)?;
+        let sha256 = self.digest()?;
+        self.lit(r#""}"#)?;
+        (1..=MAX_BOARD_REPLY_BYTES)
+            .contains(&bytes)
+            .then_some(BlobRef { sha256, bytes })
+    }
+
+    fn frame(&mut self, max_header_bytes: usize) -> Option<FrameRecord> {
+        let body = match self.lit(r#"{"body":"#) {
+            Some(()) => {
+                let blob = self.blob()?;
+                self.lit(",")?;
+                Some(blob)
+            }
+            None => {
+                self.lit("{")?;
+                None
+            }
+        };
+        self.lit(r#""header_hex":""#)?;
+        let hex = self.until_quote()?;
+        self.lit(r#""}"#)?;
+        // No early exit, so that the compiler can vectorize the check.
+        let all_hex = hex.bytes().fold(true, |ok, b| {
+            ok & (b.wrapping_sub(b'0') < 10 || b.wrapping_sub(b'a') < 6)
+        });
+        if !all_hex || !hex.len().is_multiple_of(2) || hex.len() / 2 > max_header_bytes {
+            return None;
+        }
+        Some(FrameRecord { header_hex: hex.to_owned(), body })
+    }
+
+    fn call_result(&mut self) -> Option<CallResultRecord> {
+        if self.lit(r#"{"after":"#).is_some() {
+            let after = self.number()?;
+            self.lit(r#","count":"#)?;
+            let count = self.number()?;
+            self.lit(r#","kind":"read"}"#)?;
+            Some(CallResultRecord::Read { after, count })
+        } else if self.lit(r#"{"channel":""#).is_some() {
+            let channel = self.name()?.to_owned();
+            self.lit(r#"","key":"#)?;
+            let key = self.number()?;
+            if self.lit(r#","kind":"fresh"}"#).is_some() {
+                Some(CallResultRecord::Fresh { channel, key })
+            } else {
+                self.lit(r#","kind":"retry"}"#)?;
+                Some(CallResultRecord::Retry { channel, key })
+            }
+        } else if self.lit(r#"{"i":"#).is_some() {
+            let local_index = self.number()?;
+            self.lit(r#","kind":"get"}"#)?;
+            Some(CallResultRecord::Get { local_index })
+        } else {
+            self.lit(r#"{"error":""#)?;
+            let error = BoardErrorCode::parse(self.until_quote()?)?;
+            self.lit(r#"","kind":"refused"}"#)?;
+            Some(CallResultRecord::Refused { error })
+        }
+    }
+}
+
 fn req_str(o: &Map<String, Value>, k: &str) -> io::Result<String> {
     o.get(k)
         .and_then(Value::as_str)
@@ -2117,6 +2306,7 @@ fn req_str_vec_bounded(o: &Map<String, Value>, k: &str, max_len: usize) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::symlink;
 
     struct TempDir(PathBuf);
@@ -2338,5 +2528,212 @@ mod tests {
             r#"{{"member":"neon","n":0,"op":"call","reply":null,"request":{{"header_hex":"{big_req_hex}"}},"result":{{"error":"invalid","kind":"refused"}}}}"#
         );
         assert!(BoardWalEvent::from_value(&parse_strict_json(&bad_call).unwrap()).is_err());
+    }
+
+    /// The strict decoder's reading of a whole WAL line, or `None` if it rejects the line.
+    fn strict(line: &[u8]) -> Option<(u64, [u8; 32], [u8; 32], String, BoardWalEvent)> {
+        let text = std::str::from_utf8(line).ok()?.strip_suffix('\n')?;
+        let v = parse_strict_json(text).ok()?;
+        let o = v.as_object().filter(|o| o.len() == 4)?;
+        let hex = |k: &str| o.get(k).and_then(Value::as_str).and_then(decode_hex_32);
+        let ev = o.get("ev")?;
+        let canonical = to_canonical_json(&v).ok()? == text;
+        canonical.then_some(())?;
+        Some((
+            o.get("seq")?.as_u64()?,
+            hex("prev")?,
+            hex("hash")?,
+            to_canonical_json(ev).ok()?,
+            BoardWalEvent::from_value(ev).ok()?,
+        ))
+    }
+
+    /// Accepting is exact: whatever the fast decoder takes, the strict one reads the same.
+    /// Returns whether it took the line.
+    fn check_fast_path(line: &[u8]) -> bool {
+        let Some(fast) = decode_canonical_call(line) else {
+            return false;
+        };
+        let shown = String::from_utf8_lossy(line);
+        let strict = strict(line)
+            .unwrap_or_else(|| panic!("fast_path_unsound: strict decoder rejects {shown}"));
+        assert_eq!(
+            (fast.seq, fast.prev, fast.hash, fast.ev, fast.event),
+            (strict.0, strict.1, strict.2, strict.3.as_str(), strict.4),
+            "fast_path_unsound: decoders disagree on {shown}"
+        );
+        true
+    }
+
+    fn wal_line(seq: u64, ev: &BoardWalEvent) -> Vec<u8> {
+        let env = serde_json::json!({
+            "seq": seq, "prev": "0a".repeat(32), "hash": "f9".repeat(32), "ev": ev.to_value(),
+        });
+        (to_canonical_json(&env).unwrap() + "\n").into_bytes()
+    }
+
+    fn every_kind_of_call() -> Vec<Vec<u8>> {
+        let blob = |b: u8, bytes| BlobRef { sha256: [b; 32], bytes };
+        let frame = |hex: &str, body| FrameRecord { header_hex: hex.to_owned(), body };
+        let mut results = vec![
+            CallResultRecord::Fresh { channel: "neon".into(), key: 0 },
+            CallResultRecord::Retry { channel: "a_9".into(), key: u64::MAX },
+            CallResultRecord::Read { after: 10, count: 512 },
+            CallResultRecord::Get { local_index: 7 },
+        ];
+        for code in ["invalid", "unavailable", "post_denied", "conflict", "too_large", "exhausted"] {
+            results.push(CallResultRecord::Refused { error: BoardErrorCode::parse(code).unwrap() });
+        }
+        let mut lines = Vec::new();
+        for (k, result) in results.into_iter().enumerate() {
+            for (request, reply) in [
+                (frame("7b7d0a", None), Some(frame("00ff", None))),
+                (frame("", Some(blob(1, 1))), Some(frame("ab", Some(blob(0xfe, 131_072))))),
+                (frame(&"6a".repeat(MAX_BOARD_HEADER_BYTES), Some(blob(2, 65_536))), None),
+            ] {
+                let (member, n) = ("m".repeat(1 + k), k as u64);
+                let ev = BoardWalEvent::Call { member, n, request, reply, result: result.clone() };
+                lines.push(wal_line([0, 9, 10, u64::MAX][k % 4], &ev));
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn fast_decoder_takes_every_call_the_writer_makes_and_nothing_the_strict_one_rejects() {
+        for line in every_kind_of_call() {
+            assert!(
+                check_fast_path(&line),
+                "a record in the writer's own form was left to the slow path: {}",
+                String::from_utf8_lossy(&line)
+            );
+        }
+        // Every other event kind is left to the strict decoder.
+        let close = wal_line(3, &BoardWalEvent::Close { reason: CloseReason::Normal });
+        assert!(strict(&close).is_some() && !check_fast_path(&close));
+
+        // Spellings that JSON allows, or nearly allows, but the writer never uses.
+        let base = r#"{"ev":{"member":"neon","n":3,"op":"call","reply":{"header_hex":"ab"},"request":{"body":{"bytes":5,"sha256":"SHA"},"header_hex":"cd"},"result":{"after":1,"count":2,"kind":"read"}},"hash":"SHA","prev":"SHA","seq":12}
+"#
+        .replace("SHA", &"0f".repeat(32));
+        assert!(check_fast_path(base.as_bytes()));
+        for (from, to) in [
+            (r#""n":3"#, r#""n":03"#),
+            (r#""n":3"#, r#""n":-3"#),
+            (r#""n":3"#, r#""n":3.0"#),
+            (r#""n":3"#, r#""n":3e0"#),
+            (r#""n":3"#, r#""n":"3""#),
+            (r#""n":3"#, r#""n":18446744073709551616"#),
+            (r#""n":3"#, r#""n": 3"#),
+            (r#""n":3"#, r#""n":3,"n":3"#),
+            (r#""n":3"#, r#""n":3,"\u006e":3"#),
+            (r#""member":"neon","n":3"#, r#""n":3,"member":"neon""#),
+            (r#""neon""#, r#""n\u0065on""#),
+            (r#""neon""#, r#""Neon""#),
+            (r#""neon""#, r#""""#),
+            (r#""neon""#, r#""n\ud800n""#),
+            (r#""neon""#, r#"null"#),
+            (r#""op":"call""#, r#""op":"cal\u006c""#),
+            (r#"{"header_hex":"ab"}"#, r#"{"header_hex":"AB"}"#),
+            (r#"{"header_hex":"ab"}"#, r#"{"header_hex":"abc"}"#),
+            (r#"{"header_hex":"ab"}"#, r#"{"header_hex":"g0"}"#),
+            (r#"{"header_hex":"ab"}"#, r#"{"header_hex":"\u0061b"}"#),
+            (r#"{"header_hex":"ab"}"#, r#"{"header_hex":"ab","header_hex":"ab"}"#),
+            (r#"{"header_hex":"ab"}"#, r#"{}"#),
+            (r#"{"header_hex":"ab"}"#, r#"[]"#),
+            (r#"{"header_hex":"ab"}"#, r#"true"#),
+            (r#""bytes":5"#, r#""bytes":0"#),
+            (r#""bytes":5"#, r#""bytes":131073"#),
+            (r#""kind":"read""#, r#""kind":"get""#),
+            (r#""kind":"read""#, r#""kind":"read","x":1"#),
+            (r#""after":1,"#, ""),
+            (r#""seq":12}"#, r#""seq":012}"#),
+            (r#""seq":12}"#, r#""seq":12,"x":1}"#),
+            (r#""seq":12}"#, r#""seq":12} "#),
+            (r#""seq":12}"#, "\"seq\":12}\r"),
+            (r#"{"ev":"#, r#" {"ev":"#),
+            (r#"{"ev":"#, "\u{feff}{\"ev\":"),
+        ] {
+            assert!(base.contains(from), "{from}");
+            let line = base.replacen(from, to, 1);
+            assert!(!check_fast_path(line.as_bytes()), "fast_path_unsound: took {line}");
+        }
+        assert!(!check_fast_path(base.trim_end().as_bytes()), "no final newline");
+        assert!(!check_fast_path((base.clone() + "\n").as_bytes()));
+        for (max, field) in [(MAX_BOARD_HEADER_BYTES, r#""header_hex":"cd""#), (MAX_BOARD_REPLY_BYTES as usize, r#""header_hex":"ab""#)] {
+            for (len, fits) in [(max, true), (max + 1, false)] {
+                let line = base.replacen(field, &format!(r#""header_hex":"{}""#, "00".repeat(len)), 1);
+                assert_eq!(check_fast_path(line.as_bytes()), fits, "{field} of {len} bytes");
+                assert_eq!(strict(line.as_bytes()).is_some(), fits, "{field} of {len} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn fast_decoder_agrees_with_the_strict_one_on_every_small_edit() {
+        // Every one-byte replacement, insertion and deletion, with the bytes that matter to JSON.
+        let bytes = b"\"\\{}[]:, \t\n\r0129afgAFuntl_-+.eE/\x00\x1f\x7f\x80\xc3\xff";
+        let (mut taken, mut strict_only) = (0u64, 0u64);
+        let mut check = |line: &[u8]| {
+            if check_fast_path(line) {
+                taken += 1;
+            } else if let Some((.., BoardWalEvent::Call { member, result, .. })) = strict(line) {
+                let channel = match &result {
+                    CallResultRecord::Fresh { channel, .. }
+                    | CallResultRecord::Retry { channel, .. } => channel,
+                    _ => &member,
+                };
+                // Replay rejects a record with any other name.
+                strict_only += u64::from(is_valid_board_name(&member) && is_valid_board_name(channel));
+            }
+        };
+        // The third frame of each kind has a 1 KiB header; the first two cover every field.
+        for line in every_kind_of_call().iter().filter(|l| l.len() < 1024) {
+            for at in 0..line.len() {
+                let mut edit = line.clone();
+                edit.remove(at);
+                check(&edit);
+                for &b in bytes {
+                    let mut edit = line.clone();
+                    edit[at] = b;
+                    check(&edit);
+                    edit = line.clone();
+                    edit.insert(at, b);
+                    check(&edit);
+                }
+            }
+        }
+        assert!(taken > 10_000, "edits within a field must still be taken: {taken}");
+        assert_eq!(strict_only, 0, "valid records with ordinary names were left to the slow path");
+    }
+
+    #[test]
+    fn direct_read_reply_encoder_matches_the_tree_encoder() {
+        let names = ["a", "neon", "z_9", "needs \"escaping\"\n\u{1f}\u{e9}", ""];
+        for count in [0usize, 1, 2, 9, 10, 11, 512, 1024, 1025] {
+            let entries: Vec<ReadEntryJson> = (0..count)
+                .map(|k| ReadEntryJson {
+                    i: [k as u64 + 1, u64::MAX, 0][k % 3],
+                    from: names[k % names.len()],
+                    channel: names[(k / 2) % names.len()],
+                    bytes: (k as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (k % 64),
+                    sha256: [(k * 37) as u8; 32],
+                })
+                .collect();
+            for write in [vec![], vec!["neon"], names.to_vec()] {
+                let tree = serde_json::json!({
+                    "ok": true, "bytes": 0u64, "turn": count as u64, "write": write,
+                    "entries": entries.iter().map(|e| serde_json::json!({
+                        "i": e.i, "from": e.from, "channel": e.channel, "bytes": e.bytes,
+                        "sha256": encode_hex(&e.sha256),
+                    })).collect::<Vec<_>>(),
+                });
+                let direct = encode_read_header(count as u64, &write, &entries);
+                match to_canonical_json(&tree) {
+                    Ok(expected) => assert_eq!(direct.unwrap(), expected, "{count} entries"),
+                    Err(_) => assert!(direct.is_err(), "{count} entries exceed the array bound"),
+                }
+            }
+        }
     }
 }
