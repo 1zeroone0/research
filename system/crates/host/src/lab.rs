@@ -4,13 +4,14 @@
 use crate::{
     computer::{self, AgentRequestSpec},
     daemons::copy_quiesced_run,
+    roots::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT},
     run_plan::is_owned_by_other_plan,
 };
 use lab_engine::engine::persist_plan_json;
 use lab_primitives::{
     constants::{
-        DEFAULT_CORE_BIN, DEFAULT_RESOLV_CONF, LAB_RUNTIME_ROOT, LAB_STATE_ROOT,
-        MAX_DEFINITION_BYTES, MAX_JOB_RESULT_BYTES, MAX_JSON_LINE_BYTES,
+        DEFAULT_CORE_BIN, DEFAULT_RESOLV_CONF, MAX_DEFINITION_BYTES, MAX_JOB_RESULT_BYTES,
+        MAX_JSON_LINE_BYTES,
     },
     frame::read_frame_bounded_exact,
     io::{
@@ -116,6 +117,10 @@ pub fn is_systemd_unit_active(unit: &str) -> io::Result<bool> {
 }
 
 pub(crate) fn lookup_uid(user: &str) -> io::Result<u32> {
+    if cfg!(all(test, target_os = "macos")) {
+        // SAFETY: always succeeds. The made-up machine has no users of its own.
+        return Ok(unsafe { libc::geteuid() });
+    }
     let c_user = CString::new(user).map_err(|_| io_error("user name contains NUL"))?;
     let mut buf_len = 4096usize;
     loop {
@@ -147,6 +152,10 @@ pub(crate) fn lookup_uid(user: &str) -> io::Result<u32> {
 }
 
 pub(crate) fn lookup_gid(group: &str) -> io::Result<u32> {
+    if cfg!(all(test, target_os = "macos")) {
+        // SAFETY: always succeeds.
+        return Ok(unsafe { libc::getegid() });
+    }
     let c_group = CString::new(group).map_err(|_| io_error("group name contains NUL"))?;
     let mut buf_len = 4096usize;
     loop {
@@ -506,6 +515,7 @@ pub struct AgentUnitParams<'a> {
 /// - NEVER binds `conv_dir` RW; binds ONLY `native/{cli}` and isolated `trace/{agent}` RW
 /// - Single-socket `/run/lab/{run}/vsock` confinement (`TemporaryFileSystem=/run/lab:ro`)
 pub fn build_agent_systemd_args(p: &AgentUnitParams<'_>) -> Vec<String> {
+    use lab_primitives::constants::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT}; // absolute, under test too
     let conv_dir = format!("{LAB_STATE_ROOT}/runs/{}/conversations/{}", p.run, p.agent);
     let agent_trace_dir = format!("{LAB_STATE_ROOT}/runs/{}/trace/{}", p.run, p.agent);
     let run_vsock = format!("{LAB_RUNTIME_ROOT}/{}/vsock", p.run);
@@ -1846,7 +1856,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false)
-                .unwrap_err()
+                .expect_err("a reply from an earlier worker epoch was taken")
                 .kind(),
             io::ErrorKind::InvalidData
         );
@@ -1861,7 +1871,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false)
-                .unwrap_err()
+                .expect_err("a reply from a worker epoch that has not begun was taken")
                 .kind(),
             io::ErrorKind::InvalidData
         );
@@ -1915,7 +1925,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             write_job_reply_to(&dir.0, "r0001", job_id, &wire[..], false)
-                .unwrap_err()
+                .expect_err("a reply was replaced")
                 .kind(),
             io::ErrorKind::AlreadyExists
         );

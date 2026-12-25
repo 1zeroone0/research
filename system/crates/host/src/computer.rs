@@ -14,9 +14,13 @@
 //! - `start_run` grants `0660 computers:agents` on `vsock` via pinned `O_PATH | O_NOFOLLOW`
 //!   socket-inode verification (zero symlink TOCTOU) and reads `console` via `O_NOFOLLOW`.
 
-use crate::{daemons::connect_guest_vsock, lab};
+use crate::{
+    daemons::connect_guest_vsock,
+    lab,
+    roots::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT, SYSTEMD_RUNTIME_UNITS},
+};
 use lab_primitives::{
-    constants::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT, MAX_DEFINITION_BYTES},
+    constants::MAX_DEFINITION_BYTES,
     io::{
         create_new_nofollow, exec_checked, fsync_dir, invalid_data_error, io_error,
         open_regular_nofollow, path_to_str, unix_timestamp_secs_f64, write_file_atomic,
@@ -1131,7 +1135,7 @@ fn give(path: &Path, user: &str, group: &str, mode: u32) -> io::Result<()> {
 /// a drop-in it hasn't read is ignored without a word. Reloading is slow and usually not needed,
 /// because a unit that isn't loaded reads its drop-ins when it is.
 fn set_unit_limits(run_name: &str, d: &Value) -> io::Result<()> {
-    let unit = PathBuf::from(format!("/run/systemd/system/computer@{run_name}.service.d"));
+    let unit = Path::new(SYSTEMD_RUNTIME_UNITS).join(format!("computer@{run_name}.service.d"));
     fs::create_dir_all(&unit)?;
     write_file_atomic(
         &unit.join("limits.conf"),
@@ -1332,6 +1336,10 @@ pub fn prepare_agent_request_lines(run_name: &str, agent: &str, n: usize) -> io:
     ]
     .join("\n"))
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "computer_machine_tests.rs"]
+mod machine_tests;
 
 #[cfg(test)]
 mod tests {

@@ -54,8 +54,8 @@ const PLAN_OWNER_FILE: &str = "plan.owner";
 /// Computers one plan launches side by side, so that its launches never wait for each other's build
 /// slots. The machine's memory is not promised here but in `computer::start_run`, for all plans.
 const LAUNCH_WIDTH: usize = computer::BUILD_SLOTS;
-const POLL: Duration = Duration::from_millis(200);
-const STOP_RETRY: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 200 });
+const STOP_RETRY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1_000 });
 
 /// POSIX `EX_CONFIG` (`<sysexits.h>`): permanent configuration/plan error that systemd must
 /// never restart-loop (`RestartPreventExitStatus = 78` in `plan@.service`).
@@ -1069,6 +1069,10 @@ fn mark_plan_ended(plan_path: &str) -> io::Result<()> {
         Err(e) => Err(e),
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "run_plan_machine_tests.rs"]
+mod machine_tests;
 
 #[cfg(test)]
 mod tests {

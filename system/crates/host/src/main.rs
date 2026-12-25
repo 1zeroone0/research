@@ -6,7 +6,10 @@ mod agent;
 mod computer;
 mod daemons;
 mod lab;
+mod roots;
 mod run_plan;
+#[cfg(all(test, target_os = "macos"))]
+mod test_machine;
 
 use lab_engine::engine::{persist_plan_json, run_wal_verify};
 use lab_primitives::{constants::LAB_STATE_ROOT, io::io_error, validate::parse_run_number};
