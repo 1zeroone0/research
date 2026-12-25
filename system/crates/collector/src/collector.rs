@@ -7,24 +7,25 @@ use lab_primitives::{
     is_valid_hex16, is_valid_relative_subpath, is_valid_run_name, is_valid_worker_id,
     job_content_hash, open_regular_nofollow, parse_run_number, read_frame_bounded,
     read_frame_bounded_exact, read_truncated_excerpt, sha256_length_prefixed,
-    wait_process_group_timeout, write_file_atomic_with, write_frame, Journal, JournalAdmission,
-    MAX_JOB_PAYLOAD_BYTES, MAX_JOB_RESULT_BYTES, MAX_TURN_REQUEST_BYTES,
+    write_file_atomic_with, write_frame, Journal, JournalAdmission, MAX_JOB_PAYLOAD_BYTES,
+    MAX_JOB_RESULT_BYTES, MAX_TURN_REQUEST_BYTES,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, FromRawFd},
         unix::{
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
             process::CommandExt,
         },
     },
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -100,6 +101,163 @@ fn kill_leftover_job(state: &Path) -> io::Result<()> {
         while unsafe { libc::kill(-group, libc::SIGKILL) } == 0 {
             thread::sleep(Duration::from_millis(10));
         }
+    }
+    Ok(())
+}
+
+/// Kills every live member of `pgid` while `child` is still un-reaped (preventing PGID reuse),
+/// waits until no non-zombie members remain, and reaps `child`.
+fn kill_and_reap_process_group(child: &mut Child, pgid: i32) -> io::Result<ExitStatus> {
+    assert!(pgid > 1, "invalid child process group: {pgid}");
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `child` is still un-reaped so `pgid` cannot be reused by the kernel.
+        // On XNU, `kill(-pgid, SIGKILL)` returns 0 while any non-zombie member remains and
+        // returns -1 (EPERM once only the un-reaped zombie leader remains, or ESRCH).
+        while unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // SAFETY: `child` is still un-reaped so `pgid` cannot be reused.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    child.wait()
+}
+
+/// Waits for `pid` to exit WITHOUT reaping it (`WEXITED | WNOWAIT`), retrying on `EINTR`.
+fn waitid_exited_nowait(pid: i32) -> io::Result<()> {
+    assert!(pid > 1, "invalid child pid: {pid}");
+    loop {
+        // SAFETY: zero-initialized `siginfo_t` passed to POSIX `waitid` with `WNOWAIT`.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Waits up to `limit` for a process-group leader (`process_group(0)`), draining any surviving
+/// group members with `SIGKILL` BEFORE reaping `child` on BOTH normal exit and timeout.
+fn wait_process_group_timeout_drained(
+    mut child: Child,
+    limit: Duration,
+) -> io::Result<(Option<ExitStatus>, bool)> {
+    let pgid = i32::try_from(child.id())
+        .map_err(|_| io_error(format!("invalid child pid {}", child.id())))?;
+    assert!(pgid > 1, "child process group must be > 1: {pgid}");
+    let (tx, rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let _ = tx.send(waitid_exited_nowait(pgid));
+    });
+    match rx.recv_timeout(limit) {
+        Ok(wait_res) => {
+            let _ = waiter.join();
+            if let Err(err) = wait_res {
+                let _ = kill_and_reap_process_group(&mut child, pgid);
+                return Err(err);
+            }
+            let status = kill_and_reap_process_group(&mut child, pgid)?;
+            Ok((Some(status), false))
+        }
+        Err(_) => {
+            // Kill while un-reaped so `waitid` wakes immediately and `pgid` cannot be reused.
+            #[cfg(target_os = "macos")]
+            while unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+            #[cfg(not(target_os = "macos"))]
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+            let _ = waiter.join();
+            let _ = child.wait();
+            Ok((None, true))
+        }
+    }
+}
+
+/// Opens an existing directory without following a final-component symlink (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`).
+fn open_dir_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Opens a regular file by single basename inside a held directory descriptor (`openat` with
+/// `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`), never traversing path components or following symlinks.
+fn open_regular_at_nofollow(dir: &File, name: &str) -> io::Result<File> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\0')
+    {
+        return Err(invalid_data_error(format!(
+            "invalid response filename: {name:?}"
+        )));
+    }
+    let c_name = CString::new(name)
+        .map_err(|_| invalid_data_error("response filename contains NUL"))?;
+    // SAFETY: `dir` is a valid directory fd and `c_name` is a NUL-terminated basename.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+    let file = unsafe { File::from_raw_fd(fd) };
+    if !file.metadata()?.is_file() {
+        return Err(invalid_data_error(format!(
+            "expected regular file in output dir: {name}"
+        )));
+    }
+    // Clear O_NONBLOCK once verified to be a regular file.
+    // SAFETY: valid owned file descriptor.
+    unsafe {
+        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+    }
+    Ok(file)
+}
+
+/// Verifies `dir_path` is still the exact non-symlink directory represented by `held_dir` `(dev, ino)`.
+fn verify_dir_identity(dir_path: &Path, held_dir: &File) -> io::Result<()> {
+    let expected = held_dir.metadata()?;
+    let current = fs::symlink_metadata(dir_path)?;
+    if current.file_type().is_symlink()
+        || !current.is_dir()
+        || current.dev() != expected.dev()
+        || current.ino() != expected.ino()
+    {
+        return Err(invalid_data_error(format!(
+            "output directory {} was replaced or unlinked",
+            dir_path.display()
+        )));
     }
     Ok(())
 }
@@ -1795,19 +1953,23 @@ if __name__ == "__main__":
     main()
 "#;
 
-/// Finalizes a completed turn driver invocation into a framed reply header and payload.
-/// Never reports `"status": "done"` on non-zero exit, timeout, missing/empty/invalid `response.json`,
+/// Finalizes a completed turn driver invocation by opening `resp_name` strictly via the held
+/// directory descriptor `out_dir` (`openat` + `O_NOFOLLOW`), never traversing path components.
+/// Never reports `"status": "done"` on non-zero exit, timeout, missing/empty/invalid response,
 /// or structured `ok: false` / `finish_reason: "malformed_tool_call"` responses.
-/// The reply's `ms` is the Python process alone (`SandboxedPythonRun::python_ms`), as for script jobs.
-fn finalize_turn_outcome(
+#[allow(clippy::too_many_arguments)]
+fn finalize_turn_outcome_at(
     checkpoint_name: &str,
-    resp_path: &Path,
+    out_dir: &File,
+    out_path: &Path,
+    resp_name: &str,
     status: Option<ExitStatus>,
     late: bool,
     python_ms: u64,
     cost: Value,
     mut log_text: String,
 ) -> (Value, Vec<u8>) {
+    let _ = out_path;
     if late {
         log_text += "\n[killed at the time limit]\n";
     }
@@ -1830,7 +1992,8 @@ fn finalize_turn_outcome(
     }
 
     let read_response = (|| -> io::Result<(Vec<u8>, Value)> {
-        let f = open_regular_nofollow(resp_path)?;
+        let open_res = open_regular_at_nofollow(out_dir, resp_name);
+        let f = open_res?;
         let mut out = Vec::new();
         f.take(MAX_JOB_RESULT_BYTES.saturating_add(1))
             .read_to_end(&mut out)?;
@@ -1914,6 +2077,54 @@ fn finalize_turn_outcome(
                     "bytes": out.len(),
                 }),
                 out,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+fn finalize_turn_outcome(
+    checkpoint_name: &str,
+    resp_path: &Path,
+    status: Option<ExitStatus>,
+    late: bool,
+    python_ms: u64,
+    cost: Value,
+    log_text: String,
+) -> (Value, Vec<u8>) {
+    let parent = resp_path.parent().unwrap_or_else(|| Path::new("."));
+    let name = resp_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("response.json");
+    match open_dir_nofollow(parent) {
+        Ok(dir) => finalize_turn_outcome_at(
+            checkpoint_name,
+            &dir,
+            parent,
+            name,
+            status,
+            late,
+            python_ms,
+            cost,
+            log_text,
+        ),
+        Err(err) => {
+            let mut log = log_text;
+            log += &format!("\n[invalid turn response: {err}]\n");
+            let exit = status.map_or(124, |s| s.code().unwrap_or(137));
+            (
+                json!({
+                    "status": format!("turn failed (exit {exit})"),
+                    "kind": "turn",
+                    "checkpoint": checkpoint_name,
+                    "exit": exit,
+                    "ms": python_ms,
+                    "cost": cost,
+                    "log": log,
+                    "bytes": 0,
+                }),
+                Vec::new(),
             )
         }
     }
@@ -2012,7 +2223,7 @@ impl InklingCollector {
         )
     }
 
-    fn prepare_work_dirs(&self) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+    fn prepare_work_dirs(&self) -> io::Result<(PathBuf, PathBuf, File, PathBuf)> {
         // Moved away first so nothing left by an earlier script is visible to the next one.
         let (work, old) = (self.config.state.join("work"), self.config.state.join("old"));
         if old.symlink_metadata().is_ok() {
@@ -2027,7 +2238,9 @@ impl InklingCollector {
         fs::create_dir(&input)?;
         fs::create_dir(&output)?;
         let work = work.canonicalize()?;
-        Ok((work.join("in"), work.join("out"), work.join("log")))
+        let out_path = work.join("out");
+        let out_dir = open_dir_nofollow(&out_path)?;
+        Ok((work.join("in"), out_path, out_dir, work.join("log")))
     }
 
     fn run_sandboxed_python(&self, p: &SandboxedPythonParams) -> io::Result<SandboxedPythonRun> {
@@ -2089,7 +2302,7 @@ impl InklingCollector {
             }
             ns
         });
-        let ended = wait_process_group_timeout(child, p.timeout);
+        let ended = wait_process_group_timeout_drained(child, p.timeout);
         drop(done);
         let (status, timed_out) = ended?;
         let python_ms = began.elapsed().as_millis() as u64;
@@ -2125,7 +2338,7 @@ impl InklingCollector {
             .get(secondary_checkpoint)
             .ok_or_else(|| io_error(format!("unknown checkpoint: {secondary_checkpoint}")))?;
 
-        let (input, output, log) = self.prepare_work_dirs()?;
+        let (input, output, out_dir, log) = self.prepare_work_dirs()?;
         unpack_input_tar(&input, body)?;
 
         let run = self.run_sandboxed_python(&SandboxedPythonParams {
@@ -2143,6 +2356,8 @@ impl InklingCollector {
             timeout: Duration::from_secs(self.config.job_timeout_secs),
         })?;
 
+        // Process group is completely dead and drained before verifying `$OUT` `(dev, ino)` and packing.
+        verify_dir_identity(&output, &out_dir)?;
         let (out, was_dropped) = pack_dir_bounded(&output, MAX_JOB_RESULT_BYTES)?;
         let (mut text, _) = read_truncated_excerpt(&log)?;
         if run.timed_out {
@@ -2193,9 +2408,10 @@ impl InklingCollector {
             .get(checkpoint_name)
             .ok_or_else(|| io_error(format!("unknown checkpoint: {checkpoint_name}")))?;
 
-        let (input, output, log) = self.prepare_work_dirs()?;
+        let (input, output, out_dir, log) = self.prepare_work_dirs()?;
         let req_path = input.join("request.json");
-        let resp_path = output.join("response.json");
+        let resp_name = "response.json";
+        let resp_path = output.join(resp_name);
         let driver_path = input.join("turn_driver.py");
 
         fs::write(&req_path, request_json)?;
@@ -2229,9 +2445,11 @@ impl InklingCollector {
         })?;
 
         let (log_text, _) = read_truncated_excerpt(&log)?;
-        Ok(finalize_turn_outcome(
+        Ok(finalize_turn_outcome_at(
             checkpoint_name,
-            &resp_path,
+            &out_dir,
+            &output,
+            resp_name,
             run.status,
             run.timed_out,
             run.python_ms,

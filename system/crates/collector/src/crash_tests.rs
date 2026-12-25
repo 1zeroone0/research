@@ -309,3 +309,120 @@ fn a_job_runs_once_wherever_the_collector_dies() {
         assert_eq!(body, if status == "done" { &answer[..] } else { b"" }, "{step}");
     }
 }
+
+#[test]
+fn a_script_that_kills_its_parent_is_still_drained() {
+    let bench = Bench::new("kill-parent");
+    let d = bench.dir.display();
+    let script = format!(
+        "/bin/sleep 30 &\n\
+         echo $! > '{d}/stray-pid'\n\
+         kill -9 \"$PPID\"\n\
+         /bin/sleep 5\n"
+    );
+    let collector = bench.collector();
+    let job_dir = bench.dir.join("kp-job");
+    fs::create_dir_all(&job_dir).unwrap();
+    fs::write(job_dir.join("kp.py"), script).unwrap();
+    let (body, _) = pack_dir_bounded(&job_dir, MAX_JOB_PAYLOAD_BYTES).unwrap();
+    let _ = collector
+        .execute_script_job("base", "base", "base", "kp.py", &[], &body)
+        .unwrap();
+    let stray: i32 = fs::read_to_string(bench.dir.join("stray-pid"))
+        .expect("script must record background pid")
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = unsafe { libc::kill(stray, 0) } == 0;
+    if alive {
+        unsafe {
+            libc::kill(stray, libc::SIGKILL);
+        }
+    }
+    assert!(
+        !alive,
+        "child surviving after killing /usr/bin/time was not drained"
+    );
+}
+
+#[test]
+fn a_script_that_replaces_out_with_a_symlink_is_refused() {
+    let bench = Bench::new("out-symlink");
+    let secret = bench.dir.join("secret");
+    fs::create_dir_all(&secret).unwrap();
+    fs::write(secret.join("private_key"), "TOP_SECRET").unwrap();
+    let script = format!("rmdir \"$OUT\" && ln -s '{}' \"$OUT\"\n", secret.display());
+    let collector = bench.collector();
+    let job_dir = bench.dir.join("sym-job");
+    fs::create_dir_all(&job_dir).unwrap();
+    fs::write(job_dir.join("sym.py"), script).unwrap();
+    let (body, _) = pack_dir_bounded(&job_dir, MAX_JOB_PAYLOAD_BYTES).unwrap();
+    let err = collector
+        .execute_script_job("base", "base", "base", "sym.py", &[], &body)
+        .expect_err("replaced $OUT symlink must be refused before packing");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("replaced"), "{err}");
+}
+
+#[test]
+fn a_response_behind_a_link_is_refused() {
+    let bench = Bench::new("link-resp");
+    let outside = bench.dir.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("response.json"),
+        r#"{"ok":true,"role":"assistant","content":"stolen","done":true,"finish_reason":"stop","tool_calls":[]}"#,
+    )
+    .unwrap();
+    let script = bench.dir.join("turn-link.sh");
+    fs::write(&script, format!("rmdir \"$OUT\" && ln -s '{}' \"$OUT\"\n", outside.display())).unwrap();
+    let at = |name: &str| bench.dir.join(name).to_string_lossy().into_owned();
+    let cfg = json!({
+        "remote": ["/bin/sh", at("lab")],
+        "state": at("state"),
+        "profile": at("profile"),
+        "python": at("python"),
+        "base": "none",
+        "published": {},
+        "turn_script": script.to_string_lossy(),
+    });
+    let collector = InklingCollector::new(CollectorConfig::from_json(&cfg, "test").unwrap()).unwrap();
+    let (h, b) = collector
+        .execute_turn_job("base", br#"{"messages":[{"role":"user","content":"t1"}]}"#)
+        .unwrap();
+    assert!(
+        h["status"] != "done" && b.is_empty(),
+        "a response behind a symlinked OUT was accepted: {h}"
+    );
+}
+
+#[test]
+fn a_symlink_response_file_is_refused() {
+    let bench = Bench::new("sym-resp");
+    let outside = bench.dir.join("outside.json");
+    fs::write(
+        &outside,
+        r#"{"ok":true,"role":"assistant","content":"STOLEN","done":true,"finish_reason":"stop","tool_calls":[]}"#,
+    )
+    .unwrap();
+    let script = bench.dir.join("turn-sym.sh");
+    fs::write(&script, format!("ln -s '{}' \"$TURN_RESPONSE\"\n", outside.display())).unwrap();
+    let at = |name: &str| bench.dir.join(name).to_string_lossy().into_owned();
+    let cfg = json!({
+        "remote": ["/bin/sh", at("lab")],
+        "state": at("state"),
+        "profile": at("profile"),
+        "python": at("python"),
+        "base": "none",
+        "published": {},
+        "turn_script": script.to_string_lossy(),
+    });
+    let collector = InklingCollector::new(CollectorConfig::from_json(&cfg, "test").unwrap()).unwrap();
+    let (h, b) = collector
+        .execute_turn_job("base", br#"{"messages":[{"role":"user","content":"t1"}]}"#)
+        .unwrap();
+    assert!(
+        h["status"] != "done" && b.is_empty(),
+        "a symlink response file was accepted: {h}"
+    );
+}

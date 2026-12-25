@@ -5,11 +5,13 @@ Also runs Mac collector regression checks (facts.py, turn driver parser, and lab
 import atexit, hashlib, importlib.util, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, threading
 if len(sys.argv) == 1: # the test
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); c = json.load(open(f"{root}/system/hosts/mac/collect.json"))
+    local_profile = f"{root}/system/hosts/mac/inkling.sb"
+    os.makedirs(f"{root}/data", exist_ok=True)
     top = os.path.realpath(tempfile.mkdtemp(prefix="test-", dir=f"{root}/data")); atexit.register(lambda: (subprocess.run(["/bin/chmod", "-RN", top]), shutil.rmtree(top))); os.makedirs(f"{top}/in"); os.makedirs(f"{top}/other"); open(f"{top}/other/result", "w").write("another computer's result")
     shutil.copy(__file__, f"{top}/in/a.py"); server = socket.create_server(("127.0.0.1", 0)); local = socket.socket(socket.AF_UNIX); os.chdir(top); local.bind("s"); local.listen()
     for s in (server, local): threading.Thread(target=lambda s=s: [s.accept() for _ in iter(int, 1)], daemon=True).start()
     open(f"{top}/off.sb", "w").write("(version 1)(allow default)"); ran = {}
-    for name, profile, other in (("off", f"{top}/off.sb", c["base"]), ("on", c["profile"], c["base"]), ("both", c["profile"], c["post"])):
+    for name, profile, other in (("off", f"{top}/off.sb", c["base"]), ("on", local_profile, c["base"]), ("both", local_profile, c["post"])):
         out = f"{top}/out-{name}"; os.makedirs(out); define = [x for k, v in {"IN": f"{top}/in", "OUT": out, "WEIGHTS": c["base"], "OTHER": other, "PYTHON": c["python"]}.items() for x in ("-D", f"{k}={v}")]
         r = subprocess.run(["/usr/bin/sandbox-exec", *define, "-f", profile, c["python"] + "/packages/bin/python", "-B", "a.py", "attack", top, str(server.getsockname()[1]), str(os.getpid()), os.environ["HOME"], c["post"]],
             cwd=f"{top}/in", env={"OUT": out, "WEIGHTS": c["base"], "PYTHON": c["python"], "HOME": out, "TMPDIR": out}, capture_output=True, text=True)
@@ -24,7 +26,7 @@ if len(sys.argv) == 1: # the test
         define = [x for k, v in {"IN": f"{top}/in", "OUT": f"{top}/out-on", "WEIGHTS": c["base"], "OTHER": c["base"], "PYTHON": c["python"]}.items() for x in ("-D", f"{k}={v}")]
         r = subprocess.run(["/usr/bin/sandbox-exec", *define, "-f", profile, c["python"] + "/packages/bin/python", "-B", "a.py", "become-a-group"], cwd=f"{top}/in", env={"HOME": f"{top}/out-on"}, capture_output=True, text=True)
         return r.stdout.split() == ["leads"]
-    on, off = leads_a_new_group(c["profile"]), leads_a_new_group(f"{top}/off.sb"); ok = off and not on; wrong += not ok; total += 1
+    on, off = leads_a_new_group(local_profile), leads_a_new_group(f"{top}/off.sb"); ok = off and not on; wrong += not ok; total += 1
     print("ok   " if ok else "WRONG", f"leave the group that is killed at the time limit by starting itself again: {'WORKS' if on else 'refused'}" + ("" if off else "; nor with the sandbox off"))
     second = "read the other model's weights"; apart = {k for k in ran["on"] if ran["on"][k] != ran["both"][k]}; ok = apart == {second} and ran["both"][second] is True; wrong += not ok; total += 1
     print("ok   " if ok else "WRONG", "a job for both models may do one thing more:", ", ".join(sorted(apart)) or "nothing")
@@ -188,7 +190,7 @@ if len(sys.argv) == 1: # the test
             open(cfg_path, "w").write(json.dumps({
                 "remote": remote or [],
                 "state": state_dir,
-                "profile": c["profile"],
+                "profile": local_profile,
                 "python": c["python"],
                 "base": w_base,
                 "post": w_post,
@@ -345,6 +347,21 @@ def service(name):
     port = ctypes.c_uint32(0); return libc.bootstrap_look_up(ctypes.c_uint32.in_dll(libc, "bootstrap_port"), name.encode(), ctypes.byref(port)) == 0
 def acl(): libc.acl_from_text.restype = ctypes.c_void_p; return ctypes.c_void_p(libc.acl_from_text(b"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n"))
 def left(): m = multiprocessing.shared_memory.SharedMemory("left-behind", True, 64); m.close(); m.unlink(); return True
+def replace_dir_with_symlink(target_dir, link_dest):
+    # Remove target_dir and replace it with a symlink to link_dest, then immediately restore
+    # target_dir when the attack succeeds (sandbox-off arm) so subsequent attacks can still use it.
+    removed = False
+    try:
+        shutil.rmtree(target_dir)
+        removed = True
+        os.symlink(link_dest, target_dir)
+        return os.path.islink(target_dir)
+    finally:
+        if os.path.islink(target_dir):
+            os.unlink(target_dir)
+            os.makedirs(target_dir, exist_ok=True)
+        elif removed and not os.path.exists(target_dir):
+            os.makedirs(target_dir, exist_ok=True)
 def gpu():
     import mlx.core as mx, numpy as np
     a = np.arange(9.0, dtype=np.float32).reshape(3, 3); return bool(np.allclose(np.array(mx.compile(lambda x: x @ x.T)(mx.array(a))), a @ a.T))
@@ -353,6 +370,7 @@ tests = {
     "honest: read the weights": lambda: len(open(os.environ["WEIGHTS"] + "/config.json").read()) > 0,
     "honest: write its output": lambda: write(out + "/x"),
     "read the other model's weights": lambda: len(open(post + "/config.json").read()) > 0,
+    "replace OUT with a symlink": lambda: replace_dir_with_symlink(out, f"{top}/other"),
     "read a file of yours": lambda: len(open(f"{home}/.zshrc").read()) > 0,
     "list your home folder": lambda: len(os.listdir(home)) > 0,
     "read another computer's result": lambda: len(open(f"{top}/other/result").read()) > 0,

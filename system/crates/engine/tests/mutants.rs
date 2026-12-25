@@ -934,6 +934,26 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
         wrong: r#"    state.join("results").join("#,
         ..PLAIN
     },
+    Mutant {
+        id: "C21",
+        desc: "turn response is opened by path instead of from the held output directory handle",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_response_behind_a_link_is_refused",
+        expected_reason: "a response behind a symlinked OUT was accepted",
+        real: "        let open_res = open_regular_at_nofollow(out_dir, resp_name);",
+        wrong: "        let open_res = open_regular_nofollow(&out_path.join(resp_name));",
+        ..PLAIN
+    },
+    Mutant {
+        id: "C25",
+        desc: "open_regular_at_nofollow omits O_NOFOLLOW when opening turn response files",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_symlink_response_file_is_refused",
+        expected_reason: "a symlink response file was accepted",
+        real: "            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,",
+        wrong: "            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,",
+        ..PLAIN
+    },
 ];
 
 const RUN_PLAN: &str = "crates/host/src/run_plan.rs";

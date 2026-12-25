@@ -6,6 +6,7 @@
 (allow file-map-executable (subpath "/System") (subpath "/usr/lib") (subpath (param "PYTHON")))
 (allow file-read* (subpath (param "IN")) (subpath (param "OUT")) (subpath (param "WEIGHTS")) (subpath (param "OTHER")) (subpath (param "PYTHON")))
 (allow file-write* (subpath (param "OUT")) (literal "/dev/null"))
+(deny file-write-unlink file-write-create (literal (param "OUT")))           ; never remove or replace OUT itself with a symlink
 (deny file-write-flags file-write-acl file-write-owner file-write-setugid)   ; nor mark a file so that it can't be deleted
 (allow file-read* (literal "/") (subpath "/System") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/private/var/db/dyld") (subpath "/private/var/db/timezone")
   (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom") (literal "/private/etc/localtime"))
