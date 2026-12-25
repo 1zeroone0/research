@@ -45,7 +45,7 @@ use std::{
     fs::{self, File},
     io::{self, Cursor, Read},
     panic::{self, AssertUnwindSafe},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{mpsc, Arc, Mutex, PoisonError},
     thread,
     time::Duration,
@@ -274,7 +274,6 @@ pub fn validate_plan_schedulable(
 /// Production Linux/systemd host adapter for `lab_engine::engine::Engine`.
 pub struct SystemdHost {
     plan: PlanIndex,
-    state_root: PathBuf,
     cost_model: CostModel,
     known_attempts: BTreeMap<usize, (u64, u64)>,
     last_terminal_failures: BTreeMap<(usize, u64), TerminalFailure>,
@@ -290,7 +289,6 @@ pub struct SystemdHost {
 struct LaunchJob {
     owner: PlanOwner,
     definition: Value,
-    state_root: PathBuf,
     index: Arc<Mutex<RunIndex>>,
 }
 
@@ -312,7 +310,7 @@ impl LaunchJob {
             self.launch(&mut failed_asks).inspect_err(|_| {
                 // Here it holds up nobody. If it fails, the engine tries again.
                 let PlanOwner { plan_id, node, .. } = &self.owner;
-                if let Err(e) = stop_computer_of(&self.state_root, plan_id, *node) {
+                if let Err(e) = stop_computer_of(plan_id, *node) {
                     eprintln!("node {node} stop: {e}");
                 }
             })
@@ -347,8 +345,8 @@ impl LaunchJob {
 }
 
 /// Turns off the computer that a plan has on for a node, if there is one.
-fn stop_computer_of(state_root: &Path, plan_id: &str, node: usize) -> io::Result<()> {
-    for on in computers_on(Path::new(LAB_RUNTIME_ROOT), state_root, plan_id)? {
+fn stop_computer_of(plan_id: &str, node: usize) -> io::Result<()> {
+    for on in computers_on(Path::new(LAB_RUNTIME_ROOT), Path::new(LAB_STATE_ROOT), plan_id)? {
         if on.node == node {
             lab::stop_run(&on.run_name, Some(plan_id))?;
         }
@@ -357,16 +355,9 @@ fn stop_computer_of(state_root: &Path, plan_id: &str, node: usize) -> io::Result
 }
 
 impl SystemdHost {
-    /// `state_root` moves only what this file reads and writes itself. Computers are always made and
-    /// started under the folders in `roots.rs`, so on Linux a test must not launch through this.
-    pub fn for_plan(
-        plan: PlanIndex,
-        state_root: impl Into<PathBuf>,
-        known_attempts: BTreeMap<usize, (u64, u64)>,
-    ) -> Self {
+    pub fn for_plan(plan: PlanIndex, known_attempts: BTreeMap<usize, (u64, u64)>) -> Self {
         Self {
             plan,
-            state_root: state_root.into(),
             cost_model: CostModel::default(),
             known_attempts,
             last_terminal_failures: BTreeMap::new(),
@@ -407,7 +398,7 @@ impl SystemdHost {
     /// Finishes the starts that an earlier process of this plan had under way when it died. What it had
     /// yet to stop, the engine stops: its attempt is still active.
     pub fn take_up_starts(&self, plan_id: &str) -> io::Result<()> {
-        let mut ours = computers_on(Path::new(LAB_RUNTIME_ROOT), &self.state_root, plan_id)?;
+        let mut ours = computers_on(Path::new(LAB_RUNTIME_ROOT), Path::new(LAB_STATE_ROOT), plan_id)?;
         ours.retain(|on| self.known_attempts.contains_key(&on.node));
         side_by_side(&ours, |on| {
             let run = &on.run_name;
@@ -449,7 +440,7 @@ impl HostAdapter for SystemdHost {
             let Some(&(attempt, worker_epoch)) = self.known_attempts.get(&node) else {
                 continue;
             };
-            if lab::has_runtime_dir(&c.run) && !is_on_for(&self.state_root, &c.run, plan_id)? {
+            if lab::has_runtime_dir(&c.run) && !is_on_for(&c.run, plan_id)? {
                 snap.taken.insert((node, attempt)); // it went off, and someone else turned it on since
                 continue;
             }
@@ -472,7 +463,7 @@ impl HostAdapter for SystemdHost {
                 continue;
             }
             let cost_micros = estimate_attempt_cost_micros(
-                &self.state_root,
+                Path::new(LAB_STATE_ROOT),
                 &c.run,
                 c,
                 &self.plan.specs[node],
@@ -485,7 +476,7 @@ impl HostAdapter for SystemdHost {
                 snap.live_units.push(LiveUnit { node, attempt, worker_epoch, run_name });
                 continue;
             }
-            let sealed = match seal(&self.state_root, &c.run) {
+            let sealed = match seal(&c.run) {
                 Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
                     snap.taken.insert((node, attempt));
                     continue;
@@ -523,7 +514,6 @@ impl HostAdapter for SystemdHost {
         let job = LaunchJob {
             owner: PlanOwner { plan_id: launch.plan_id.to_owned(), node, attempt },
             definition: launch.definition.clone(),
-            state_root: self.state_root.clone(),
             index: Arc::clone(&self.index),
         };
         let report = self.reports.0.clone();
@@ -544,13 +534,14 @@ impl HostAdapter for SystemdHost {
     }
 
     fn stop_attempt(&mut self, plan_id: &str, node: usize, _attempt: u64) -> io::Result<()> {
-        stop_computer_of(&self.state_root, plan_id, node)
+        stop_computer_of(plan_id, node)
     }
 }
 
 /// The hash of a computer's evidence, or `None` if it isn't what it was when it was sealed. If someone
 /// has turned the computer on again, that is an error of kind `ResourceBusy`.
-fn seal(state_root: &Path, run_name: &str) -> io::Result<Option<String>> {
+fn seal(run_name: &str) -> io::Result<Option<String>> {
+    let state_root = Path::new(LAB_STATE_ROOT);
     let run_dir = state_root.join("runs").join(run_name);
     let _one_at_a_time = computer::acquire_run_lock(run_name)?;
     if lab::has_runtime_dir(run_name) {
@@ -571,8 +562,8 @@ fn seal(state_root: &Path, run_name: &str) -> io::Result<Option<String>> {
 }
 
 /// Whether the plan is the one that turned the computer on last.
-fn is_on_for(state_root: &Path, run_name: &str, plan_id: &str) -> io::Result<bool> {
-    let owner = PlanOwner::read(&state_root.join("runs").join(run_name))?;
+fn is_on_for(run_name: &str, plan_id: &str) -> io::Result<bool> {
+    let owner = PlanOwner::read(&Path::new(LAB_STATE_ROOT).join("runs").join(run_name))?;
     Ok(owner.is_some_and(|o| o.plan_id == plan_id))
 }
 
@@ -600,7 +591,7 @@ type HostEngine = Engine<FileWalStore, SystemdHost, FileMetricsSink>;
 
 /// Executes a plan using `Engine<FileWalStore, SystemdHost, FileMetricsSink>`.
 pub fn run_plan(plan_path: &str) -> io::Result<()> {
-    let mut run = PlanRun::open(plan_path, Path::new(LAB_STATE_ROOT))?;
+    let mut run = PlanRun::open(plan_path)?;
     run.carry_out()?;
     mark_plan_ended(plan_path)?;
     let (computers, finished) = run.count_finished();
@@ -612,7 +603,6 @@ pub fn run_plan(plan_path: &str) -> io::Result<()> {
 struct PlanRun {
     engine: HostEngine,
     plan_id: String,
-    state_root: PathBuf,
     cost_model: CostModel,
     /// Agents that could not be asked, by node and attempt. They are not asked again in that attempt.
     unaskable: BTreeSet<(usize, u64, String)>,
@@ -646,7 +636,7 @@ enum Asked {
 
 impl PlanRun {
     /// Reads and checks the plan, then opens its WAL and reconciles it with this machine.
-    fn open(plan_path: &str, state_root: &Path) -> io::Result<Self> {
+    fn open(plan_path: &str) -> io::Result<Self> {
         let raw_plan = fs::read(plan_path)?;
         let plan_val: Value = serde_json::from_slice(&raw_plan)
             .map_err(|e| config_error(format!("invalid plan JSON {plan_path}: {e}")))?;
@@ -655,6 +645,7 @@ impl PlanRun {
             .map_err(|e| config_error(format!("invalid plan {plan_path}: {e}")))?;
         let plan_id = plan.plan_id.clone();
 
+        let state_root = Path::new(LAB_STATE_ROOT);
         let plans_dir = state_root.join("plans");
         fs::create_dir_all(&plans_dir)?;
 
@@ -699,12 +690,11 @@ impl PlanRun {
             busy_retry_ms: BUSY_RETRY_MS,
         };
         let metrics = FileMetricsSink::open(&plans_dir.join(format!("{plan_id}.metrics.jsonl")))?;
-        let host = SystemdHost::for_plan(plan.clone(), state_root, known_attempts);
+        let host = SystemdHost::for_plan(plan.clone(), known_attempts);
         host.take_up_starts(&plan_id)?;
         Ok(Self {
             engine: Engine::open(plan, store, host, metrics, cfg, unix_timestamp_ms())?,
             plan_id,
-            state_root: state_root.to_path_buf(),
             cost_model,
             unaskable: BTreeSet::new(),
         })
@@ -771,7 +761,7 @@ impl PlanRun {
                 )?;
                 continue;
             };
-            if lab::has_runtime_dir(&run.run) && !is_on_for(&self.state_root, &run.run, &self.plan_id)? {
+            if lab::has_runtime_dir(&run.run) && !is_on_for(&run.run, &self.plan_id)? {
                 // It went off, and someone else turned it on since. Its node waits for it like any other.
                 let (epoch, now_ms) = (at.worker_epoch, unix_timestamp_ms());
                 any_settled |= self
@@ -849,17 +839,17 @@ impl PlanRun {
     fn record_outcome(&mut self, e: &EndedAttempt<'_>) -> io::Result<bool> {
         let (at, c, run_name) = (e.at, e.run, e.run.run.as_str());
         let now_ms = unix_timestamp_ms();
-        for pool in detect_rate_limited_pools(&self.state_root, run_name, c) {
+        for pool in detect_rate_limited_pools(Path::new(LAB_STATE_ROOT), run_name, c) {
             self.engine.on_provider_rate_limit(pool, 0, now_ms);
         }
         let cost_micros = estimate_attempt_cost_micros(
-            &self.state_root,
+            Path::new(LAB_STATE_ROOT),
             run_name,
             c,
             &self.engine.plan().specs[at.node],
             &self.cost_model,
         );
-        let sealed = match seal(&self.state_root, run_name) {
+        let sealed = match seal(run_name) {
             Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Ok(false),
             sealed => sealed?,
         };
@@ -966,7 +956,10 @@ mod machine_tests;
 mod tests {
     use super::*;
     use lab_primitives::schema::computer_id;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

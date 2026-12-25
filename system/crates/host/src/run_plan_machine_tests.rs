@@ -21,7 +21,7 @@ fn child() {
     be_a_child(|words| match words {
         ["run", plan] => {
             let path = format!("{LAB_STATE_ROOT}/plans/{plan}.json");
-            let mut run = PlanRun::open(&path, Path::new(LAB_STATE_ROOT))?;
+            let mut run = PlanRun::open(&path)?;
             run.carry_out()?;
             Ok(format!("{} finished", run.count_finished().1))
         }
@@ -35,7 +35,7 @@ fn child() {
             PlanOwner::replace(&Path::new(LAB_STATE_ROOT).join("runs").join(run), Some(&owner))?;
             Ok("claimed".to_owned())
         }
-        ["seal", run] => Ok(match seal(Path::new(LAB_STATE_ROOT), run) {
+        ["seal", run] => Ok(match seal(run) {
             Err(e) if e.kind() == io::ErrorKind::ResourceBusy => "it is on".to_owned(),
             sealed => format!("sealed {}", sealed?.is_some()),
         }),

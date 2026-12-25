@@ -962,8 +962,8 @@ const HOST_MUTANTS: &[Mutant] = &[
         file: RUN_PLAN,
         test_filter: "run_plan::machine_tests::a_computer_that_another_plan",
         expected_reason: "a plan used a computer that another plan works in",
-        real: "            if lab::has_runtime_dir(&c.run) && !is_on_for(&self.state_root, &c.run, plan_id)? {",
-        wrong: "            if false && lab::has_runtime_dir(&c.run) && !is_on_for(&self.state_root, &c.run, plan_id)? {",
+        real: "            if lab::has_runtime_dir(&c.run) && !is_on_for(&c.run, plan_id)? {",
+        wrong: "            if false && lab::has_runtime_dir(&c.run) && !is_on_for(&c.run, plan_id)? {",
         ..PLAIN
     },
     Mutant {
