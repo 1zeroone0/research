@@ -296,14 +296,14 @@ if len(sys.argv) == 1: # the test
                     }
                 return _kept
 
-            new_payload = 'FIXED {"results":"new","seconds":{"a":1.5}}'
-            old_payload = 'FIXED {"results":"old","seconds":{"a":2.5}}'
+            new_payload = 'FIXED {"seconds": {"a": 1.5}, "results": "new"}'
+            old_payload = 'FIXED {"seconds": {"a": 2.5}, "results": "old"}'
             mod.kept = mock_kept_from({"./trace/main/main.jsonl": new_payload})
-            assert mod.fixed_work_entry("r0001") == {"results": "new", "seconds": {"a": 1.5}}
+            assert mod.fixed_work_entry("r0001") == {"seconds": {"a": 1.5}, "results": "new"}
             mod.kept = mock_kept_from({"./trace/main.jsonl": old_payload})
-            assert mod.fixed_work_entry("r0002") == {"results": "old", "seconds": {"a": 2.5}}
+            assert mod.fixed_work_entry("r0002") == {"seconds": {"a": 2.5}, "results": "old"}
             mod.kept = mock_kept_from({"./trace/main/main.jsonl": new_payload, "./trace/main.jsonl": old_payload})
-            assert mod.fixed_work_entry("r0003") == {"results": "new", "seconds": {"a": 1.5}}
+            assert mod.fixed_work_entry("r0003") == {"seconds": {"a": 1.5}, "results": "new"}
             mod.kept = mock_kept_from({})
             assert mod.fixed_work_entry("r0004") is None
         finally:
