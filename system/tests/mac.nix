@@ -13,7 +13,7 @@ in
   environment.systemPackages = [ labCollectPkg ];
   environment.etc."mac.json".text = builtins.toJSON {
     remote = [ "/run/wrappers/bin/sudo" "-n" "/run/current-system/sw/bin/lab" ]; state = "/home/engineer/jobs";
-    profile = "none"; base = "none"; post = "none"; python = pkgs.runCommand "python" { } "mkdir -p $out/packages/bin; ln -s ${pkgs.python3}/bin/python3 $out/packages/bin/python";
+    profile = "none"; base = "none"; post = "none"; published = { }; python = pkgs.runCommand "python" { } "mkdir -p $out/packages/bin; ln -s ${pkgs.python3}/bin/python3 $out/packages/bin/python";
   };
   systemd.tmpfiles.rules = [
     "L+ /usr/bin/tar - - - - ${pkgs.gnutar}/bin/tar"

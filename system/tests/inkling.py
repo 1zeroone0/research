@@ -154,8 +154,14 @@ if len(sys.argv) == 1: # the test
 
         w_base, w_post = f"{top}/w-base", f"{top}/w-post"
         os.makedirs(w_base); os.makedirs(w_post)
-        open(f"{w_base}/model.safetensors", "wb").write(b"BASE" * 64)
-        open(f"{w_post}/model.safetensors", "wb").write(b"POST" * 64)
+        base_bytes, post_bytes = b"BASE" * 64, b"POST" * 64
+        open(f"{w_base}/model.safetensors", "wb").write(base_bytes)
+        open(f"{w_post}/model.safetensors", "wb").write(post_bytes)
+        published = {
+            "base": {"model.safetensors": hashlib.sha256(base_bytes).hexdigest()},
+            "post": {"model.safetensors": hashlib.sha256(post_bytes).hexdigest()},
+        }
+        assert "base" in c.get("published", {}) and "post" in c.get("published", {}), "collect.json missing published digests"
 
         def write_turn_cfg(name, script_body, remote=None):
             script_path = f"{top}/turn-{name}.py"
@@ -169,6 +175,7 @@ if len(sys.argv) == 1: # the test
                 "python": c["python"],
                 "base": w_base,
                 "post": w_post,
+                "published": published,
                 "turn_script": script_path,
             }))
             return cfg_path, state_dir

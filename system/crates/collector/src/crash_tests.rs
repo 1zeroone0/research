@@ -60,7 +60,7 @@ impl Bench {
         let at = |name: &str| self.dir.join(name).to_string_lossy().into_owned();
         let config = json!({
             "remote": ["/bin/sh", at("lab")], "state": at("state"), "profile": at("profile"),
-            "python": at("python"), "base": base,
+            "python": at("python"), "base": base, "published": {},
         });
         InklingCollector::new(CollectorConfig::from_json(&config, "test").unwrap()).unwrap()
     }

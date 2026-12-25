@@ -894,6 +894,16 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
 "#,
         ..PLAIN
     },
+    Mutant {
+        id: "C9",
+        desc: "verify_checkpoint_weights skips comparing digests against published",
+        file: COLLECTOR,
+        test_filter: "collector::tests::verify_checkpoint_weights_enforces_published_digests",
+        expected_reason: "swapped base and post directories must be refused",
+        real: "        if &found_hex != expected {",
+        wrong: "        if false && &found_hex != expected {",
+        ..PLAIN
+    },
 ];
 
 const RUN_PLAN: &str = "crates/host/src/run_plan.rs";

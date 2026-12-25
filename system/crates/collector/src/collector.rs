@@ -4,11 +4,11 @@
 
 use lab_primitives::{
     decode_hex_32, encode_hex, invalid_data_error, io_error, is_valid_checkpoint_name,
-    is_valid_hex16, is_valid_run_name, is_valid_worker_id, job_content_hash,
-    open_regular_nofollow, parse_run_number, read_frame_bounded, read_truncated_excerpt,
-    sha256_length_prefixed, wait_process_group_timeout, write_file_atomic_with, write_frame,
-    Journal, JournalAdmission, MAX_JOB_PAYLOAD_BYTES, MAX_JOB_RESULT_BYTES,
-    MAX_TURN_REQUEST_BYTES,
+    is_valid_hex16, is_valid_relative_subpath, is_valid_run_name, is_valid_worker_id,
+    job_content_hash, open_regular_nofollow, parse_run_number, read_frame_bounded,
+    read_truncated_excerpt, sha256_length_prefixed, wait_process_group_timeout,
+    write_file_atomic_with, write_frame, Journal, JournalAdmission, MAX_JOB_PAYLOAD_BYTES,
+    MAX_JOB_RESULT_BYTES, MAX_TURN_REQUEST_BYTES,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -503,6 +503,7 @@ pub struct CollectorConfig {
     pub profile: String,
     pub python: String,
     pub checkpoints: BTreeMap<String, String>,
+    pub published: BTreeMap<String, BTreeMap<String, String>>,
     pub verify_weights: bool,
     pub worker_id: String,
     pub turn_script: Option<String>,
@@ -573,6 +574,50 @@ impl CollectorConfig {
             )));
         }
 
+        let mut published = BTreeMap::new();
+        if let Some(pub_val) = v.get("published").filter(|val| !val.is_null()) {
+            let obj = pub_val
+                .as_object()
+                .ok_or_else(|| io_error(format!("published in {source} must be a JSON object")))?;
+            for (ckpt_name, files_val) in obj {
+                if !is_valid_checkpoint_name(ckpt_name) {
+                    return Err(io_error(format!(
+                        "invalid published checkpoint name {ckpt_name:?} in {source}"
+                    )));
+                }
+                let files_obj = files_val.as_object().ok_or_else(|| {
+                    io_error(format!(
+                        "published.{ckpt_name} in {source} must be an object mapping file -> sha256"
+                    ))
+                })?;
+                if files_obj.is_empty() {
+                    return Err(io_error(format!(
+                        "published.{ckpt_name} in {source} must list at least one .safetensors file"
+                    )));
+                }
+                let mut digests = BTreeMap::new();
+                for (rel, sha_val) in files_obj {
+                    if !is_valid_relative_subpath(rel) || !rel.ends_with(".safetensors") {
+                        return Err(io_error(format!(
+                            "invalid published safetensors path {rel:?} for '{ckpt_name}' in {source}"
+                        )));
+                    }
+                    let sha = sha_val.as_str().ok_or_else(|| {
+                        io_error(format!(
+                            "published.{ckpt_name}.{rel} in {source} must be a sha256 hex string"
+                        ))
+                    })?;
+                    if decode_hex_32(sha).is_none() {
+                        return Err(io_error(format!(
+                            "invalid sha256 digest for published.{ckpt_name}.{rel} in {source}"
+                        )));
+                    }
+                    digests.insert(rel.clone(), sha.to_owned());
+                }
+                published.insert(ckpt_name.clone(), digests);
+            }
+        }
+
         let verify_weights = match v.get("verify_weights") {
             None | Some(Value::Null) => true,
             Some(Value::Bool(b)) => *b,
@@ -628,6 +673,7 @@ impl CollectorConfig {
             profile,
             python,
             checkpoints,
+            published,
             verify_weights,
             worker_id,
             turn_script,
@@ -996,14 +1042,16 @@ fn hash_file_chunked(path: &Path, expected_size: u64, buf: &mut [u8]) -> io::Res
 
 /// Computes deterministic chunked SHA-256 digests over every configured checkpoint whose path is
 /// not the explicit test stand-in `"none"`, cached in `<state_dir>/weight-hashes.json` keyed by
-/// `(canonical_path, file_size, mtime_sec, mtime_nsec, ino)`.
+/// `(canonical_path, file_size, mtime_sec, mtime_nsec, ino)`, and verifies every checkpoint's
+/// exact set of `.safetensors` file digests against `published`.
 ///
-/// Fails closed if any non-`"none"` checkpoint directory is missing or contains zero `.safetensors`
-/// files, and rejects any shard SHA-256 set overlap between `"base"` and `"post"` (even under
-/// renamed shard filenames).
+/// Fails closed if any non-`"none"` checkpoint has no `published` entry, its directory is missing
+/// or contains zero `.safetensors` files, any expected file is missing, any extra `.safetensors`
+/// file is present, or any digest differs from `published`.
 pub fn verify_checkpoint_weights(
     state_dir: &Path,
     checkpoints: &BTreeMap<String, String>,
+    published: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> io::Result<BTreeMap<String, String>> {
     fs::create_dir_all(state_dir)?;
     let cache_path = state_dir.join("weight-hashes.json");
@@ -1011,12 +1059,16 @@ pub fn verify_checkpoint_weights(
     let mut cache_dirty = false;
     let mut chunk_buf: Option<Vec<u8>> = None;
     let mut verified = BTreeMap::new();
-    let mut per_ckpt_files: BTreeMap<String, BTreeMap<String, [u8; 32]>> = BTreeMap::new();
 
     for (name, dir_str) in checkpoints {
         if dir_str == "none" {
             continue; // explicit test stand-in (e.g., tests/mac.nix)
         }
+        let expected = published.get(name).ok_or_else(|| {
+            io_error(format!(
+                "checkpoint '{name}' has no published digests configured"
+            ))
+        })?;
         let dir = Path::new(dir_str);
         if !dir.is_dir() {
             return Err(io_error(format!(
@@ -1081,44 +1133,23 @@ pub fn verify_checkpoint_weights(
             shard_hashes.insert(rel.clone(), file_sha);
         }
 
-        let ckpt_digest: [u8; 32] = ckpt_hasher.finalize().into();
-        verified.insert(name.clone(), encode_hex(&ckpt_digest));
-        per_ckpt_files.insert(name.clone(), shard_hashes);
-    }
+        if cache_dirty {
+            save_weight_cache(&cache_path, &cache)?;
+            cache_dirty = false;
+        }
 
-    if cache_dirty {
-        save_weight_cache(&cache_path, &cache)?;
-    }
-
-    if let (Some(base_sha), Some(post_sha)) = (verified.get("base"), verified.get("post")) {
-        if base_sha == post_sha {
+        let found_hex: BTreeMap<String, String> = shard_hashes
+            .iter()
+            .map(|(f, h)| (f.clone(), encode_hex(h)))
+            .collect();
+        if &found_hex != expected {
             return Err(io_error(format!(
-                "checkpoint weight collision: 'base' ({}) and 'post' ({}) have identical safetensors SHA-256 {base_sha}",
-                checkpoints.get("base").map(String::as_str).unwrap_or(""),
-                checkpoints.get("post").map(String::as_str).unwrap_or(""),
+                "'{name}' isn't the published checkpoint: found {found_hex:?}, expected {expected:?}"
             )));
         }
-        // Check shard SHA-256 sets for ANY overlap (catches identical tensor bytes even under renamed shard filenames).
-        if let (Some(base_shards), Some(post_shards)) =
-            (per_ckpt_files.get("base"), per_ckpt_files.get("post"))
-        {
-            let base_set: BTreeSet<[u8; 32]> = base_shards.values().copied().collect();
-            let post_set: BTreeSet<[u8; 32]> = post_shards.values().copied().collect();
-            if let Some(shared_sha) = base_set.intersection(&post_set).next() {
-                let base_rel = base_shards
-                    .iter()
-                    .find_map(|(k, v)| (v == shared_sha).then_some(k.as_str()))
-                    .unwrap_or("?");
-                let post_rel = post_shards
-                    .iter()
-                    .find_map(|(k, v)| (v == shared_sha).then_some(k.as_str()))
-                    .unwrap_or("?");
-                return Err(io_error(format!(
-                    "checkpoint weight collision: 'base' shard '{base_rel}' and 'post' shard '{post_rel}' share identical safetensors SHA-256 {}",
-                    encode_hex(shared_sha)
-                )));
-            }
-        }
+
+        let ckpt_digest: [u8; 32] = ckpt_hasher.finalize().into();
+        verified.insert(name.clone(), encode_hex(&ckpt_digest));
     }
 
     Ok(verified)
@@ -1882,7 +1913,11 @@ impl InklingCollector {
         if !self.config.verify_weights {
             return Ok(BTreeMap::new());
         }
-        verify_checkpoint_weights(&self.config.state, &self.config.checkpoints)
+        verify_checkpoint_weights(
+            &self.config.state,
+            &self.config.checkpoints,
+            &self.config.published,
+        )
     }
 
     fn prepare_work_dirs(&self) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
@@ -2582,38 +2617,25 @@ mod tests {
     }
 
     #[test]
-    fn weight_hash_detects_identical_header_tensor_swap_renamed_shards_and_missing_dirs() {
-        let tmp = TempDir::new("weight-swap");
+    fn verify_checkpoint_weights_enforces_published_digests() {
+        let tmp = TempDir::new("weight-published");
         let state = tmp.0.join("state");
         let base_dir = tmp.0.join("base");
         let post_dir = tmp.0.join("post");
         fs::create_dir_all(&base_dir).unwrap();
         fs::create_dir_all(&post_dir).unwrap();
 
-        // Fail closed on empty checkpoint directory (0 .safetensors files) and nonexistent directory!
-        let mut empty_ckpts = BTreeMap::new();
-        empty_ckpts.insert("base".to_owned(), base_dir.to_string_lossy().into_owned());
-        assert!(
-            verify_checkpoint_weights(&state, &empty_ckpts).is_err(),
-            "checkpoint dir with 0 safetensors must fail closed"
-        );
-        let mut missing_ckpts = BTreeMap::new();
-        missing_ckpts.insert(
-            "base".to_owned(),
-            tmp.0.join("does-not-exist").to_string_lossy().into_owned(),
-        );
-        assert!(
-            verify_checkpoint_weights(&state, &missing_ckpts).is_err(),
-            "nonexistent checkpoint dir must fail closed"
-        );
+        let sha_hex = |bytes: &[u8]| encode_hex(&Sha256::digest(bytes));
 
         // Identical safetensors header and byte length, differing by 1 byte inside tensor payload.
         let mut base_payload = vec![0x42u8; 64 * 1024];
         let mut post_payload = base_payload.clone();
         post_payload[50_000] ^= 0x01;
+        let mtp_payload = vec![0x99u8; 4096];
 
         let base_st = make_safetensors(&base_payload);
         let post_st = make_safetensors(&post_payload);
+        let mtp_st = make_safetensors(&mtp_payload);
         assert_eq!(base_st.len(), post_st.len());
         let hdr_len = u64::from_le_bytes(base_st[..8].try_into().unwrap()) as usize;
         assert_eq!(
@@ -2622,71 +2644,112 @@ mod tests {
             "headers must be byte-for-byte identical"
         );
 
+        let published = BTreeMap::from([
+            (
+                "base".to_owned(),
+                BTreeMap::from([("model-00001-of-00001.safetensors".to_owned(), sha_hex(&base_st))]),
+            ),
+            (
+                "post".to_owned(),
+                BTreeMap::from([
+                    ("model-00001-of-00001.safetensors".to_owned(), sha_hex(&post_st)),
+                    ("mtp.safetensors".to_owned(), sha_hex(&mtp_st)),
+                ]),
+            ),
+        ]);
+
+        // Fail closed on empty checkpoint directory and nonexistent directory.
+        let empty_ckpts = BTreeMap::from([("base".to_owned(), base_dir.to_string_lossy().into_owned())]);
+        assert!(
+            verify_checkpoint_weights(&state, &empty_ckpts, &published).is_err(),
+            "checkpoint dir with 0 safetensors must fail closed"
+        );
+        let missing_ckpts = BTreeMap::from([(
+            "base".to_owned(),
+            tmp.0.join("does-not-exist").to_string_lossy().into_owned(),
+        )]);
+        assert!(
+            verify_checkpoint_weights(&state, &missing_ckpts, &published).is_err(),
+            "nonexistent checkpoint dir must fail closed"
+        );
+
         let base_file = base_dir.join("model-00001-of-00001.safetensors");
         let post_file = post_dir.join("model-00001-of-00001.safetensors");
+        let mtp_file = post_dir.join("mtp.safetensors");
         fs::write(&base_file, &base_st).unwrap();
         fs::write(&post_file, &post_st).unwrap();
+        fs::write(&mtp_file, &mtp_st).unwrap();
 
-        let mut ckpts = BTreeMap::new();
-        ckpts.insert("base".to_owned(), base_dir.to_string_lossy().into_owned());
-        ckpts.insert("post".to_owned(), post_dir.to_string_lossy().into_owned());
-        ckpts.insert("standin".to_owned(), "none".to_owned());
+        let ckpts = BTreeMap::from([
+            ("base".to_owned(), base_dir.to_string_lossy().into_owned()),
+            ("post".to_owned(), post_dir.to_string_lossy().into_owned()),
+            ("standin".to_owned(), "none".to_owned()),
+        ]);
 
-        // 1. Distinct tensor payloads produce strictly distinct hashes; explicit "none" is skipped.
-        let hashes1 = verify_checkpoint_weights(&state, &ckpts).unwrap();
+        // 1. Valid pair matching published digests passes (cold and warm cache); "none" skipped.
+        let hashes1 = verify_checkpoint_weights(&state, &ckpts, &published).unwrap();
         assert_eq!(hashes1.len(), 2);
-        assert_ne!(
-            hashes1["base"], hashes1["post"],
-            "1-byte tensor diff must yield distinct checkpoint hashes"
-        );
+        assert_ne!(hashes1["base"], hashes1["post"]);
         assert!(state.join("weight-hashes.json").is_file());
-
-        // 2. Warm cache returns identical hashes.
-        let hashes2 = verify_checkpoint_weights(&state, &ckpts).unwrap();
+        let hashes2 = verify_checkpoint_weights(&state, &ckpts, &published).unwrap();
         assert_eq!(hashes1, hashes2);
 
-        // 3. Swap Post's tensor bytes to match Base's exact bytes (via atomic rename -> new ino).
-        write_file_atomic_with(&post_file, |f| f.write_all(&base_st)).unwrap();
-        let err = verify_checkpoint_weights(&state, &ckpts)
-            .expect_err("Base==Post weight collision must be rejected immediately");
+        // 2. Missing published entry fails closed.
+        let mut incomplete_pub = published.clone();
+        incomplete_pub.remove("post");
+        let err_missing_pub = verify_checkpoint_weights(&state, &ckpts, &incomplete_pub)
+            .expect_err("checkpoint with no published entry must be refused");
+        assert!(err_missing_pub.to_string().contains("no published digests"), "{err_missing_pub}");
+
+        // 3. Swapped base and post directories are refused!
+        let swapped = BTreeMap::from([
+            ("base".to_owned(), post_dir.to_string_lossy().into_owned()),
+            ("post".to_owned(), base_dir.to_string_lossy().into_owned()),
+        ]);
+        let err_swapped = verify_checkpoint_weights(&state, &swapped, &published)
+            .expect_err("swapped base and post directories must be refused");
         assert!(
-            err.to_string().contains("collision"),
-            "unexpected error: {err}"
+            err_swapped.to_string().contains("isn't the published checkpoint"),
+            "{err_swapped}"
         );
 
-        // 3b. Even if Post carries an extra auxiliary shard (e.g. mtp.safetensors), matching the
-        // main model shard with Base must STILL be rejected!
-        let mtp_file = post_dir.join("mtp.safetensors");
-        fs::write(&mtp_file, make_safetensors(&[0x99u8; 4096])).unwrap();
-        let err_aux = verify_checkpoint_weights(&state, &ckpts)
-            .expect_err("Base==Post shared shard collision must be rejected even with mtp.safetensors");
-        assert!(err_aux.to_string().contains("collision"), "{err_aux}");
-
-        // 3c. Even when Post renames the identical shard file, BTreeSet overlap MUST catch it!
-        fs::remove_file(&post_file).unwrap();
-        let renamed_post = post_dir.join("renamed-weights.safetensors");
-        fs::write(&renamed_post, &base_st).unwrap();
-        let err_renamed = verify_checkpoint_weights(&state, &ckpts)
-            .expect_err("renamed identical shard between base and post must be rejected");
-        assert!(
-            err_renamed.to_string().contains("collision"),
-            "{err_renamed}"
-        );
-        fs::remove_file(&renamed_post).unwrap();
+        // 4. Missing expected file (mtp.safetensors removed) is refused!
         fs::remove_file(&mtp_file).unwrap();
+        let err_missing_file = verify_checkpoint_weights(&state, &ckpts, &published)
+            .expect_err("missing expected safetensors file must be refused");
+        assert!(
+            err_missing_file.to_string().contains("isn't the published checkpoint"),
+            "{err_missing_file}"
+        );
+        fs::write(&mtp_file, &mtp_st).unwrap();
 
-        // 4. Modify Post's tensor payload by 1 byte again -> cache invalidates and produces new hash.
+        // 5. Extra .safetensors file is refused!
+        let extra = base_dir.join("extra.safetensors");
+        fs::write(&extra, &mtp_st).unwrap();
+        let err_extra = verify_checkpoint_weights(&state, &ckpts, &published)
+            .expect_err("extra safetensors file must be refused");
+        assert!(
+            err_extra.to_string().contains("isn't the published checkpoint"),
+            "{err_extra}"
+        );
+        fs::remove_file(&extra).unwrap();
+
+        // 6. One flipped byte inside tensor payload invalidates cache and is refused!
         base_payload[12_345] ^= 0x80;
-        let post_st_v2 = make_safetensors(&base_payload);
-        write_file_atomic_with(&post_file, |f| f.write_all(&post_st_v2)).unwrap();
-        let hashes3 = verify_checkpoint_weights(&state, &ckpts).unwrap();
-        assert_eq!(hashes3["base"], hashes1["base"]);
-        assert_ne!(hashes3["post"], hashes1["base"]);
-        assert_ne!(hashes3["post"], hashes1["post"]);
+        let flipped_st = make_safetensors(&base_payload);
+        write_file_atomic_with(&base_file, |f| f.write_all(&flipped_st)).unwrap();
+        let err_flipped = verify_checkpoint_weights(&state, &ckpts, &published)
+            .expect_err("flipped byte in checkpoint weights must be refused");
+        assert!(
+            err_flipped.to_string().contains("isn't the published checkpoint"),
+            "{err_flipped}"
+        );
+        write_file_atomic_with(&base_file, |f| f.write_all(&base_st)).unwrap();
+        assert!(verify_checkpoint_weights(&state, &ckpts, &published).is_ok());
     }
 
     #[test]
-    fn run_inkling_turn_rejects_bad_inputs_and_weight_collisions_before_python() {
+    fn run_inkling_turn_rejects_bad_inputs_and_weight_mismatches_before_python() {
         let tmp = TempDir::new("turn-precheck");
         let state = tmp.0.join("state");
         let base_dir = tmp.0.join("base");
@@ -2694,9 +2757,10 @@ mod tests {
         fs::create_dir_all(&base_dir).unwrap();
         fs::create_dir_all(&post_dir).unwrap();
 
-        let shared = make_safetensors(&[0x11u8; 1024]);
-        fs::write(base_dir.join("model-00001-of-00001.safetensors"), &shared).unwrap();
-        fs::write(post_dir.join("model-00001-of-00001.safetensors"), &shared).unwrap();
+        let base_st = make_safetensors(&[0x11u8; 1024]);
+        let post_st = make_safetensors(&[0x22u8; 1024]);
+        fs::write(base_dir.join("model-00001-of-00001.safetensors"), &base_st).unwrap();
+        fs::write(post_dir.join("model-00001-of-00001.safetensors"), &base_st).unwrap();
 
         let cfg_path = tmp.0.join("collect.json");
         let cfg = json!({
@@ -2705,6 +2769,10 @@ mod tests {
             "python": "/nonexistent-python",
             "base": base_dir.to_string_lossy(),
             "post": post_dir.to_string_lossy(),
+            "published": {
+                "base": { "model-00001-of-00001.safetensors": encode_hex(&Sha256::digest(&base_st)) },
+                "post": { "model-00001-of-00001.safetensors": encode_hex(&Sha256::digest(&post_st)) },
+            }
         });
         fs::write(&cfg_path, cfg.to_string()).unwrap();
 
@@ -2712,11 +2780,14 @@ mod tests {
         assert!(run_inkling_turn(cfg_path.to_str().unwrap(), "missing", b"{}").is_err());
 
         let err = run_inkling_turn(cfg_path.to_str().unwrap(), "base", b"{}")
-            .expect_err("Base==Post collision must fail run_inkling_turn before spawning Python");
-        assert!(err.to_string().contains("collision"), "{err}");
+            .expect_err("published digest mismatch must fail run_inkling_turn before spawning Python");
+        assert!(
+            err.to_string().contains("isn't the published checkpoint"),
+            "{err}"
+        );
 
         write_file_atomic_with(&post_dir.join("model-00001-of-00001.safetensors"), |f| {
-            f.write_all(&make_safetensors(&[0x22u8; 1024]))
+            f.write_all(&post_st)
         })
         .unwrap();
         assert!(run_inkling_turn(cfg_path.to_str().unwrap(), "base", b"not json").is_err());
@@ -2881,13 +2952,26 @@ mod tests {
         });
         assert!(CollectorConfig::from_json(&cfg_both, "test").is_err());
 
+        let cfg_bad_pub = json!({
+            "state": "/tmp/s", "profile": "p", "python": "py", "base": "none",
+            "published": {"base": {"model.safetensors": "not-hex"}}
+        });
+        assert!(CollectorConfig::from_json(&cfg_bad_pub, "test").is_err());
+
+        let cfg_empty_pub = json!({
+            "state": "/tmp/s", "profile": "p", "python": "py", "base": "none",
+            "published": {"base": {}}
+        });
+        assert!(CollectorConfig::from_json(&cfg_empty_pub, "test").is_err());
+
         let cfg_legacy = json!({
             "remote": ["/usr/bin/true"],
             "state": "/tmp/s",
             "profile": "none",
             "python": "/py",
             "base": "none",
-            "post": "none"
+            "post": "none",
+            "published": {}
         });
         let parsed = CollectorConfig::from_json(&cfg_legacy, "mac.json").unwrap();
         assert_eq!(parsed.worker_id, "mac");
