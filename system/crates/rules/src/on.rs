@@ -2,8 +2,10 @@
 //! may crash at any time.
 //!
 //! What is on is read from the machine: `/run/lab/{run}` is there from before a computer's first unit starts
-//! until after its last one has stopped. Whose it is, is in `plan.owner`, written under the lab lock with each
-//! start. Which attempts are active is in the plan's WAL. So nothing else has to remember what is to be stopped.
+//! until after its last one has stopped. One that ended by itself leaves it there, and whoever wants to start
+//! it next clears it first, under the lab lock. Whose it is, is in `plan.owner`, written under the lab lock
+//! with each start. Which attempts are active is in the plan's WAL. So nothing else has to remember what is to
+//! be stopped.
 //!
 //! Proved, for one computer and any number of plans:
 //!   - What is on belongs to a plan whose WAL calls its node active, which is where a restart looks.

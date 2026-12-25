@@ -996,9 +996,6 @@ fn cmd_create() -> io::Result<()> {
 
 fn cmd_start(run: &str) -> io::Result<()> {
     require_run_exists(run)?;
-    if !is_systemd_unit_active(&format!("computer@{run}"))? {
-        stop_run(run, None)?;
-    }
     if computer::start_run(run, None)? == computer::Started::On {
         exec_checked("systemctl", ["start", &format!("share@{run}")])?;
         println!("on");

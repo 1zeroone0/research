@@ -1153,6 +1153,9 @@ fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Sta
     let runs_dir = state_path("runs");
     let (vm_promised, agents_promised) = promised_memory_mb(&runs_dir, &holding)?;
     let c = inspect_run_in(&runs_dir, run_name, &holding)?;
+    if lab::has_runtime_dir(run_name) && !holding.contains(&unit) {
+        lab::stop_run(run_name, None)?; // it ended by itself, and what served it is still there
+    }
     let on = lab::has_runtime_dir(run_name);
     let was_used = c.is_complete() || c.agents.values().any(|r| !r.is_empty());
     if by.is_some() && was_used && !on {

@@ -1131,6 +1131,16 @@ const HOST_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "M45",
+        desc: "a computer that ended by itself counts as on",
+        file: COMPUTER,
+        test_filter: "run_plan::machine_tests::a_computer_that_ended_by_itself",
+        expected_reason: "the plan didn't finish 1",
+        real: r#"    if lab::has_runtime_dir(run_name) && !holding.contains(&unit) {"#,
+        wrong: r#"    if false && !holding.contains(&unit) {"#,
+        ..PLAIN
+    },
+    Mutant {
         id: "M46",
         desc: "an agent that couldn't be asked is never asked again",
         file: RUN_PLAN,

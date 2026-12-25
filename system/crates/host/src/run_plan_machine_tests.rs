@@ -273,6 +273,22 @@ fn a_failed_launch_ends_only_once_its_computer_is_off() {
     is_at_rest(&m);
 }
 
+/// Its time may run out, or its kernel may stop. Then only its own units are gone.
+#[test]
+fn a_computer_that_ended_by_itself_holds_up_nobody() {
+    let m = machine();
+    m.write("rules", r#"after() { case "$line" in *"start share@"*) die;; esac; }"#);
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    m.write("rules", "");
+    does(&m, "lab stop r0001");
+    does(&m, "lab start r0001"); // now it is on for a person
+    for unit in ["on/computer@r0001", "on/share@r0001"] {
+        fs::remove_file(m.path(unit)).unwrap();
+    }
+    finishes_in_time(&m, PLAN, 1);
+    is_at_rest(&m);
+}
+
 /// Someone takes the computer between its start and its first request, and gives it back.
 #[test]
 fn an_agent_that_could_not_be_asked_is_asked_in_the_next_attempt() {
