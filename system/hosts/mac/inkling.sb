@@ -11,6 +11,7 @@
   (literal "/dev/null") (literal "/dev/random") (literal "/dev/urandom") (literal "/private/etc/localtime"))
 (allow file-read-metadata (path-ancestors (param "IN")) (path-ancestors (param "WEIGHTS")) (path-ancestors (param "OTHER")) (path-ancestors (param "PYTHON")) (literal "/tmp") (literal "/var") (literal "/etc"))
 (allow process-exec* (subpath (param "PYTHON")))        ; one program, and no way to start a second: fork stays refused
+(deny syscall-unix (syscall-number SYS_setpgid SYS_setsid SYS_posix_spawn))   ; nor leave the process group that is killed at its time limit: it would go on into the next job
 (allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "machdep.cpu.") (sysctl-name-prefix "kern.os") (sysctl-name "kern.version") (sysctl-name "kern.hostname") (sysctl-name "kern.argmax"))
 (allow signal process-info* (target self))
 ; The GPU, and the compiler that turns MLX's kernels into programs for it.

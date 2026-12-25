@@ -4,6 +4,7 @@
 use super::*;
 use lab_primitives::JournalPermit;
 use rules::RequestStatus;
+use std::os::unix::process::ExitStatusExt;
 
 const RUN: &str = "r0001";
 const CALLER: u32 = 1;
@@ -221,6 +222,26 @@ fn an_epoch_older_than_the_last_is_refused() {
     fs::write(bench.dir.join("epoch"), "3\n").unwrap();
     assert_eq!(collector.fence(2).unwrap(), 3);
     assert!(collector.fence(4).is_err(), "job-fence went back to an older epoch and was believed");
+}
+
+/// Its paths are the next job's too.
+#[test]
+fn a_job_that_outlived_its_collector_is_killed_before_the_next() {
+    let bench = Bench::new("left-over");
+    let state = bench.dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let job = |cost: PathBuf| {
+        let mut time = Command::new("/usr/bin/time");
+        let job = time.arg("-l").arg("-o").arg(cost).args(["/bin/sleep", "5"]);
+        let mut job = job.stderr(Stdio::null()).process_group(0).spawn().unwrap();
+        thread::spawn(move || job.wait().unwrap())
+    };
+    let left = job(state.canonicalize().unwrap().join("cost"));
+    let of_another = job(bench.dir.canonicalize().unwrap().join("other-state-cost"));
+    thread::sleep(Duration::from_millis(300)); // until both run `time`
+    bench.collector();
+    assert_eq!(left.join().unwrap().signal(), Some(libc::SIGKILL), "a job was left running");
+    assert!(!of_another.is_finished(), "a job of another collector was killed");
 }
 
 /// Making the saved reply impossible to write is what shows the order: it must be on disk first.

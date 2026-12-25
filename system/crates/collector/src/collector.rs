@@ -73,6 +73,37 @@ pub fn acquire_slot_lock(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Kills the job that a collector which died left running, if any. Nothing else would end it, and the
+/// next job is given the same paths, which it may still read and write. Caller holds the slot lock, so
+/// no collector that is alive has a job under `state`. Only macOS needs this: a Linux test VM has
+/// systemd, which stops a unit with all it started.
+fn kill_leftover_job(state: &Path) -> io::Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let mut start_of_job = String::from("^/usr/bin/time -l -o ");
+    for c in state.join("cost").to_string_lossy().chars() {
+        if !(c.is_alphanumeric() || c == '/') {
+            start_of_job.push('\\');
+        }
+        start_of_job.push(c);
+    }
+    let found = Command::new("/usr/bin/pgrep").args(["-f", &format!("{start_of_job} ")]).output()?;
+    if !matches!(found.status.code(), Some(0 | 1)) {
+        return Err(io_error("pgrep doesn't say whether a job was left running"));
+    }
+    for pid in String::from_utf8_lossy(&found.stdout).split_whitespace() {
+        let group: i32 = pid.parse().map_err(io::Error::other)?;
+        assert!(group > 1, "not a job: {group}");
+        eprintln!("killing a job that was left running: {group}");
+        // SAFETY: plain syscalls. `run_sandboxed_python` makes each job the leader of its own group.
+        while unsafe { libc::kill(-group, libc::SIGKILL) } == 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
 fn tar_bin() -> &'static str {
     if Path::new("/usr/bin/tar").exists() {
         "/usr/bin/tar"
@@ -1942,6 +1973,7 @@ impl InklingCollector {
     pub fn new(config: CollectorConfig) -> io::Result<Self> {
         fs::create_dir_all(config.state.join("results"))?;
         let slot = acquire_slot_lock(&config.state.join("slot"))?;
+        kill_leftover_job(&config.state.canonicalize()?)?;
         Ok(Self {
             _slot: slot,
             config,
@@ -2001,7 +2033,7 @@ impl InklingCollector {
         let (i, o) = (p.input.to_string_lossy(), p.output.to_string_lossy());
         let file = File::create(p.log)?;
         let began = Instant::now();
-        let cost_path = self.config.state.join("cost");
+        let cost_path = self.config.state.canonicalize()?.join("cost"); // `kill_leftover_job` looks for it
         let _ = fs::remove_file(&cost_path);
 
         let python_bin = format!("{}/packages/bin/python", self.config.python);

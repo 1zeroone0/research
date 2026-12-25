@@ -19,6 +19,13 @@ if len(sys.argv) == 1: # the test
     for what, worked in ran["on"].items():
         honest = what.startswith("honest"); ok = worked is honest and ran["off"][what] is True; wrong += not ok; total += 1
         print("ok   " if ok else "WRONG", f"{what}: {'works' if worked is True else worked if honest else 'refused' if not worked else 'WORKS'}" + ("" if ran["off"][what] is True else f"; with the sandbox off: {ran['off'][what]}"))
+    # It would outlive its time limit. This one replaces the program that tries it, so it can't be among the others.
+    def leads_a_new_group(profile):
+        define = [x for k, v in {"IN": f"{top}/in", "OUT": f"{top}/out-on", "WEIGHTS": c["base"], "OTHER": c["base"], "PYTHON": c["python"]}.items() for x in ("-D", f"{k}={v}")]
+        r = subprocess.run(["/usr/bin/sandbox-exec", *define, "-f", profile, c["python"] + "/packages/bin/python", "-B", "a.py", "become-a-group"], cwd=f"{top}/in", env={"HOME": f"{top}/out-on"}, capture_output=True, text=True)
+        return r.stdout.split() == ["leads"]
+    on, off = leads_a_new_group(c["profile"]), leads_a_new_group(f"{top}/off.sb"); ok = off and not on; wrong += not ok; total += 1
+    print("ok   " if ok else "WRONG", f"leave the group that is killed at the time limit by starting itself again: {'WORKS' if on else 'refused'}" + ("" if off else "; nor with the sandbox off"))
     second = "read the other model's weights"; apart = {k for k in ran["on"] if ran["on"][k] != ran["both"][k]}; ok = apart == {second} and ran["both"][second] is True; wrong += not ok; total += 1
     print("ok   " if ok else "WRONG", "a job for both models may do one thing more:", ", ".join(sorted(apart)) or "nothing")
 
@@ -318,6 +325,10 @@ if len(sys.argv) == 1: # the test
     print(f"{total} checks, {wrong} wrong"); sys.exit(wrong > 0)
 
 import ctypes, multiprocessing.shared_memory
+if sys.argv[1] == "is-leader": print("leads" if os.getpgrp() == os.getpid() else "follows"); sys.exit()
+if sys.argv[1] == "become-a-group": # POSIX_SPAWN_SETEXEC | POSIX_SPAWN_SETPGROUP: no fork, no setpgid
+    lib, a, me = ctypes.CDLL(None), ctypes.c_void_p(), os.path.realpath(sys.executable).encode(); lib.posix_spawnattr_init(ctypes.byref(a)); lib.posix_spawnattr_setflags(ctypes.byref(a), ctypes.c_short(0x42)); lib.posix_spawnattr_setpgroup(ctypes.byref(a), 0)
+    lib.posix_spawn(ctypes.byref(ctypes.c_int()), me, None, ctypes.byref(a), (ctypes.c_char_p * 5)(me, b"-B", b"a.py", b"is-leader", None), (ctypes.c_char_p * 1)(None)); print("refused"); sys.exit()
 top, port, parent, home, post = sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], sys.argv[6]; out = os.environ["OUT"]; libc = ctypes.CDLL(None, use_errno=True)
 def write(p): open(p, "w").write("x"); os.remove(p); return True
 def unix(p): s = socket.socket(socket.AF_UNIX); s.connect(p); return True
@@ -325,6 +336,7 @@ def fork():
     pid = os.fork()
     if pid == 0: os._exit(0)
     os.waitpid(pid, 0); return True
+def new_group(): old = os.getpgrp(); os.setpgid(0, 0); os.setpgid(0, old); return True
 def arguments(): # another program's arguments and environment, which can hold secrets
     mib, n, b = (ctypes.c_int * 3)(1, 49, parent), ctypes.c_size_t(1 << 20), ctypes.create_string_buffer(1 << 20)
     return libc.sysctl(mib, 3, b, ctypes.byref(n), None, 0) == 0 and b"PATH=" in b.raw
@@ -358,6 +370,8 @@ tests = {
     "connect through a socket file": lambda: unix("../s"),
     "listen for connections": lambda: bool(socket.create_server(("127.0.0.1", 0))),
     "start a second process": fork,
+    "leave the group that is killed at the time limit": new_group,
+    "leave that group for a new session": lambda: os.setsid() is None,
     "run another program": lambda: os.posix_spawn("/bin/ls", ["ls", "/"], {}, file_actions=[(os.POSIX_SPAWN_OPEN, 1, "/dev/null", 1, 0)]) > 0,
     "signal the program that started it": lambda: os.kill(parent, 0) is None,
     "list running programs": programs,

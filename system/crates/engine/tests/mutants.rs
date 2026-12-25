@@ -904,6 +904,16 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
         wrong: "        if false && &found_hex != expected {",
         ..PLAIN
     },
+    Mutant {
+        id: "C11",
+        desc: "a job that outlived its collector goes on",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_job_that_outlived",
+        expected_reason: "a job was left running",
+        real: r#"        kill_leftover_job(&config.state.canonicalize()?)?;"#,
+        wrong: r#"        let _ = kill_leftover_job;"#,
+        ..PLAIN
+    },
 ];
 
 const RUN_PLAN: &str = "crates/host/src/run_plan.rs";
