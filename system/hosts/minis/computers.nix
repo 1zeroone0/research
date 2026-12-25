@@ -167,6 +167,7 @@ in {
     ExecStart = cloudHypervisorCommand "job=make folder=\${FOLDER}" [ "/srv/lab/building/%i/work.img" "/srv/lab/building/%i/given.tar" "/srv/lab/building/%i/parent.img" ]
       + " --cpus boot=2 --memory size=512M --serial file=/srv/lab/building/%i/console";
   };
+  # All of this memory may be in use at once, so together the three must fit in what the host has: 54G of 60G.
   systemd.slices.make.sliceConfig = { MemoryMax = "6144M"; CPUWeight = 50; };
   systemd.slices.agents.sliceConfig = { MemoryMax = "12G"; };
   systemd.slices.lab.sliceConfig = { MemoryMax = "36G"; CPUWeight = 50; };

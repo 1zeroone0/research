@@ -214,7 +214,7 @@ impl Drop for BuildSlot {
 pub struct ComputerRun {
     pub run: String,
     pub active: bool,
-    /// Whether `share@{run}` was on at the time of the scan.
+    /// Whether `share@{run}` was on when the units were listed.
     pub share_active: bool,
     pub definition: Arc<Value>,
     pub agents: BTreeMap<String, Vec<RequestState>>,
@@ -408,11 +408,12 @@ impl IndexedManifest {
     }
 }
 
-/// Remembers parsed manifests between scans, because history is long and a manifest is written once.
+/// Remembers parsed manifests, because history is long and a manifest is written once.
 ///
-/// Holds only what `manifest.json` says. Every scan reopens each manifest with `O_NOFOLLOW` and
-/// reparses it unless its identity is unchanged; discards, requests, exits and units are always read
-/// afresh. Bounded by the runs seen in the last scan.
+/// Holds only what `manifest.json` says. Each look at a run, in a scan of them all or on its own with
+/// `inspect_one`, reopens its manifest with `O_NOFOLLOW` and reparses it unless its identity is
+/// unchanged; discards, requests, exits and units are always read afresh. A scan forgets the runs that
+/// are gone.
 #[derive(Default)]
 pub struct RunIndex {
     manifests: BTreeMap<String, IndexedManifest>,

@@ -42,6 +42,9 @@
 //!      - Actual provider/VM cost reported on completion may exceed `max_cost_micros`;
 //!        `budget_spent` records exact committed spend (saturating only at `u64::MAX`) and
 //!        `budget_overrun()` reports any excess above `budget_cap`.
+//!
+//! 3. `on`: Who may start a computer that several plans share, and when an attempt may end. What is
+//!    proved of it is in `on.rs`.
 
 pub mod on;
 pub use on::{start, Start};

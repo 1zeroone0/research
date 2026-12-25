@@ -15,8 +15,8 @@
 //!   build, each as its own copy of that module.
 //! - Mutants run in parallel, each worker (`LAB_MUTANTS_JOBS`, default 8) with its own copy of the
 //!   sources and of the compiled dependencies. The unmutated code must pass first.
-//! - `LAB_MUTANTS_VERUS=1` also requires Verus to refuse each mutant of `crates/rules/src/lib.rs` with
-//!   the expected proof obligation.
+//! - `LAB_MUTANTS_VERUS=1` also requires Verus to refuse each mutant of `crates/rules/src` with the
+//!   expected proof obligation.
 //! - `LAB_MUTANTS_ONLY=E1,J2` runs only those.
 
 use lab_primitives::io::wait_process_group_timeout;

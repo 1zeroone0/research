@@ -791,8 +791,8 @@ impl PlanRun {
             .into_iter()
             .filter(|(agent, _)| !self.unaskable.contains(&(at.node, at.attempt, agent.clone())))
             .collect();
-        // The scan that opened this round is recent enough to leave a working share alone. Before
-        // an ask, systemd is asked again.
+        // This round began by looking at the computer, which is recent enough to leave a working share
+        // alone. Before an ask, systemd is asked again.
         if !next.is_empty() || !c.share_active {
             if let Err(e) = ensure_share_active(run_name) {
                 eprintln!("{run_name} share@{run_name} not active: {e}");
