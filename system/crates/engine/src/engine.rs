@@ -15,7 +15,8 @@
 //!   busy-owner waiting, and parent-failure cascade.
 //!
 //! Mac collector fencing happens at delivery (`lab job-put` against `.epoch-mac` in `host/src/lab.rs`),
-//! not by stopping running Linux VMs in the plan engine. Research work has no arbitrary stall timeout.
+//! not by stopping running Linux VMs in the plan engine. `lab-host` never calls `on_worker_reconnect`, so
+//! the `worker_epoch` in its WALs is always 0. Research work has no arbitrary stall timeout.
 
 use lab_primitives::{
     hash::{decode_hex_32, encode_hex, sha256_length_prefixed},
@@ -865,8 +866,6 @@ pub struct ActiveAttemptMeta {
     pub attempt: u64,
     pub worker_epoch: u64,
     pub run_name: Option<String>,
-    pub admitted_at_ms: u64,
-    pub last_heartbeat_ms: u64,
 }
 
 /// Header & active-attempt metadata inspected under an already-acquired `WalStore` lock.
@@ -1062,7 +1061,7 @@ fn replay_raw(raw: &[u8], plan: &PlanIndex) -> io::Result<Option<ReplayOutput>> 
                         node_id,
                         attempt,
                         worker_epoch,
-                        ts_ms,
+                        ..
                     } => {
                         if node >= plan.computer_ids.len() || plan.computer_ids[node] != node_id {
                             return Err(invalid_data_error(format!(
@@ -1077,8 +1076,6 @@ fn replay_raw(raw: &[u8], plan: &PlanIndex) -> io::Result<Option<ReplayOutput>> 
                                         attempt,
                                         worker_epoch,
                                         run_name: None,
-                                        admitted_at_ms: ts_ms,
-                                        last_heartbeat_ms: ts_ms,
                                     },
                                 );
                             }
@@ -1093,7 +1090,7 @@ fn replay_raw(raw: &[u8], plan: &PlanIndex) -> io::Result<Option<ReplayOutput>> 
                         node,
                         attempt,
                         run_name,
-                        ts_ms,
+                        ..
                     } => {
                         if node >= core.len() || core.state(node) != (NodeState::Active { attempt }) {
                             return Err(invalid_data_error(format!(
@@ -1109,7 +1106,6 @@ fn replay_raw(raw: &[u8], plan: &PlanIndex) -> io::Result<Option<ReplayOutput>> 
                             )));
                         }
                         meta.run_name = Some(run_name);
-                        meta.last_heartbeat_ms = meta.last_heartbeat_ms.max(ts_ms);
                     }
                     WalEvent::Publish {
                         node,
@@ -1820,11 +1816,8 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                     attempt,
                     worker_epoch: unit.worker_epoch,
                     run_name: None,
-                    admitted_at_ms: now_ms,
-                    last_heartbeat_ms: now_ms,
                 });
                 entry.run_name = Some(unit.run_name.clone());
-                entry.last_heartbeat_ms = now_ms;
                 report.kept_active += 1;
                 continue;
             }
@@ -1964,8 +1957,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                     attempt,
                     worker_epoch,
                     run_name: None,
-                    admitted_at_ms: now_ms,
-                    last_heartbeat_ms: now_ms,
                 },
             );
             self.emit_stage(
@@ -2080,26 +2071,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 },
             );
         }
-    }
-
-    /// Records liveness progress for an active attempt, resetting its stall watchdog timer.
-    pub fn on_heartbeat(&mut self, node: usize, attempt: u64, now_ms: u64) -> bool {
-        if node >= self.core.len() || self.core.state(node) != (NodeState::Active { attempt }) {
-            return false;
-        }
-        let current_mac_epoch = self.worker_epoch(&self.config.mac_worker_id);
-        let uses_mac = self.plan.uses_mac_worker[node];
-        let Some(meta) = self.active_meta.get_mut(&node) else {
-            return false;
-        };
-        if meta.attempt != attempt {
-            return false;
-        }
-        if uses_mac && meta.worker_epoch < current_mac_epoch {
-            return false;
-        }
-        meta.last_heartbeat_ms = meta.last_heartbeat_ms.max(now_ms);
-        true
     }
 
     /// Handles a verified completion reply. Rejects stale epochs and non-active/wrong attempts with zero mutation.
@@ -2284,7 +2255,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             })?;
             if let Some(meta) = self.active_meta.get_mut(&node) {
                 meta.run_name = Some(run_name.clone());
-                meta.last_heartbeat_ms = meta.last_heartbeat_ms.max(now_ms);
             }
             self.unbound_runs.remove(&(node, attempt));
             self.emit_stage(

@@ -124,10 +124,6 @@ impl SplitMix64Rng {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum SimEvent {
     Tick,
-    Heartbeat {
-        node: usize,
-        attempt: u64,
-    },
     EffectComplete {
         node: usize,
         attempt: u64,
@@ -2179,13 +2175,7 @@ impl Simulator {
             Scenario::ZombieStaleReply => self.rng.range(800, 1_400),
             _ => self.rng.range(400, 1_600),
         };
-        let hb_step = 400;
-        let mut hb_t = self.now_ms + hb_step;
         let finish_t = self.now_ms + run_dur;
-        while hb_t < finish_t {
-            self.schedule(hb_t, SimEvent::Heartbeat { node, attempt });
-            hb_t += hb_step;
-        }
 
         let actual_cost_micros = if self.setup.allow_overruns && self.rng.chance(1, 5) {
             spec.max_cost_micros
@@ -2361,12 +2351,6 @@ impl Simulator {
                     self.drain_host_side_effects();
                     if self.should_keep_ticking() {
                         self.ensure_tick_scheduled(t + self.setup.tick_ms);
-                    }
-                }
-                SimEvent::Heartbeat { node, attempt } => {
-                    if let Some(engine) = self.engine.as_mut() {
-                        let _ = engine.on_heartbeat(node, attempt, t);
-                        self.oracle.check_safety(engine, false);
                     }
                 }
                 SimEvent::EffectComplete {
@@ -3940,7 +3924,6 @@ fn a_computer_that_someone_else_has_on_is_waited_for() {
     engine.host_mut().held = BTreeSet::from([0]);
     for t in 1..=100 {
         engine.tick(100 * t).unwrap();
-        engine.on_heartbeat(1, 2, 100 * t);
         oracle.check_safety(&engine, false);
         assert_eq!(engine.retry_counts(), &[0, 0], "waiting isn't failing");
         assert!(!engine.is_quiescent(), "the plan goes on while it waits");

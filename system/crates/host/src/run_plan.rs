@@ -784,8 +784,6 @@ impl PlanRun {
                 continue;
             }
             if asked == Asked::More || is_any_request_running(run) {
-                self.engine
-                    .on_heartbeat(at.node, at.attempt, unix_timestamp_ms());
                 continue;
             }
             ended.push(EndedAttempt { at, run });
