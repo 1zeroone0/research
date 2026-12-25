@@ -954,6 +954,16 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
         wrong: "            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK,",
         ..PLAIN
     },
+    Mutant {
+        id: "C30",
+        desc: "Collector::new skips removing leftover Metal cache directories for state",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::leftover_metal_cache_dirs_are_removed_at_startup",
+        expected_reason: "leftover metal cache directory was not removed at startup",
+        real: "        cleanup_metal_cache_for_state(&config.state);",
+        wrong: "        let _ = cleanup_metal_cache_for_state;",
+        ..PLAIN
+    },
 ];
 
 const RUN_PLAN: &str = "crates/host/src/run_plan.rs";

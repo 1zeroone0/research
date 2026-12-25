@@ -13,6 +13,10 @@ uv sync --quiet --locked --managed-python --link-mode copy --compile-bytecode --
 cargo build --quiet --release -p lab-collect --manifest-path system/Cargo.toml
 # A copy, so building again can't change a program that is running.
 mkdir -p "$HOME/.local/bin"; cp system/target/release/lab-collect "$HOME/.local/bin/.lab-collect.new"; mv "$HOME/.local/bin/.lab-collect.new" "$HOME/.local/bin/lab-collect"
+# Pre-warm and verify the private Metal shader cache template used by built-in turns (non-fatal if checkpoints are absent).
+if [ -d "$top/data/inkling/shared/checkpoints/Inkling-2-Mini" ]; then
+  "$HOME/.local/bin/lab-collect" warm-metal-cache "$top/system/hosts/mac/collect.json" post || echo "warning: warm-metal-cache failed; turns will fall back to no cache" >&2
+fi
 
 for d in "$HOME"/Library/CloudStorage/GoogleDrive-*/"My Drive"; do # its name holds an address, so it stays out of Git
   [ -d "$d" ] || { echo "Google Drive isn't set up on this Mac" >&2; exit 1; }

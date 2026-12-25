@@ -22,8 +22,12 @@ fn main() {
                 .and_then(|_| collector::run_inkling_turn(config, checkpoint, &req))
                 .and_then(|resp| io::stdout().write_all(&resp))
         }
+        ["warm-metal-cache", config] => collector::warm_metal_cache(config, "post"),
+        ["warm-metal-cache", config, checkpoint] => {
+            collector::warm_metal_cache(config, checkpoint)
+        }
         _ => Err(io_error(
-            "usage: lab-collect collect [--once] CONFIG | inkling-turn CONFIG CHECKPOINT",
+            "usage: lab-collect collect [--once] CONFIG | inkling-turn CONFIG CHECKPOINT | warm-metal-cache CONFIG [CHECKPOINT]",
         )),
     };
     if let Err(e) = result {

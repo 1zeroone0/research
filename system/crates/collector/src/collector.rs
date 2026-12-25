@@ -20,6 +20,7 @@ use std::{
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{
+            ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
             process::CommandExt,
         },
@@ -260,6 +261,152 @@ fn verify_dir_identity(dir_path: &Path, held_dir: &File) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// macOS APFS `clonefile(2)`, atomic `renamex_np(..., RENAME_SWAP)`, and `_CS_DARWIN_USER_CACHE_DIR`.
+#[cfg(target_os = "macos")]
+mod mac_os {
+    use super::*;
+
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    const RENAME_SWAP: libc::c_uint = 0x0000_0002;
+    const CS_DARWIN_USER_CACHE_DIR: libc::c_int = 65538;
+
+    extern "C" {
+        fn clonefile(
+            src: *const libc::c_char,
+            dst: *const libc::c_char,
+            flags: u32,
+        ) -> libc::c_int;
+        fn renamex_np(
+            from: *const libc::c_char,
+            to: *const libc::c_char,
+            flags: libc::c_uint,
+        ) -> libc::c_int;
+        fn confstr(
+            name: libc::c_int,
+            buf: *mut libc::c_char,
+            len: libc::size_t,
+        ) -> libc::size_t;
+    }
+
+    /// APFS copy-on-write clone via `clonefile(2)` with `CLONE_NOFOLLOW` (never byte-copies).
+    pub fn clonefile_nofollow(src: &Path, dst: &Path) -> io::Result<()> {
+        let c_src = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| invalid_data_error("clonefile src contains NUL"))?;
+        let c_dst = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| invalid_data_error("clonefile dst contains NUL"))?;
+        // SAFETY: valid NUL-terminated paths with `CLONE_NOFOLLOW`.
+        let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Atomically exchanges two directory entries via macOS `renamex_np(..., RENAME_SWAP)`.
+    pub fn rename_swap(a: &Path, b: &Path) -> io::Result<()> {
+        let c_a = CString::new(a.as_os_str().as_bytes())
+            .map_err(|_| invalid_data_error("renamex_np src contains NUL"))?;
+        let c_b = CString::new(b.as_os_str().as_bytes())
+            .map_err(|_| invalid_data_error("renamex_np dst contains NUL"))?;
+        // SAFETY: valid NUL-terminated paths with `RENAME_SWAP`.
+        let rc = unsafe { renamex_np(c_a.as_ptr(), c_b.as_ptr(), RENAME_SWAP) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// Returns the current user's Darwin cache directory (`_CS_DARWIN_USER_CACHE_DIR`).
+    pub fn darwin_user_cache_dir() -> Option<PathBuf> {
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: valid writable buffer passed to POSIX `confstr`.
+        let len = unsafe {
+            confstr(
+                CS_DARWIN_USER_CACHE_DIR,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        if len == 0 || len > buf.len() {
+            return None;
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(len - 1);
+        let s = std::str::from_utf8(&buf[..nul]).ok()?;
+        let p = PathBuf::from(s.trim_end_matches('/'));
+        p.is_dir().then_some(p)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod mac_os {
+    use super::*;
+
+    pub fn clonefile_nofollow(_src: &Path, _dst: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "clonefile is macOS-only",
+        ))
+    }
+
+    pub fn rename_swap(_a: &Path, _b: &Path) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "renamex_np is macOS-only",
+        ))
+    }
+
+    pub fn darwin_user_cache_dir() -> Option<PathBuf> {
+        None
+    }
+}
+
+/// Private throwaway APFS-cloned Metal shader cache directory, RAII-deleted on drop.
+struct MetalCacheLease {
+    path: PathBuf,
+    canonical_path: PathBuf,
+    suffix: String,
+}
+
+impl Drop for MetalCacheLease {
+    fn drop(&mut self) {
+        let _ = remove_tree_force(&self.path);
+    }
+}
+
+fn metal_cache_state_hex12(state: &Path) -> io::Result<String> {
+    let canon = state.canonicalize()?;
+    let digest: [u8; 32] = Sha256::digest(canon.as_os_str().as_bytes()).into();
+    Ok(encode_hex(&digest)[..12].to_owned())
+}
+
+/// Returns the deterministic 28-byte `DIRHELPER_USER_DIR_SUFFIX` (`lab-inkling-{kind}-{hex12}`)
+/// for `state`. `kind` must be 3 ASCII bytes (`"job"`, `"stg"`, `"vrf"`) so every suffix has the
+/// exact 28-byte length macOS Metal `libraries.list` requires for cache hits across clones.
+fn metal_cache_suffix(kind: &str, state: &Path) -> io::Result<String> {
+    debug_assert_eq!(kind.len(), 3);
+    let suffix = format!("lab-inkling-{kind}-{}", metal_cache_state_hex12(state)?);
+    debug_assert_eq!(suffix.len(), 28);
+    Ok(suffix)
+}
+
+fn metal_cache_job_suffix(state: &Path) -> io::Result<String> {
+    metal_cache_suffix("job", state)
+}
+
+/// Cleans any leftover throwaway Metal cache clone or interrupted template build directories
+/// belonging to `state` after `kill_leftover_job`.
+fn cleanup_metal_cache_for_state(state: &Path) {
+    if let Some(cache_root) = mac_os::darwin_user_cache_dir() {
+        for kind in ["job", "stg", "vrf"] {
+            if let Ok(suffix) = metal_cache_suffix(kind, state) {
+                let _ = remove_tree_force(&cache_root.join(suffix));
+            }
+        }
+    }
 }
 
 fn tar_bin() -> &'static str {
@@ -698,6 +845,7 @@ pub struct CollectorConfig {
     pub turn_script: Option<String>,
     pub job_timeout_secs: u64,
     pub turn_timeout_secs: u64,
+    pub metal_cache_template: Option<String>,
 }
 
 impl CollectorConfig {
@@ -855,6 +1003,15 @@ impl CollectorConfig {
         };
         let job_timeout_secs = opt_timeout("job_timeout_secs", INKLING_JOB_TIMEOUT_SECS)?;
         let turn_timeout_secs = opt_timeout("turn_timeout_secs", INKLING_TURN_TIMEOUT_SECS)?;
+        let metal_cache_template = match v.get("metal_cache_template") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(io_error(format!(
+                    "metal_cache_template in {source} must be a string"
+                )))
+            }
+        };
 
         Ok(Self {
             remote,
@@ -868,6 +1025,7 @@ impl CollectorConfig {
             turn_script,
             job_timeout_secs,
             turn_timeout_secs,
+            metal_cache_template,
         })
     }
 }
@@ -1869,40 +2027,47 @@ def parse_generation_params(req: dict):
     }
 
 
-def generate_turn(weights_dir: str, req: dict):
-    import mlx.core as mx
-
-    params = parse_generation_params(req)
-    seed = params["seed"]
-    if seed is not None:
-        mx.random.seed(seed)
-
-    max_tokens = params["max_tokens"]
-    temperature = params["temperature"]
-    top_p = params["top_p"]
-
-    raw_text = None
-    prompt_tokens = 0
-    completion_tokens = 0
-
+def load_backend(weights_dir: str):
     try:
         import mlx_vlm
 
         model, processor = mlx_vlm.load(weights_dir)
         tokenizer = getattr(processor, "tokenizer", processor)
-        backend = ("vlm", mlx_vlm, model, processor, tokenizer)
+        return ("vlm", mlx_vlm, model, processor, tokenizer)
     except Exception as vlm_err:
         try:
             import mlx_lm
 
             model, tokenizer = mlx_lm.load(weights_dir)
-            backend = ("lm", mlx_lm, model, None, tokenizer)
+            return ("lm", mlx_lm, model, None, tokenizer)
         except Exception as lm_err:
             raise RuntimeError(
                 f"mlx_vlm failed ({vlm_err}); mlx_lm fallback failed ({lm_err})"
             ) from lm_err
 
+
+def generate_turn_with_backend(backend, req: dict):
+    import mlx.core as mx
+
+    params = parse_generation_params(req)
+    seed = params["seed"]
+    max_tokens = params["max_tokens"]
+    temperature = params["temperature"]
+    top_p = params["top_p"]
+
     prompt = render_prompt(backend[4], req)
+    # Seed AFTER model load (load() consumes global MLX RNG state) and reseed from os.urandom
+    # when unseeded so an unseeded turn never inherits a prior turn's deterministic seed.
+    if seed is not None:
+        mx.random.seed(seed)
+    else:
+        mx.random.seed(int.from_bytes(os.urandom(4), "little"))
+    mx.reset_peak_memory()
+
+    raw_text = None
+    prompt_tokens = 0
+    completion_tokens = 0
+
     if backend[0] == "vlm":
         _, mlx_vlm, model, processor, _ = backend
         result = mlx_vlm.generate(
@@ -1914,6 +2079,7 @@ def generate_turn(weights_dir: str, req: dict):
             top_p=top_p,
             verbose=False,
         )
+        mx.synchronize()
         if isinstance(result, str):
             raw_text = result
         else:
@@ -1933,10 +2099,16 @@ def generate_turn(weights_dir: str, req: dict):
             sampler=sampler,
             verbose=False,
         )
+        mx.synchronize()
         prompt_tokens = len(tokenizer.encode(prompt))
         completion_tokens = len(tokenizer.encode(raw_text))
 
     return build_turn_response(raw_text, prompt_tokens, completion_tokens, max_tokens)
+
+
+def generate_turn(weights_dir: str, req: dict):
+    backend = load_backend(weights_dir)
+    return generate_turn_with_backend(backend, req)
 
 
 def main():
@@ -2157,6 +2329,8 @@ struct SandboxedPythonParams<'a> {
     /// Arguments that follow `script` on the command line.
     script_args: &'a [String],
     extra_envs: &'a [(&'a str, String)],
+    /// Optional private APFS-cloned Metal shader cache (built-in turn driver ONLY; NEVER scripts).
+    metal_cache: Option<&'a MetalCacheLease>,
     /// Wall time after which the whole process group is killed.
     timeout: Duration,
 }
@@ -2187,6 +2361,7 @@ impl InklingCollector {
         fs::create_dir_all(config.state.join("inputs"))?;
         let slot = acquire_slot_lock(&config.state.join("slot"))?;
         kill_leftover_job(&config.state.canonicalize()?)?;
+        cleanup_metal_cache_for_state(&config.state);
         Ok(Self {
             _slot: slot,
             config,
@@ -2223,6 +2398,99 @@ impl InklingCollector {
         )
     }
 
+    /// Clones the trusted Metal shader cache template into a per-state throwaway folder via
+    /// `clonefile(2)` (`CLONE_NOFOLLOW`). Granted ONLY to the built-in turn driver.
+    fn prepare_metal_cache(&self) -> Option<MetalCacheLease> {
+        if self.config.metal_cache_template.as_deref() == Some("") {
+            return None;
+        }
+        let Some(cache_root) = mac_os::darwin_user_cache_dir() else {
+            eprintln!("metal-cache disabled: DARWIN_USER_CACHE_DIR unavailable");
+            return None;
+        };
+        let template = match self.config.metal_cache_template.as_deref() {
+            Some(custom) => PathBuf::from(custom),
+            None => cache_root.join("lab-inkling-template"),
+        };
+        let meta = match fs::symlink_metadata(&template) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "metal-cache disabled: template {} unavailable ({e})",
+                    template.display()
+                );
+                return None;
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            eprintln!(
+                "metal-cache disabled: template {} is not a real directory",
+                template.display()
+            );
+            return None;
+        }
+        // SAFETY: plain `geteuid()` syscall.
+        if meta.uid() != unsafe { libc::geteuid() } {
+            eprintln!(
+                "metal-cache disabled: template {} is not owned by current user",
+                template.display()
+            );
+            return None;
+        }
+        match fs::read_dir(&template) {
+            Ok(mut entries) => {
+                if entries.next().is_none() {
+                    eprintln!(
+                        "metal-cache disabled: template {} is empty",
+                        template.display()
+                    );
+                    return None;
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "metal-cache disabled: cannot read template {} ({e})",
+                    template.display()
+                );
+                return None;
+            }
+        }
+        let suffix = match metal_cache_job_suffix(&self.config.state) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("metal-cache disabled: cannot hash state path ({e})");
+                return None;
+            }
+        };
+        let dst = cache_root.join(&suffix);
+        let _ = remove_tree_force(&dst);
+        if let Err(e) = mac_os::clonefile_nofollow(&template, &dst) {
+            eprintln!(
+                "metal-cache disabled: clonefile {} -> {} failed ({e})",
+                template.display(),
+                dst.display()
+            );
+            let _ = remove_tree_force(&dst);
+            return None;
+        }
+        let canonical_path = match fs::canonicalize(&dst) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "metal-cache disabled: canonicalize {} failed ({e})",
+                    dst.display()
+                );
+                let _ = remove_tree_force(&dst);
+                return None;
+            }
+        };
+        Some(MetalCacheLease {
+            path: dst,
+            canonical_path,
+            suffix,
+        })
+    }
+
     fn prepare_work_dirs(&self) -> io::Result<(PathBuf, PathBuf, File, PathBuf)> {
         // Moved away first so nothing left by an earlier script is visible to the next one.
         let (work, old) = (self.config.state.join("work"), self.config.state.join("old"));
@@ -2243,14 +2511,11 @@ impl InklingCollector {
         Ok((work.join("in"), out_path, out_dir, work.join("log")))
     }
 
-    fn run_sandboxed_python(&self, p: &SandboxedPythonParams) -> io::Result<SandboxedPythonRun> {
+    /// Shared sandboxed `Command` builder enforcing `/usr/bin/time -l -o STATE/cost`,
+    /// Seatbelt profile, env isolation, and optional `METAL_CACHE` lease.
+    fn sandboxed_command(&self, cost_path: &Path, p: &SandboxedPythonParams) -> Command {
         let define = |k: &str, v: &str| ["-D".to_string(), format!("{k}={v}")];
         let (i, o) = (p.input.to_string_lossy(), p.output.to_string_lossy());
-        let file = File::create(p.log)?;
-        let began = Instant::now();
-        let cost_path = self.config.state.canonicalize()?.join("cost"); // `kill_leftover_job` looks for it
-        let _ = fs::remove_file(&cost_path);
-
         let python_bin = format!("{}/packages/bin/python", self.config.python);
         let mut envs: Vec<(&str, String)> = vec![
             ("IN", i.to_string()),
@@ -2271,24 +2536,39 @@ impl InklingCollector {
         ];
         envs.extend(p.extra_envs.iter().cloned());
 
-        let child = Command::new("/usr/bin/time")
-            .args(["-l", "-o"])
-            .arg(&cost_path)
+        let mut cmd = Command::new("/usr/bin/time");
+        cmd.args(["-l", "-o"])
+            .arg(cost_path)
             .arg("/usr/bin/sandbox-exec")
             .args(define("IN", &i))
             .args(define("OUT", &o))
             .args(define("WEIGHTS", p.primary_weights))
             .args(define("OTHER", p.secondary_weights))
-            .args(define("PYTHON", &self.config.python))
-            .args(["-f", &self.config.profile, &python_bin, "-B", p.script])
+            .args(define("PYTHON", &self.config.python));
+        if let Some(mc) = p.metal_cache {
+            cmd.args(define("METAL_CACHE", &mc.canonical_path.to_string_lossy()));
+            envs.push(("DIRHELPER_USER_DIR_SUFFIX", mc.suffix.clone()));
+        }
+        cmd.args(["-f", &self.config.profile, &python_bin, "-B", p.script])
             .args(p.script_args)
             .current_dir(p.input)
             .env_clear()
             .envs(envs)
+            .process_group(0);
+        cmd
+    }
+
+    fn run_sandboxed_python(&self, p: &SandboxedPythonParams) -> io::Result<SandboxedPythonRun> {
+        let file = File::create(p.log)?;
+        let began = Instant::now();
+        let cost_path = self.config.state.canonicalize()?.join("cost"); // `kill_leftover_job` looks for it
+        let _ = fs::remove_file(&cost_path);
+
+        let mut cmd = self.sandboxed_command(&cost_path, p);
+        let child = cmd
             .stdin(Stdio::null())
             .stdout(file.try_clone()?)
             .stderr(file)
-            .process_group(0)
             .spawn()?;
 
         let (done, over) = mpsc::channel::<()>();
@@ -2350,9 +2630,10 @@ impl InklingCollector {
             primary_weights: weights,
             secondary_checkpoint,
             secondary_weights: other,
-            script,
+            script: script,
             script_args: rest,
             extra_envs: &[],
+            metal_cache: None,
             timeout: Duration::from_secs(self.config.job_timeout_secs),
         })?;
 
@@ -2415,14 +2696,23 @@ impl InklingCollector {
         let driver_path = input.join("turn_driver.py");
 
         fs::write(&req_path, request_json)?;
-        match &self.config.turn_script {
+        let is_builtin = match &self.config.turn_script {
             Some(custom) => {
                 fs::copy(custom, &driver_path)?;
+                false
             }
             None => {
                 fs::write(&driver_path, INKLING_TURN_DRIVER_PY)?;
+                true
             }
-        }
+        };
+
+        let metal_cache = if is_builtin {
+            self.prepare_metal_cache()
+        } else {
+            None
+        };
+        let has_metal_cache = metal_cache.is_some();
 
         let extra_envs = [
             ("TURN_REQUEST", req_path.to_string_lossy().into_owned()),
@@ -2441,11 +2731,13 @@ impl InklingCollector {
             script: "turn_driver.py",
             script_args: &[],
             extra_envs: &extra_envs,
+            metal_cache: metal_cache.as_ref(),
             timeout: Duration::from_secs(self.config.turn_timeout_secs),
         })?;
+        drop(metal_cache);
 
         let (log_text, _) = read_truncated_excerpt(&log)?;
-        Ok(finalize_turn_outcome_at(
+        let (mut head, out) = finalize_turn_outcome_at(
             checkpoint_name,
             &out_dir,
             &output,
@@ -2455,7 +2747,11 @@ impl InklingCollector {
             run.python_ms,
             run.cost,
             log_text,
-        ))
+        );
+        if let Value::Object(ref mut map) = head {
+            map.insert("metal_cache".to_owned(), json!(has_metal_cache));
+        }
+        Ok((head, out))
     }
 
     fn job_weights_map(
@@ -2840,6 +3136,221 @@ pub fn run_inkling_turn(
         )));
     }
     Ok(body)
+}
+
+/// Trusted warm-up script executed twice inside `sandbox-exec` to populate and verify
+/// `<DARWIN_USER_CACHE_DIR>/lab-inkling-template`. Exercises greedy & sampled paths across
+/// Inkling-2 kernel regimes (prompt lengths 1, 2-8, 9-15, and >2048 tokens).
+const METAL_CACHE_WARMUP_PY: &str = r#"import json
+import os
+import sys
+import time
+import mlx.core as mx
+import mlx_vlm
+
+mode = sys.argv[1]
+weights = os.environ["WEIGHTS"]
+model, processor = mlx_vlm.load(weights)
+tokenizer = getattr(processor, "tokenizer", processor)
+
+def make_prompt(target_tokens: int) -> str:
+    if target_tokens <= 1:
+        return "hi"
+    unit = " alpha beta gamma delta"
+    text = unit * max(1, (target_tokens // 4) + 2)
+    ids = tokenizer.encode(text, add_special_tokens=False)[:target_tokens]
+    return tokenizer.decode(ids)
+
+def run_once(prompt: str, temperature: float, seed):
+    if seed is not None:
+        mx.random.seed(seed)
+    res = mlx_vlm.generate(
+        model,
+        processor,
+        prompt,
+        max_tokens=4,
+        temperature=temperature,
+        top_p=0.95 if temperature > 0 else 1.0,
+        verbose=False,
+    )
+    mx.synchronize()
+    ptok = int(getattr(res, "prompt_tokens", 0) or 0)
+    ptps = float(getattr(res, "prompt_tps", 0.0) or 0.0)
+    return (ptok / ptps) if ptps > 0 else 0.0
+
+if mode == "fill":
+    for n_tok in (1, 4, 12, 220, 2100):
+        p = make_prompt(n_tok)
+        run_once(p, 0.0, None)
+        run_once(p, 0.7, 42)
+    print(json.dumps({"ok": True}))
+elif mode == "verify":
+    p = make_prompt(220)
+    g1 = run_once(p, 0.0, None)
+    g2 = run_once(p, 0.0, None)
+    s1 = run_once(p, 0.7, 42)
+    s2 = run_once(p, 0.7, 42)
+    print(json.dumps({
+        "greedy_first_s": g1,
+        "greedy_repeat_s": g2,
+        "sampled_first_s": s1,
+        "sampled_repeat_s": s2,
+    }))
+else:
+    raise ValueError(f"unknown warmup mode: {mode}")
+"#;
+
+/// Builds and verifies `<DARWIN_USER_CACHE_DIR>/lab-inkling-template` by running two trusted
+/// sandboxed fills on `checkpoint` and checking that a fresh `clonefile(2)` starts hot
+/// (`first_prefill < 2 * repeat_prefill` for both greedy and sampled decoding).
+pub fn warm_metal_cache(config_path: &str, checkpoint: &str) -> io::Result<()> {
+    let cache_root = mac_os::darwin_user_cache_dir()
+        .ok_or_else(|| io_error("DARWIN_USER_CACHE_DIR is unavailable on this platform"))?;
+    let config = CollectorConfig::from_file(Path::new(config_path))?;
+    if !is_valid_checkpoint_name(checkpoint) || !config.checkpoints.contains_key(checkpoint) {
+        return Err(io_error(format!(
+            "unknown or invalid checkpoint: {checkpoint}"
+        )));
+    }
+    let weights = config.checkpoints[checkpoint].clone();
+    if weights == "none" {
+        return Err(io_error(
+            "cannot warm Metal shader cache for stand-in checkpoint 'none'",
+        ));
+    }
+    // Notify operator if another collector currently holds the slot lock.
+    if fs::create_dir_all(&config.state).is_ok() {
+        if let Ok(probe) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(config.state.join("slot"))
+        {
+            // SAFETY: non-blocking probe on a descriptor immediately closed afterward.
+            let rc = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+                eprintln!(
+                    "warm-metal-cache: waiting for slot lock on {} (held by another collector)...",
+                    config.state.display()
+                );
+            }
+        }
+    }
+    let collector = InklingCollector::new(config)?;
+    let _verified = collector.verify_weights()?;
+
+    // Apple Metal's `libraries.list` / `MTLCompilerService` only hits the cloned cache at full
+    // speed when `DIRHELPER_USER_DIR_SUFFIX` has the exact same byte length as the suffix used
+    // during template fill (measured on macOS 26.6: 0.68 s / 0.59 s with equal 28-byte suffixes
+    // vs 2.34 s / 1.46 s when suffix lengths differ). Derive staging, verify, and per-state job
+    // suffixes deterministically from the state hash (28 ASCII bytes each) so an interrupted
+    // build is cleaned automatically by `cleanup_metal_cache_for_state` on the next startup.
+    let staging_suffix = metal_cache_suffix("stg", &collector.config.state)?;
+    let verify_suffix = metal_cache_suffix("vrf", &collector.config.state)?;
+    let staging_path = cache_root.join(&staging_suffix);
+    let verify_path = cache_root.join(&verify_suffix);
+    let _ = remove_tree_force(&staging_path);
+    let _ = remove_tree_force(&verify_path);
+    fs::create_dir_all(&staging_path)?;
+    let staging_canon = fs::canonicalize(&staging_path)?;
+
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = remove_tree_force(&self.0);
+        }
+    }
+    let mut staging_guard = Some(DirGuard(staging_path.clone()));
+    let _verify_guard = DirGuard(verify_path.clone());
+
+    let run_step = |mode: &str, lease: &MetalCacheLease| -> io::Result<String> {
+        let (input, output, _out_dir, log) = collector.prepare_work_dirs()?;
+        fs::write(input.join("warmup.py"), METAL_CACHE_WARMUP_PY)?;
+        let args = vec![mode.to_owned()];
+        let run = collector.run_sandboxed_python(&SandboxedPythonParams {
+            input: &input,
+            output: &output,
+            log: &log,
+            checkpoint_spec: checkpoint,
+            primary_checkpoint: checkpoint,
+            primary_weights: &weights,
+            secondary_checkpoint: checkpoint,
+            secondary_weights: &weights,
+            script: "warmup.py",
+            script_args: &args,
+            extra_envs: &[],
+            metal_cache: Some(lease),
+            timeout: Duration::from_secs(collector.config.turn_timeout_secs),
+        })?;
+        let (text, _) = read_truncated_excerpt(&log)?;
+        if run.timed_out || !run.status.is_some_and(|s| s.success()) {
+            return Err(io_error(format!("warm-metal-cache {mode} failed: {text}")));
+        }
+        Ok(text)
+    };
+
+    // Two full fills in separate processes are required before clones start hot.
+    let staging_lease = MetalCacheLease {
+        path: staging_path.clone(),
+        canonical_path: staging_canon,
+        suffix: staging_suffix,
+    };
+    for pass in 1..=2 {
+        eprintln!("warm-metal-cache: fill pass {pass}/2 for checkpoint '{checkpoint}'...");
+        run_step("fill", &staging_lease)?;
+    }
+    // Disarm staging_lease Drop so staging_path survives cloning & atomic install.
+    std::mem::forget(staging_lease);
+
+    // Clone staging to verify_path via clonefile(2) and require first_prefill < 2 * repeat_prefill.
+    mac_os::clonefile_nofollow(&staging_path, &verify_path)?;
+    let verify_lease = MetalCacheLease {
+        path: verify_path.clone(),
+        canonical_path: fs::canonicalize(&verify_path)?,
+        suffix: verify_suffix,
+    };
+    let verify_out = run_step("verify", &verify_lease)?;
+    drop(verify_lease);
+
+    let last_line = verify_out
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .ok_or_else(|| io_error(format!("warm-metal-cache verify emitted no JSON: {verify_out}")))?;
+    let v: Value = serde_json::from_str(last_line)?;
+    let g1 = v["greedy_first_s"].as_f64().unwrap_or(f64::INFINITY);
+    let g2 = v["greedy_repeat_s"].as_f64().unwrap_or(0.0);
+    let s1 = v["sampled_first_s"].as_f64().unwrap_or(f64::INFINITY);
+    let s2 = v["sampled_repeat_s"].as_f64().unwrap_or(0.0);
+    if !(g2 > 0.0 && s2 > 0.0 && g1 < 2.0 * g2 && s1 < 2.0 * s2) {
+        return Err(io_error(format!(
+            "Metal cache template clone is not hot (greedy {g1:.3}s vs 2*{g2:.3}s, sampled {s1:.3}s vs 2*{s2:.3}s); refusing to install"
+        )));
+    }
+
+    let final_path = match collector.config.metal_cache_template.as_deref() {
+        Some(custom) if !custom.is_empty() => PathBuf::from(custom),
+        _ => cache_root.join("lab-inkling-template"),
+    };
+    if final_path.symlink_metadata().is_ok() {
+        // Atomically swap staging and existing template so a crash can never leave no template.
+        // After swap, `staging_path` holds the previous template and `staging_guard` removes it on drop.
+        mac_os::rename_swap(&staging_path, &final_path)?;
+    } else {
+        fs::rename(&staging_path, &final_path)?;
+        if let Some(g) = staging_guard.take() {
+            std::mem::forget(g);
+        }
+    }
+    eprintln!(
+        "warm-metal-cache: installed hot template at {} (greedy {:.2}x, sampled {:.2}x)",
+        final_path.display(),
+        g1 / g2,
+        s1 / s2
+    );
+    Ok(())
 }
 
 /// Runs the Mac collector pull loop (`once == true` drains once and exits, propagating errors).
@@ -3994,5 +4505,34 @@ mod tests {
         assert_eq!(overflow.sys_seconds, Some(1e308));
         assert_eq!(overflow.cpu_seconds, None);
         assert_eq!(overflow.to_json()["cpu_seconds"], Value::Null);
+    }
+
+    #[test]
+    fn metal_cache_suffixes_are_28_bytes_and_state_derived() {
+        let a = TempDir::new("mc-sfx-a");
+        let b = TempDir::new("mc-sfx-b");
+        for kind in ["job", "stg", "vrf"] {
+            let sa = metal_cache_suffix(kind, &a.0).unwrap();
+            let sb = metal_cache_suffix(kind, &b.0).unwrap();
+            assert_eq!(sa.len(), 28, "{kind}: {sa}");
+            assert_eq!(sb.len(), 28, "{kind}: {sb}");
+            assert_ne!(sa, sb, "distinct states must hash to distinct {kind} suffixes");
+            assert!(sa.starts_with(&format!("lab-inkling-{kind}-")));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rename_swap_atomically_exchanges_two_directories() {
+        let td = TempDir::new("rename-swap");
+        let a = td.0.join("dir-a");
+        let b = td.0.join("dir-b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("tag"), "new").unwrap();
+        fs::write(b.join("tag"), "old").unwrap();
+        mac_os::rename_swap(&a, &b).unwrap();
+        assert_eq!(fs::read_to_string(b.join("tag")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(a.join("tag")).unwrap(), "old");
     }
 }

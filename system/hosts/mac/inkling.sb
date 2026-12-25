@@ -19,3 +19,9 @@
 (allow iokit-open (iokit-user-client-class "AGXDeviceUserClient") (iokit-user-client-class "IOSurfaceRootUserClient"))
 (allow iokit-get-properties)
 (allow mach-lookup (global-name "com.apple.MTLCompilerService"))
+; Optional private throwaway APFS-cloned Metal shader cache (granted only to the built-in turn driver, never scripts).
+(if (and (param "METAL_CACHE") (not (equal? (param "METAL_CACHE") ""))) (begin
+  (allow mach-lookup (global-name "com.apple.bsd.dirhelper"))
+  (allow file-read* file-write* file-issue-extension (subpath (param "METAL_CACHE")))
+  (deny file-write-unlink file-write-create (literal (param "METAL_CACHE")))
+  (allow file-read-metadata (path-ancestors (param "METAL_CACHE")))))

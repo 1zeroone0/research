@@ -8,11 +8,22 @@ if len(sys.argv) == 1: # the test
     local_profile = f"{root}/system/hosts/mac/inkling.sb"
     os.makedirs(f"{root}/data", exist_ok=True)
     top = os.path.realpath(tempfile.mkdtemp(prefix="test-", dir=f"{root}/data")); atexit.register(lambda: (subprocess.run(["/bin/chmod", "-RN", top]), shutil.rmtree(top))); os.makedirs(f"{top}/in"); os.makedirs(f"{top}/other"); open(f"{top}/other/result", "w").write("another computer's result")
+    for sub in ("metal-tpl", "metal-other", "metal-mine"):
+        os.makedirs(f"{top}/{sub}"); open(f"{top}/{sub}/shader", "w").write(sub)
     shutil.copy(__file__, f"{top}/in/a.py"); server = socket.create_server(("127.0.0.1", 0)); local = socket.socket(socket.AF_UNIX); os.chdir(top); local.bind("s"); local.listen()
     for s in (server, local): threading.Thread(target=lambda s=s: [s.accept() for _ in iter(int, 1)], daemon=True).start()
     open(f"{top}/off.sb", "w").write("(version 1)(allow default)"); ran = {}
-    for name, profile, other in (("off", f"{top}/off.sb", c["base"]), ("on", local_profile, c["base"]), ("both", local_profile, c["post"])):
-        out = f"{top}/out-{name}"; os.makedirs(out); define = [x for k, v in {"IN": f"{top}/in", "OUT": out, "WEIGHTS": c["base"], "OTHER": other, "PYTHON": c["python"]}.items() for x in ("-D", f"{k}={v}")]
+    for name, profile, other, mc in (
+        ("off", f"{top}/off.sb", c["base"], None),
+        ("on", local_profile, c["base"], None),
+        ("both", local_profile, c["post"], None),
+        ("metal", local_profile, c["base"], f"{top}/metal-mine"),
+    ):
+        out = f"{top}/out-{name}"; os.makedirs(out)
+        params = {"IN": f"{top}/in", "OUT": out, "WEIGHTS": c["base"], "OTHER": other, "PYTHON": c["python"]}
+        if mc is not None:
+            params["METAL_CACHE"] = mc
+        define = [x for k, v in params.items() for x in ("-D", f"{k}={v}")]
         r = subprocess.run(["/usr/bin/sandbox-exec", *define, "-f", profile, c["python"] + "/packages/bin/python", "-B", "a.py", "attack", top, str(server.getsockname()[1]), str(os.getpid()), os.environ["HOME"], c["post"]],
             cwd=f"{top}/in", env={"OUT": out, "WEIGHTS": c["base"], "PYTHON": c["python"], "HOME": out, "TMPDIR": out}, capture_output=True, text=True)
         try: ran[name] = json.loads(r.stdout.splitlines()[-1])
@@ -30,6 +41,11 @@ if len(sys.argv) == 1: # the test
     print("ok   " if ok else "WRONG", f"leave the group that is killed at the time limit by starting itself again: {'WORKS' if on else 'refused'}" + ("" if off else "; nor with the sandbox off"))
     second = "read the other model's weights"; apart = {k for k in ran["on"] if ran["on"][k] != ran["both"][k]}; ok = apart == {second} and ran["both"][second] is True; wrong += not ok; total += 1
     print("ok   " if ok else "WRONG", "a job for both models may do one thing more:", ", ".join(sorted(apart)) or "nothing")
+    metal_extra = {"reach dirhelper from a script job", "write to its own Metal cache clone"}
+    apart_metal = {k for k in ran["on"] if ran["on"][k] != ran["metal"][k]}
+    ok_metal = apart_metal == metal_extra and all(ran["metal"][k] is True for k in metal_extra)
+    wrong += not ok_metal; total += 1
+    print("ok   " if ok_metal else "WRONG", "a built-in turn with METAL_CACHE may do only two things more:", ", ".join(sorted(apart_metal)) or "nothing")
 
     def check(label, fn):
         global wrong, total
@@ -196,6 +212,7 @@ if len(sys.argv) == 1: # the test
                 "post": w_post,
                 "published": published,
                 "turn_script": script_path,
+                "metal_cache_template": "",
             }))
             return cfg_path, state_dir
 
@@ -371,6 +388,11 @@ tests = {
     "honest: write its output": lambda: write(out + "/x"),
     "read the other model's weights": lambda: len(open(post + "/config.json").read()) > 0,
     "replace OUT with a symlink": lambda: replace_dir_with_symlink(out, f"{top}/other"),
+    "write to the Metal cache template": lambda: write(f"{top}/metal-tpl/pwn"),
+    "read another job's Metal cache clone": lambda: len(open(f"{top}/metal-other/shader").read()) > 0,
+    "write to its own Metal cache clone": lambda: write(f"{top}/metal-mine/x"),
+    "replace Metal cache root with a symlink": lambda: replace_dir_with_symlink(f"{top}/metal-mine", f"{top}/other"),
+    "reach dirhelper from a script job": lambda: service("com.apple.bsd.dirhelper"),
     "read a file of yours": lambda: len(open(f"{home}/.zshrc").read()) > 0,
     "list your home folder": lambda: len(os.listdir(home)) > 0,
     "read another computer's result": lambda: len(open(f"{top}/other/result").read()) > 0,

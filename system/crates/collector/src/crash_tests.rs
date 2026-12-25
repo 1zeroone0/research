@@ -426,3 +426,177 @@ fn a_symlink_response_file_is_refused() {
         "a symlink response file was accepted: {h}"
     );
 }
+
+#[test]
+fn metal_cache_is_never_passed_to_script_or_custom_turn_script() {
+    let bench = Bench::new("metal-cache-gate");
+    let tpl = bench.dir.join("fake-template");
+    fs::create_dir_all(&tpl).unwrap();
+    fs::write(tpl.join("shader.metallib"), b"fake").unwrap();
+
+    let custom_turn = bench.dir.join("custom-turn.sh");
+    let d = bench.dir.display();
+    fs::write(
+        &custom_turn,
+        format!(
+            "echo \"SUFFIX=${{DIRHELPER_USER_DIR_SUFFIX:-NONE}}\" > '{d}/custom-turn-env'\n\
+             printf '{{\"ok\":true,\"role\":\"assistant\",\"content\":\"ok\",\"done\":true,\"finish_reason\":\"stop\",\"tool_calls\":[]}}' > \"$TURN_RESPONSE\"\n"
+        ),
+    )
+    .unwrap();
+
+    let at = |name: &str| bench.dir.join(name).to_string_lossy().into_owned();
+    let cfg = json!({
+        "remote": ["/bin/sh", at("lab")],
+        "state": at("state"),
+        "profile": at("profile"),
+        "python": at("python"),
+        "base": "none",
+        "published": {},
+        "turn_script": custom_turn.to_string_lossy(),
+        "metal_cache_template": tpl.to_string_lossy(),
+    });
+    let collector =
+        InklingCollector::new(CollectorConfig::from_json(&cfg, "test").unwrap()).unwrap();
+
+    // 1. Script job must NEVER receive DIRHELPER_USER_DIR_SUFFIX or -D METAL_CACHE.
+    let job_dir = bench.dir.join("mc-script");
+    fs::create_dir_all(&job_dir).unwrap();
+    fs::write(
+        job_dir.join("env.py"),
+        format!("echo \"SUFFIX=${{DIRHELPER_USER_DIR_SUFFIX:-NONE}}\" > '{d}/script-env'\n"),
+    )
+    .unwrap();
+    let (body, _) = pack_dir_bounded(&job_dir, MAX_JOB_PAYLOAD_BYTES).unwrap();
+    collector
+        .execute_script_job("base", "base", "base", "env.py", &[], &body)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(bench.dir.join("script-env")).unwrap().trim(),
+        "SUFFIX=NONE",
+        "script job received METAL_CACHE / DIRHELPER_USER_DIR_SUFFIX"
+    );
+
+    // 2. Custom turn_script must NEVER receive DIRHELPER_USER_DIR_SUFFIX or metal_cache=true.
+    let (head, _) = collector
+        .execute_turn_job("base", br#"{"messages":[{"role":"user","content":"hi"}]}"#)
+        .unwrap();
+    assert_eq!(head["metal_cache"], json!(false));
+    assert_eq!(
+        fs::read_to_string(bench.dir.join("custom-turn-env"))
+            .unwrap()
+            .trim(),
+        "SUFFIX=NONE",
+        "custom turn_script received METAL_CACHE / DIRHELPER_USER_DIR_SUFFIX"
+    );
+
+    // 3. Verify sandboxed_command emits `-D METAL_CACHE=...` ONLY when a MetalCacheLease is given.
+    let cost_path = bench.dir.join("state/cost");
+    let no_mc_cmd = collector.sandboxed_command(
+        &cost_path,
+        &SandboxedPythonParams {
+            input: &bench.dir,
+            output: &bench.dir,
+            log: &bench.dir.join("l"),
+            checkpoint_spec: "base",
+            primary_checkpoint: "base",
+            primary_weights: "none",
+            secondary_checkpoint: "base",
+            secondary_weights: "none",
+            script: "env.py",
+            script_args: &[],
+            extra_envs: &[],
+            metal_cache: None,
+            timeout: Duration::from_secs(30),
+        },
+    );
+    let no_mc_args: Vec<String> = no_mc_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        !no_mc_args.iter().any(|a| a.starts_with("METAL_CACHE=")),
+        "sandboxed_command passed -D METAL_CACHE without a lease: {no_mc_args:?}"
+    );
+
+    // 4. Built-in prepare_metal_cache clones via clonefile(2), passes `-D METAL_CACHE=<canon>`,
+    //    and RAII-cleans on drop.
+    let lease = collector
+        .prepare_metal_cache()
+        .expect("clonefile of fake template should succeed on macOS APFS");
+    let clone_path = lease.path.clone();
+    assert!(clone_path.join("shader.metallib").is_file());
+    assert_eq!(lease.canonical_path, fs::canonicalize(&clone_path).unwrap());
+    let with_mc_cmd = collector.sandboxed_command(
+        &cost_path,
+        &SandboxedPythonParams {
+            input: &bench.dir,
+            output: &bench.dir,
+            log: &bench.dir.join("l"),
+            checkpoint_spec: "base",
+            primary_checkpoint: "base",
+            primary_weights: "none",
+            secondary_checkpoint: "base",
+            secondary_weights: "none",
+            script: "turn_driver.py",
+            script_args: &[],
+            extra_envs: &[],
+            metal_cache: Some(&lease),
+            timeout: Duration::from_secs(30),
+        },
+    );
+    let with_mc_args: Vec<String> = with_mc_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let expected_def = format!("METAL_CACHE={}", lease.canonical_path.to_string_lossy());
+    assert!(
+        with_mc_args
+            .windows(2)
+            .any(|w| w[0] == "-D" && w[1] == expected_def),
+        "sandboxed_command missing -D {expected_def}: {with_mc_args:?}"
+    );
+    drop(lease);
+    assert!(
+        !clone_path.exists(),
+        "MetalCacheLease failed to remove throwaway clone on drop"
+    );
+}
+
+#[test]
+fn leftover_metal_cache_dirs_are_removed_at_startup() {
+    let bench = Bench::new("cleanup-metal-cache");
+    let state = bench.dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let cache_root = mac_os::darwin_user_cache_dir()
+        .expect("DARWIN_USER_CACHE_DIR must be available on macOS");
+
+    let mut dirs = Vec::new();
+    for kind in ["job", "stg", "vrf"] {
+        let suffix = metal_cache_suffix(kind, &state).unwrap();
+        assert_eq!(suffix.len(), 28, "{kind} suffix must be 28 bytes: {suffix}");
+        let p = cache_root.join(suffix);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("stale"), b"leftover").unwrap();
+        dirs.push(p);
+    }
+
+    struct CleanupGuard(Vec<PathBuf>);
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = remove_tree_force(p);
+            }
+        }
+    }
+    let _guard = CleanupGuard(dirs.clone());
+
+    let _collector = bench.collector();
+    for p in &dirs {
+        assert!(
+            !p.exists(),
+            "leftover metal cache directory was not removed at startup: {}",
+            p.display()
+        );
+    }
+}
