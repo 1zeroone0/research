@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Fail-closed Git pre-commit guard for public repo hygiene and experiment seed uniqueness.
+
+Blocks:
+  1. Staged paths under data/, *.sealed.*, or *answer_key* (even via git add -f).
+  2. Staged diffs adding secret/private-host patterns (API keys, private keys, ts.net).
+  3. Duplicate `seed = "..."` values across different experiments/*/spec.nix files.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import subprocess
+import sys
+
+BANNED_PATH_RES = (
+    re.compile(r"^data/"),
+    re.compile(r"(^|/|\.)sealed\."),
+    re.compile(r"answer_key", re.I),
+)
+
+SECRET_RES = (
+    ("Anthropic API key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}")),
+    ("OpenAI API key", re.compile(r"\bsk-proj-[A-Za-z0-9_-]{12,}")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{20,}")),
+    ("GitHub token", re.compile(r"\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{16,}")),
+    ("Private key block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("Tailscale hostname", re.compile(r"\b[a-zA-Z0-9-]+\.ts\.net\b")),
+)
+
+SEED_RE = re.compile(r'\bseed\s*=\s*"([^"]+)"\s*;')
+
+
+def git(*args: str) -> str:
+    return subprocess.check_output(["git", *args], text=True)
+
+
+def check_staged_paths(paths: list[str]) -> list[str]:
+    errors: list[str] = []
+    for p in paths:
+        if any(rx.search(p) for rx in BANNED_PATH_RES):
+            errors.append(f"refused sealed/private path: {p}")
+    return errors
+
+
+def check_staged_secrets(paths: list[str]) -> list[str]:
+    errors: list[str] = []
+    for p in paths:
+        if p == ".githooks/pre-commit":
+            continue
+        diff = git("diff", "--cached", "--unified=0", "--", p)
+        for line in diff.splitlines():
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            added = line[1:]
+            for label, rx in SECRET_RES:
+                if rx.search(added):
+                    errors.append(f"refused {label} in staged diff of {p}")
+    return errors
+
+
+def check_duplicate_seeds(repo: pathlib.Path, staged_paths: list[str]) -> list[str]:
+    errors: list[str] = []
+    staged_specs = [p for p in staged_paths if re.fullmatch(r"experiments/[^/]+/spec\.nix", p)]
+    if not staged_specs:
+        return errors
+
+    # Gather seeds from all committed + staged experiments/*/spec.nix files.
+    all_specs = set(
+        p for p in git("ls-files", "experiments/*/spec.nix").splitlines() if p.strip()
+    ) | set(staged_specs)
+    seen: dict[str, str] = {}
+    for rel in sorted(all_specs):
+        if rel in staged_specs:
+            try:
+                content = git("show", f":{rel}")
+            except subprocess.CalledProcessError:
+                continue
+        else:
+            full = repo / rel
+            if not full.is_file():
+                continue
+            content = full.read_text(encoding="utf-8", errors="ignore")
+        m = SEED_RE.search(content)
+        if not m:
+            continue
+        seed = m.group(1)
+        if seed in seen and seen[seed] != rel:
+            errors.append(f"duplicate spec.nix seed {seed!r} shared by {seen[seed]} and {rel}")
+        else:
+            seen[seed] = rel
+    return errors
+
+
+def main() -> int:
+    repo = pathlib.Path(git("rev-parse", "--show-toplevel").strip())
+    staged = [
+        p for p in git("diff", "--cached", "--name-only", "--diff-filter=ACMR").splitlines() if p.strip()
+    ]
+    if not staged:
+        return 0
+
+    errors = (
+        check_staged_paths(staged)
+        + check_staged_secrets(staged)
+        + check_duplicate_seeds(repo, staged)
+    )
+    if errors:
+        print("pre-commit blocked:", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

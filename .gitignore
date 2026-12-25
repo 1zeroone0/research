@@ -3,3 +3,5 @@ target/
 __pycache__/
 .DS_Store
 experiments/*/given/
+*.sealed.*
+*answer_key*
