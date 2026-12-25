@@ -1399,6 +1399,8 @@ pub struct ExitManifestDigest {
 pub struct HostSnapshot {
     pub live_units: Vec<LiveUnit>,
     pub completed_artifacts: BTreeMap<(usize, u64), ExitManifestDigest>,
+    /// Attempts whose computer went off, and that someone else has turned on since.
+    pub taken: BTreeSet<(usize, u64)>,
 }
 
 /// One admitted attempt for the host to launch.
@@ -1841,6 +1843,8 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             }
             let reason = if saw_stale_epoch {
                 "reconcile_stale_epoch"
+            } else if snap.taken.contains(&(node, attempt)) {
+                BUSY
             } else if self.active_meta.get(&node).is_none_or(|m| m.run_name.is_none()) {
                 LAUNCH_CUT_OFF
             } else {
@@ -2759,6 +2763,7 @@ mod tests {
             Ok(HostSnapshot {
                 live_units: self.live.values().cloned().collect(),
                 completed_artifacts: self.artifacts.clone(),
+                ..HostSnapshot::default()
             })
         }
         fn probe_terminal_failures(

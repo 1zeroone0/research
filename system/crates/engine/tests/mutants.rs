@@ -1131,6 +1131,37 @@ const HOST_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "M46",
+        desc: "an agent that couldn't be asked is never asked again",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::an_agent_that_could_not_be_asked",
+        expected_reason: "the plan didn't finish 1",
+        real: r#"!self.unaskable.contains(&(at.node, at.attempt, agent.clone()))"#,
+        wrong: r#"!self.unaskable.iter().any(|(node, _, a)| *node == at.node && a == agent)"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "M47",
+        desc: "a restart counts a computer that someone has on as a failure",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::a_restart_does_not_count",
+        expected_reason: "the plan didn't finish 1",
+        real: r#"                snap.taken.insert((node, attempt)); // it went off, and someone else turned it on since
+"#,
+        wrong: r#""#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "M51",
+        desc: "a child fails because someone looks at its parent",
+        file: COMPUTER,
+        test_filter: "run_plan::machine_tests::a_child_waits_for_a_parent",
+        expected_reason: "the plan didn't finish 2",
+        real: r#"            if p.active && is_run_complete(&p) {"#,
+        wrong: r#"            if false {"#,
+        ..PLAIN
+    },
+    Mutant {
         id: "M54",
         desc: "a job is taken that may not read back under its name",
         file: DAEMONS,

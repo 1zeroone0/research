@@ -501,6 +501,7 @@ impl HostAdapter for SimHost {
         Ok(HostSnapshot {
             live_units: self.live.values().filter(|u| self.known.contains(&u.node)).cloned().collect(),
             completed_artifacts: self.completed_artifacts.clone(),
+            ..HostSnapshot::default()
         })
     }
 

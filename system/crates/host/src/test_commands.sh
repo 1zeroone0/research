@@ -65,6 +65,7 @@ case "$line" in
     else
         for _ in 1 2 3; do echo "t 18446744073709551615"; done
     fi ;;
+"cp "*) for to; do :; done; : > "$to" ;;
 "tar "*) while [ "$1" != -cf ]; do shift; done; : > "$2" ;;
 "chown "* | "sync "*) ;;
 *) broken "the made-up machine has no: $line" ;;

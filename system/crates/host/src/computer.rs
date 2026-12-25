@@ -883,6 +883,11 @@ fn find_parent(
             let run = find(p)?
                 .ok_or_else(|| io_error("the computer it inherits from does not exist"))?;
             let p = inspect_run(&run)?;
+            if p.active && is_run_complete(&p) {
+                // Someone turned it on again to look at it.
+                let why = format!("{} is on, and is to be inherited from", p.run);
+                return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
+            }
             if p.active || !is_run_complete(&p) {
                 return Err(io_error(format!(
                     "{} has not ended. Inherit from a snapshot of it instead",

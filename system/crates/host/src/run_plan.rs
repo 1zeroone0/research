@@ -278,7 +278,8 @@ pub struct SystemdHost {
     cost_model: CostModel,
     known_attempts: BTreeMap<usize, (u64, u64)>,
     last_terminal_failures: BTreeMap<(usize, u64), TerminalFailure>,
-    failed_asks: BTreeSet<(usize, String)>,
+    /// By node and attempt.
+    failed_asks: BTreeSet<(usize, u64, String)>,
     index: Arc<Mutex<RunIndex>>,
     reports: (mpsc::Sender<LaunchReport>, mpsc::Receiver<LaunchReport>),
     /// Received, but not yet taken by the engine.
@@ -426,7 +427,7 @@ impl SystemdHost {
         Ok(())
     }
 
-    pub fn take_failed_asks(&mut self) -> BTreeSet<(usize, String)> {
+    pub fn take_failed_asks(&mut self) -> BTreeSet<(usize, u64, String)> {
         std::mem::take(&mut self.failed_asks)
     }
 
@@ -449,7 +450,8 @@ impl HostAdapter for SystemdHost {
                 continue;
             };
             if lab::has_runtime_dir(&c.run) && !is_on_for(&self.state_root, &c.run, plan_id)? {
-                continue; // it went off, and someone else turned it on since
+                snap.taken.insert((node, attempt)); // it went off, and someone else turned it on since
+                continue;
             }
 
             let any_running = c
@@ -529,7 +531,7 @@ impl HostAdapter for SystemdHost {
         self.reported.extend(self.reports.1.try_iter());
         let mut launched = Vec::new();
         for LaunchReport { node, attempt, run, failed_asks } in self.reported.drain(..) {
-            self.failed_asks.extend(failed_asks.into_iter().map(|agent| (node, agent)));
+            self.failed_asks.extend(failed_asks.into_iter().map(|agent| (node, attempt, agent)));
             launched.push(Launched { node, attempt, run });
         }
         launched
@@ -599,8 +601,8 @@ struct PlanRun {
     plan_id: String,
     state_root: PathBuf,
     cost_model: CostModel,
-    /// Agents of a node that could not be asked. They are not asked again.
-    unaskable: BTreeSet<(usize, String)>,
+    /// Agents that could not be asked, by node and attempt. They are not asked again in that attempt.
+    unaskable: BTreeSet<(usize, u64, String)>,
 }
 
 /// An active attempt whose launch has ended.
@@ -763,7 +765,7 @@ impl PlanRun {
                     .on_attempt_failed(at.node, at.attempt, epoch, 0, true, BUSY, now_ms)?;
                 continue;
             }
-            let asked = self.ask_next_requests(at.node, run);
+            let asked = self.ask_next_requests(at, run);
             if asked == Asked::WaitForShare {
                 continue;
             }
@@ -778,14 +780,14 @@ impl PlanRun {
     }
 
     /// Gives every agent that has finished what it was asked its next request.
-    fn ask_next_requests(&mut self, node: usize, c: &ComputerRun) -> Asked {
+    fn ask_next_requests(&mut self, at: &ActiveAttempt, c: &ComputerRun) -> Asked {
         if !c.active {
             return Asked::Nothing;
         }
         let run_name = &c.run;
         let next: Vec<(String, usize)> = next_requests(c)
             .into_iter()
-            .filter(|(agent, _)| !self.unaskable.contains(&(node, agent.clone())))
+            .filter(|(agent, _)| !self.unaskable.contains(&(at.node, at.attempt, agent.clone())))
             .collect();
         // The scan that opened this round is recent enough to leave a working share alone. Before
         // an ask, systemd is asked again.
@@ -805,7 +807,7 @@ impl PlanRun {
                 Ok(()) => asked = Asked::More,
                 Err(e) => {
                     eprintln!("{run_name} ask {agent} {n}: {e}");
-                    self.unaskable.insert((node, agent));
+                    self.unaskable.insert((at.node, at.attempt, agent));
                 }
             }
         }

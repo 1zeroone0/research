@@ -34,9 +34,45 @@ fn child() {
             PlanOwner::replace(&Path::new(LAB_STATE_ROOT).join("runs").join(run), Some(&owner))?;
             Ok("claimed".to_owned())
         }
+        ["seal", run] => Ok(match seal(Path::new(LAB_STATE_ROOT), run) {
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => "it is on".to_owned(),
+            sealed => format!("sealed {}", sealed?.is_some()),
+        }),
+        ["lab", rest @ ..] => {
+            let args: Vec<String> = rest.iter().map(|w| (*w).to_owned()).collect();
+            lab::dispatch_lab_cli(&args).map(|()| "done".to_owned())
+        }
         _ => Err(io_error(format!("not something to do: {words:?}"))),
     });
 }
+
+fn does(m: &Machine, what: &str) {
+    let said = m.lab_host(what);
+    assert!(said.ok, "{what}: {}", said.text);
+}
+
+/// Like `finishes`, but gives up on a plan that waits for ever.
+fn finishes_in_time(m: &Machine, plan: &str, computers: usize) {
+    let mut host = m.spawn_lab_host(&format!("run {plan}"));
+    let began = std::time::Instant::now();
+    while host.try_wait().unwrap().is_none() && began.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = host.kill();
+    let out = host.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    let wal = m.read(&format!("srv/lab/plans/{plan}.wal"));
+    assert!(
+        text.contains(&format!("said: {computers} finished")),
+        "the plan didn't finish {computers}: {text}\n{}",
+        &wal[wal.len().saturating_sub(1500)..]
+    );
+}
+
+/// For `rules`: someone turns r0001 off again once the plan has been told twice that it is on for them.
+const IS_GIVEN_BACK: &str = r#"before() { case "$line" in *list-units*)
+    [ -e gave ] || [ "$(grep -c '"reason":"busy"' srv/lab/plans/aaaaaaaaaaaaaaaa.wal)" -lt 2 ] ||
+        { touch gave; other_lab_host lab stop r0001; };; esac; }"#;
 
 /// A machine with two plans of the same single computer, whose agent gets two requests.
 fn machine() -> Machine {
@@ -234,6 +270,53 @@ fn a_failed_launch_ends_only_once_its_computer_is_off() {
             fi;;
     esac; }"#);
     finishes(&m, PLAN, 0);
+    is_at_rest(&m);
+}
+
+/// Someone takes the computer between its start and its first request, and gives it back.
+#[test]
+fn an_agent_that_could_not_be_asked_is_asked_in_the_next_attempt() {
+    let m = machine();
+    m.write("rules", &format!(r#"after() {{ case "$line" in *"start share@"*) [ -e took ] ||
+        {{ touch took; other_lab_host lab stop r0001; other_lab_host lab start r0001; }};; esac; }}
+        {IS_GIVEN_BACK}"#));
+    finishes_in_time(&m, PLAN, 1);
+    assert_eq!(m.read("asked"), "r0001-a-1\nr0001-a-2\n");
+    is_at_rest(&m);
+}
+
+#[test]
+fn a_restart_does_not_count_a_computer_that_someone_has_on_as_a_failure() {
+    let m = machine();
+    // One launch fails, which is all that may. Then the plan's process dies when all is done but the stop.
+    m.write("rules", r#"before() { case "$line" in
+        *"start share@"*) [ -e failed ] || { touch failed; exit 1; };;
+        *"stop computer@"*) [ "$(wc -l < asked)" -ne 2 ] || die;; esac; }"#);
+    m.write("asked", "");
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    m.write("rules", "");
+    does(&m, "lab stop r0001");
+    does(&m, "lab start r0001");
+    m.write("rules", IS_GIVEN_BACK);
+    finishes_in_time(&m, PLAN, 1);
+    is_at_rest(&m);
+}
+
+#[test]
+fn a_child_waits_for_a_parent_that_someone_has_on() {
+    let m = machine();
+    let parent = definition(1, 2);
+    let mut child = definition(2, 1);
+    child["inherits"] = json!({"computer": computer_id(&parent), "folder": "."});
+    let computers = json!({computer_id(&parent): parent, computer_id(&child): child});
+    let plan = json!({"id": PLAN, "name": "test", "computers": computers});
+    m.write(&format!("srv/lab/plans/{PLAN}.json"), &plan.to_string());
+    m.write("rules", r#"before() { case "$line" in *"start make@"*) [ ! -e srv/lab/runs/r0001 ] || die;; esac; }"#);
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    m.write("rules", "");
+    does(&m, "lab start r0001"); // to look at what the parent left
+    m.write("rules", IS_GIVEN_BACK);
+    finishes_in_time(&m, PLAN, 2);
     is_at_rest(&m);
 }
 
