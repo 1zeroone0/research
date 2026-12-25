@@ -1,5 +1,6 @@
 #!/bin/sh
-# Copy system/ and lib/ to the Minisforum and run the named checks there, in throwaway VMs. No name: all of them.
+# Copy system/ and lib/ to the Minisforum and run the named checks of flake.nix there, in throwaway VMs. No name: all of them.
+# Not here: the engine's tests and simulation, the mutants, the proofs and tests/inkling.py. The README has their commands.
 # Changes nothing on the machine itself.
 set -eu; cd "$(dirname "$0")/../.."
 minis() { ssh -o BatchMode=yes minis "$@"; }
