@@ -1,0 +1,67 @@
+You are running an independent mechanistic investigation of Inkling 2 Mini using ONLY the frozen pilot measurement shards in `/work/out/`, the exact unmodified model forward graph in `/work/inkrun.py`, the specification in `/work/spec.json`, and `/work/pairs.py`.
+
+Background from the files in `/work/out/`:
+- The pilot ran 32 matched counterfactual pairs (`chains = 3`, Q2 deep) for `colors` and `bosses` on both `base` and `post`, patching cross-pass controller messages `m3` across all 16 channel masks `{q, k, v, mlp}` separately in half `3A` (visits 30..35) and half `3B` (visits 36..41).
+- Do NOT assume any single explanation in advance. Inspect the raw `.npz` arrays (including per-pair outcomes, losses AND rescues, depth 2 vs depth 3, wording differences, directional symmetry, damage vs repair asymmetry, and Pass 1/2/3 trajectories) alongside the exact Pass-3 computation graph in `/work/inkrun.py`.
+
+Your task has three deliverables in `/work/`:
+
+1. **Empirical Audit & Mechanistic Analysis (`/work/analysis/`, `/work/report.md`, `/work/notes.md`)**
+   - Write and execute Python scripts over `/work/out/` analyzing:
+     a. Pass 1 -> Pass 2 -> Pass 3 paired accuracy and log-odds gains for `base` and `post`, split by wording and depth.
+     b. Single-half `m3` counterfactual effects (`3A` vs `3B`, all 16 masks), decomposing net accuracy drop into **pair-level losses** (`nat_ok & ~arm_ok`) and **pair-level rescues** (`~nat_ok & arm_ok`), plus single-channel damage vs single-channel repair asymmetries (OR-gate / backup patterns).
+     c. Exact causal inputs to Pass 3 + Coda (visits 30..47) directly from `/work/inkrun.py`.
+     d. A concrete causal hypothesis explaining (i) how `base` gains +34..+53 pp from Pass 2 to Pass 3 despite small single-half `m3` partner-swap drops, and (ii) why `base` and `post` differ on `3A` `m3`.
+
+2. **Falsifiable Blind Predictions for a 34-Arm Pass-3 Follow-Up Probe (`/work/predictions.json`)**
+   A separate follow-up probe (not present in `/work/`) will run on the EXACT same 32 `colors` and 32 `bosses` pairs for both `base` and `post`, measuring these exact arms:
+   - Iteration age (`own m2` vs `own m3`): `age_m2_m2`, `age_m2_m3`, `age_m3_m2`, `age_joint_dmg_{q,k,v,mlp}`, `age_joint_rep_{q,k,v,mlp}`
+   - Message source (midpoint vs endpoint): `src_h11_h29` (messages from `(h11, h29)`), `src_h23_h17` (messages from `(h23, h17)`)
+   - Full joint counterfactual `m3`/`m2` across `3A+3B`: `cf_m3_joint_all`, `cf_m2_joint_all`, `cf_m3_joint_{q,k,v,mlp}`
+   - Pre-loop `(h5, emb)` swap + fresh `own m3`: `cf_pre_all_fresh_m3`, `cf_pre_fact_fresh_m3` (`@fact_pos` only), `cf_pre_nonfact_fresh_m3` (all except `@fact_pos`)
+   - Midpoint `h35` partner swap into `3B` + Coda (`own m3_3B`), split across `{@fact, @q2_pred, @rest}`: `h35_100` (`@fact`), `h35_010` (`@q2_pred`), `h35_001` (`@rest`), `h35_110`, `h35_101`, `h35_011`, `h35_111`, and `h35_111_stale_3b` (partner `h35` all + partner `m3_3B`).
+
+   Write `/work/predictions.json` with this EXACT JSON schema:
+   ```json
+   {
+     "schema": "blind-predict/1",
+     "primary_hypothesis": "<one crisp falsifiable mechanistic claim>",
+     "mechanism_class": "<one of: pre_loop_reread | cross_half_or_gate | iteration_age_non_counterfactual | h35_bottleneck | hybrid>",
+     "checkpoints": {
+       "base": {
+         "pathway_rank_by_drop_desc": ["<ordered list of these 7 arms from largest to smallest mean paired accuracy drop across colors+bosses: age_m2_m2, age_m2_m3, age_m3_m2, cf_m3_joint_all, cf_pre_all_fresh_m3, cf_pre_fact_fresh_m3, h35_111>"],
+         "dominant_age_damage_channel": "<q|k|v|mlp>",
+         "dominant_age_repair_channel": "<q|k|v|mlp>",
+         "dominant_message_source_staleness": "<src_h11_h29|src_h23_h17>",
+         "dominant_h35_site": "<h35_100|h35_010|h35_001>",
+         "arm_predictions": {
+           "<arm_name>": {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0}
+         }
+       },
+       "post": {
+         "pathway_rank_by_drop_desc": ["<same 7 arms ordered largest to smallest mean paired accuracy drop>"],
+         "dominant_age_damage_channel": "<q|k|v|mlp>",
+         "dominant_age_repair_channel": "<q|k|v|mlp>",
+         "dominant_message_source_staleness": "<src_h11_h29|src_h23_h17>",
+         "dominant_h35_site": "<h35_100|h35_010|h35_001>",
+         "arm_predictions": {
+           "<arm_name>": {"acc_drop_mean": 0.0, "acc_drop_ci90": [0.0, 0.0], "dlo_mean": 0.0}
+         }
+       }
+     },
+     "falsifiable_claims": [
+       {"id": "c1", "statement": "...", "metric": "...", "threshold": "..."}
+     ]
+   }
+   ```
+   Include point estimates + 90% intervals in `arm_predictions` for at least all 15 key arms:
+   `age_m2_m2`, `age_m2_m3`, `age_m3_m2`, `src_h11_h29`, `src_h23_h17`, `cf_m3_joint_all`, `cf_m2_joint_all`, `cf_pre_all_fresh_m3`, `cf_pre_fact_fresh_m3`, `cf_pre_nonfact_fresh_m3`, `h35_100`, `h35_010`, `h35_001`, `h35_111`, `h35_111_stale_3b`.
+
+3. **Executable Verification & Falsification Tests (`/work/tests/`)**
+   - `/work/tests/test_pilot_audit.py`: runs from `/work` and asserts all empirical findings from `/work/out/` and validates `/work/predictions.json` schema, types, and exact key coverage.
+   - `/work/tests/test_predictions.py`: standalone CLI script accepting `python3 /work/tests/test_predictions.py <probe_out_dir>` that loads `probe_{colors,bosses}_{base,post}.npz`, tests every claim in `/work/predictions.json` (plus your `falsifiable_claims`), and prints a JSON pass/fail report (and supports `--selftest` with synthetic arrays so it can be verified before the probe shards exist).
+
+Constraints:
+- Do not use the network.
+- Work strictly from `/work/out/`, `/work/inkrun.py`, `/work/spec.json`, and `/work/pairs.py`.
+- Before finishing, execute both `python3 /work/tests/test_pilot_audit.py` and `python3 /work/tests/test_predictions.py --selftest` from `/work` and verify both exit 0.
