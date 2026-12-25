@@ -253,8 +253,13 @@ impl HostAdapter for Shared {
         }
         ended
     }
-    fn stop_attempt(&mut self, _: &str, _: usize, _: u64, run_name: &str) -> io::Result<()> {
-        self.0.borrow_mut().stop(run_name)
+    fn stop_attempt(&mut self, _: &str, node: usize, _: u64) -> io::Result<()> {
+        let mut o = self.0.borrow_mut();
+        let run = o.plan[node].id.clone();
+        if o.world.get(&run).is_some_and(|s| s.active) {
+            o.stop(&run)?;
+        }
+        Ok(())
     }
 }
 
@@ -333,7 +338,7 @@ fn coordinate(engine: &mut LiveEngine, outside: &Shared) -> io::Result<bool> {
         let is_pending = |(node, _)| engine.core().state(node) == NodeState::Pending;
         let launching = !engine.launching().is_empty()
             || outside.0.borrow().slow_to_start.is_some_and(is_pending);
-        if ended.is_empty() && !launching && engine.pending_stops().is_empty() {
+        if ended.is_empty() && !launching && engine.pending_releases().is_empty() {
             return Ok(false);
         }
     }

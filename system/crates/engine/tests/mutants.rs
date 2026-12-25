@@ -101,10 +101,11 @@ impl Mutant {
         }
     }
 
-    /// The package whose tests must catch it. `rules` has none of its own: Verus proves it.
+    /// The package whose tests must catch it.
     fn tested_by(&self) -> &'static str {
         match self.package() {
             "rules" if self.test_filter.starts_with("journal::") => "lab-primitives",
+            "rules" if self.test_filter.starts_with("tests::") => "rules",
             "rules" => "lab-engine",
             package => package,
         }
@@ -361,8 +362,8 @@ const CORE_AND_ENGINE_MUTANTS: &[Mutant] = &[
         file: "crates/engine/src/engine.rs",
         test_filter: "sim::worker_epoch_fence",
         expected_reason: "stale worker_epoch reply accepted",
-        real: "        if self.plan.uses_mac_worker[node] {\n            let current_epoch = self.worker_epoch(&self.config.mac_worker_id);\n            if worker_epoch != current_epoch\n                || self\n                    .active_meta\n                    .get(&node)\n                    .is_some_and(|m| m.worker_epoch != worker_epoch)\n            {\n                self.record_stale_reply(node, attempt, worker_epoch, \"stale_worker_epoch\", now_ms);\n                return Ok(false);\n            }\n        }\n        if self.core.state(node) != (NodeState::Active { attempt })\n            || !self\n                .active_meta\n                .get(&node)\n                .is_some_and(|m| m.attempt == attempt)\n        {\n            self.record_stale_reply(node, attempt, worker_epoch, \"stale_attempt\", now_ms);\n            return Ok(false);\n        }\n        if self\n            .pending_releases\n            .get(&(node, attempt))\n            .is_some_and(|pr| !pr.stop_after_release)\n        {\n            self.record_stale_reply(\n                node,\n                attempt,\n                worker_epoch,\n                \"attempt_pending_release\",\n                now_ms,\n            );\n            return Ok(false);\n        }\n\n        self.publish_verified_artifact(",
-        wrong: "        if false && self.plan.uses_mac_worker[node] {\n            let current_epoch = self.worker_epoch(&self.config.mac_worker_id);\n            if worker_epoch != current_epoch\n                || self\n                    .active_meta\n                    .get(&node)\n                    .is_some_and(|m| m.worker_epoch != worker_epoch)\n            {\n                self.record_stale_reply(node, attempt, worker_epoch, \"stale_worker_epoch\", now_ms);\n                return Ok(false);\n            }\n        }\n        if self.core.state(node) != (NodeState::Active { attempt })\n            || !self\n                .active_meta\n                .get(&node)\n                .is_some_and(|m| m.attempt == attempt)\n        {\n            self.record_stale_reply(node, attempt, worker_epoch, \"stale_attempt\", now_ms);\n            return Ok(false);\n        }\n        if self\n            .pending_releases\n            .get(&(node, attempt))\n            .is_some_and(|pr| !pr.stop_after_release)\n        {\n            self.record_stale_reply(\n                node,\n                attempt,\n                worker_epoch,\n                \"attempt_pending_release\",\n                now_ms,\n            );\n            return Ok(false);\n        }\n\n        self.publish_verified_artifact(",
+        real: "        if self.plan.uses_mac_worker[node] {\n            let current_epoch = self.worker_epoch(&self.config.mac_worker_id);\n            if worker_epoch != current_epoch\n                || self\n                    .active_meta\n                    .get(&node)\n                    .is_some_and(|m| m.worker_epoch != worker_epoch)\n            {\n                self.record_stale_reply(node, attempt, worker_epoch, \"stale_worker_epoch\", now_ms);\n                return Ok(false);\n            }\n        }\n        if self.core.state(node) != (NodeState::Active { attempt })\n            || !self\n                .active_meta\n                .get(&node)\n                .is_some_and(|m| m.attempt == attempt)\n        {\n            self.record_stale_reply(node, attempt, worker_epoch, \"stale_attempt\", now_ms);\n            return Ok(false);\n        }\n        if self.pending_releases.contains_key(&(node, attempt)) {\n            self.record_stale_reply(\n                node,\n                attempt,\n                worker_epoch,\n                \"attempt_pending_release\",\n                now_ms,\n            );\n            return Ok(false);\n        }\n\n        self.publish_verified_artifact(",
+        wrong: "        if false && self.plan.uses_mac_worker[node] {\n            let current_epoch = self.worker_epoch(&self.config.mac_worker_id);\n            if worker_epoch != current_epoch\n                || self\n                    .active_meta\n                    .get(&node)\n                    .is_some_and(|m| m.worker_epoch != worker_epoch)\n            {\n                self.record_stale_reply(node, attempt, worker_epoch, \"stale_worker_epoch\", now_ms);\n                return Ok(false);\n            }\n        }\n        if self.core.state(node) != (NodeState::Active { attempt })\n            || !self\n                .active_meta\n                .get(&node)\n                .is_some_and(|m| m.attempt == attempt)\n        {\n            self.record_stale_reply(node, attempt, worker_epoch, \"stale_attempt\", now_ms);\n            return Ok(false);\n        }\n        if self.pending_releases.contains_key(&(node, attempt)) {\n            self.record_stale_reply(\n                node,\n                attempt,\n                worker_epoch,\n                \"attempt_pending_release\",\n                now_ms,\n            );\n            return Ok(false);\n        }\n\n        self.publish_verified_artifact(",
         match_mode: MatchMode::ReasonLine,
         verus_target: false,
         expected_verus_obligations: &[],
@@ -421,7 +422,7 @@ const CORE_AND_ENGINE_MUTANTS: &[Mutant] = &[
         file: "crates/engine/src/engine.rs",
         test_filter: "sim::mid_cascade_storage_full",
         expected_reason: "with failed ancestor is Pending instead of Failed",
-        real: "        // 4. Resume any parent-failure cascade interrupted by a transient WAL failure.\n        report.cascaded_failed += self.cascade_failed_parents(now_ms)?;",
+        real: "        // 3. Resume any parent-failure cascade interrupted by a transient WAL failure.\n        report.cascaded_failed += self.cascade_failed_parents(now_ms)?;",
         wrong: "        // 4. M13: skipped cascade_failed_parents in tick",
         match_mode: MatchMode::ReasonLine,
         verus_target: false,
@@ -433,7 +434,7 @@ const CORE_AND_ENGINE_MUTANTS: &[Mutant] = &[
         file: "crates/engine/src/engine.rs",
         test_filter: "sim::partial_reconnect_storage_full",
         expected_reason: "stale-epoch Mac attempt not swept",
-        real: "        // 5. Sweep any stale-epoch Mac attempts left active by a partial on_worker_reconnect.\n        report.cascaded_failed += self.sweep_stale_mac_epochs(now_ms)?;",
+        real: "        // 4. Sweep any stale-epoch Mac attempts left active by a partial on_worker_reconnect.\n        report.cascaded_failed += self.sweep_stale_mac_epochs(now_ms)?;",
         wrong: "        // 5. M14: skipped sweep_stale_mac_epochs in tick",
         match_mode: MatchMode::ReasonLine,
         verus_target: false,
@@ -534,6 +535,66 @@ const CORE_AND_ENGINE_MUTANTS: &[Mutant] = &[
         match_mode: MatchMode::PanicLine,
         verus_target: false,
         expected_verus_obligations: &[],
+    },
+    Mutant {
+        id: "M40",
+        desc: "engine::Engine::reap_or_fail_active logs an end whose computer is still on",
+        file: "crates/engine/src/engine.rs",
+        test_filter: "sim::chaos_all_7",
+        expected_reason: "SimHost.live contains non-active unit",
+        real: "        if !self.is_off(node, attempt, now_ms) {\n            // It stays active",
+        wrong: "        if false && !self.is_off(node, attempt, now_ms) {\n            // It stays active",
+        match_mode: MatchMode::ReasonLine,
+        verus_target: false,
+        expected_verus_obligations: &[],
+    },
+    Mutant {
+        id: "M41",
+        desc: "engine::Engine::publish_verified_artifact logs a result whose computer is still on",
+        file: "crates/engine/src/engine.rs",
+        test_filter: "sim::no_end_is_logged",
+        expected_reason: "assertion failed",
+        real: "        if !self.is_off(node, attempt, now_ms) {\n            return Ok(false);",
+        wrong: "        if false && !self.is_off(node, attempt, now_ms) {\n            return Ok(false);",
+        match_mode: MatchMode::PanicLine,
+        verus_target: false,
+        expected_verus_obligations: &[],
+    },
+    Mutant {
+        id: "M42",
+        desc: "engine::Engine::is_off believes a stop that failed",
+        file: "crates/engine/src/engine.rs",
+        test_filter: "sim::chaos_all_7",
+        expected_reason: "SimHost.live contains non-active unit",
+        real: "json!({\"error\": e.to_string()}));\n        false\n",
+        wrong: "json!({\"error\": e.to_string()}));\n        true\n",
+        match_mode: MatchMode::ReasonLine,
+        verus_target: false,
+        expected_verus_obligations: &[],
+    },
+    Mutant {
+        id: "M43",
+        desc: "engine::uses_retry counts waiting for someone else as a failed try",
+        file: "crates/engine/src/engine.rs",
+        test_filter: "sim::a_computer_that_someone_else_has_on",
+        expected_reason: "it is asked for every five seconds",
+        real: " && reason != BUSY",
+        wrong: "",
+        match_mode: MatchMode::PanicLine,
+        verus_target: false,
+        expected_verus_obligations: &[],
+    },
+    Mutant {
+        id: "M44",
+        desc: "rules::on::start hands out a computer that someone else has on",
+        file: "crates/rules/src/on.rs",
+        test_filter: "tests::start_rule_protects_computers_on_for_another_plan",
+        expected_reason: "computer on for another plan must be Busy",
+        real: "pub fn start(on: bool, mine: bool, room: bool) -> (r: Start)\n    ensures r == start_rule(on, mine, room),\n{\n    if on { if mine { Start::Ours } else { Start::Busy } } else if room { Start::Go } else { Start::NoRoom }\n}",
+        wrong: "pub fn start(on: bool, mine: bool, room: bool) -> (r: Start)\n    ensures r == start_rule(on, mine, room),\n{\n    if on { Start::Ours } else if room { Start::Go } else { Start::NoRoom }\n}",
+        match_mode: MatchMode::PanicLine,
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
     },
 ];
 
@@ -876,18 +937,20 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
 const RUN_PLAN: &str = "crates/host/src/run_plan.rs";
 const COMPUTER: &str = "crates/host/src/computer.rs";
 const LAB: &str = "crates/host/src/lab.rs";
+const EVIDENCE: &str = "crates/host/src/evidence.rs";
+const OWNER: &str = "crates/host/src/owner.rs";
 
 /// What `lab-host` does outside the engine. The tests of `run_plan.rs` and `computer.rs` run it on a
 /// made-up machine (`test_machine.rs`), which there is on a Mac only.
 const HOST_MUTANTS: &[Mutant] = &[
     Mutant {
         id: "M23",
-        desc: "a plan takes over a computer that another plan has claimed",
-        file: RUN_PLAN,
+        desc: "a plan takes over a computer that another plan has on",
+        file: COMPUTER,
         test_filter: "run_plan::machine_tests::a_computer_that_another_plan",
         expected_reason: "a plan used a computer that another plan works in",
-        real: r#"    if existing["plan_id"].as_str() != Some(plan_id) {"#,
-        wrong: r#"    if existing["plan_id"].as_str().is_none() {"#,
+        real: "    let mine = by.is_none_or(|by| owner.as_ref().is_some_and(|o| o.plan_id == by.plan_id));",
+        wrong: "    let mine = true;",
         ..PLAIN
     },
     Mutant {
@@ -896,26 +959,18 @@ const HOST_MUTANTS: &[Mutant] = &[
         file: RUN_PLAN,
         test_filter: "run_plan::machine_tests::a_computer_that_another_plan",
         expected_reason: "a plan used a computer that another plan works in",
-        real: "            if foreign_owner && (c.active || !c.is_complete()) {",
-        wrong: "            if foreign_owner && !c.active && !c.is_complete() {",
+        real: "            if lab::has_runtime_dir(&c.run) && !is_on_for(&self.state_root, &c.run, plan_id)? {",
+        wrong: "            if false && lab::has_runtime_dir(&c.run) && !is_on_for(&self.state_root, &c.run, plan_id)? {",
         ..PLAIN
     },
     Mutant {
         id: "M25",
         desc: "a claim is written in place, so a crash can leave half of it",
-        file: RUN_PLAN,
+        file: OWNER,
         test_filter: "run_plan::machine_tests::a_claim_that_was_cut_off",
         expected_reason: "a claim that was cut off is still there",
-        real: r#"        let claim = run_dir.join(format!(".{PLAN_OWNER_FILE}.{plan_id}"));
-        write_file_atomic(&claim, payload.as_bytes())?;
-        let linked = fs::hard_link(&claim, &path);
-        fs::remove_file(&claim)?;
-"#,
-        wrong: r#"        let linked = lab_primitives::io::create_new_nofollow(&path, 0o600).and_then(|mut f| {
-            io::Write::write_all(&mut f, payload.as_bytes())?;
-            f.sync_all()
-        });
-"#,
+        real: "        let v = json!({\"plan_id\": plan_id, \"node\": node, \"attempt\": attempt});\n        write_file_atomic(&path, format!(\"{v}\\n\").as_bytes())",
+        wrong: "        let v = json!({\"plan_id\": plan_id, \"node\": node, \"attempt\": attempt});\n        fs::write(&path, format!(\"{v}\\n\").as_bytes())",
         ..PLAIN
     },
     Mutant {
@@ -924,15 +979,8 @@ const HOST_MUTANTS: &[Mutant] = &[
         file: RUN_PLAN,
         test_filter: "run_plan::machine_tests::no_agent_is_asked",
         expected_reason: "an agent was asked while its computer's share was off",
-        real: "        if let Err(e) = ensure_share_active(&run_name) {
-            stop_until_off(&run_name);
-            return Err(e);
-        }
-",
-        wrong: r#"        if let Err(e) = ensure_share_active(&run_name) {
-            eprintln!("{run_name}: {e}");
-        }
-"#,
+        real: "        ensure_share_active(&run_name)?;",
+        wrong: "        if let Err(e) = ensure_share_active(&run_name) {\n            eprintln!(\"{run_name}: {e}\");\n        }",
         ..PLAIN
     },
     Mutant {
@@ -955,60 +1003,42 @@ const HOST_MUTANTS: &[Mutant] = &[
     },
     Mutant {
         id: "M28",
-        desc: "a failed launch tries only once to stop its computer",
+        desc: "stop_computer_of swallows a failed stop",
         file: RUN_PLAN,
         test_filter: "run_plan::machine_tests::a_failed_launch",
         expected_reason: "the plan ended and left on",
-        real: "    while let Err(e) = lab::stop_run(run_name) {",
-        wrong: "    if let Err(e) = lab::stop_run(run_name) {",
+        real: "        if on.node == node {\n            lab::stop_run(&on.run_name, Some(plan_id))?;\n        }",
+        wrong: "        if on.node == node {\n            let _ = lab::stop_run(&on.run_name, Some(plan_id));\n        }",
         ..PLAIN
     },
     Mutant {
         id: "M29",
-        desc: "an outcome is recorded although the computer didn't stop",
-        file: RUN_PLAN,
-        test_filter: "run_plan::machine_tests::an_outcome_is_recorded",
-        expected_reason: "the plan ended and left on",
-        real: "                if e.run.active {
-                    continue;
-                }
-",
-        wrong: "",
+        desc: "evidence::list skips the trace directory",
+        file: EVIDENCE,
+        test_filter: "evidence::tests::a_seal_shows_every_change",
+        expected_reason: "called `Result::unwrap_err()` on an `Ok` value",
+        real: "    for dir in [\"conversations\", \"trace\"] {",
+        wrong: "    for dir in [\"conversations\"] {",
         ..PLAIN
     },
     Mutant {
         id: "M38",
-        desc: "an outcome is recorded before its computer is stopped",
-        file: RUN_PLAN,
-        test_filter: "run_plan::machine_tests::a_stop_that_was_cut_off",
-        expected_reason: "the plan ended and left on",
-        real: "        let stops = side_by_side(ended, |e| {
-",
-        wrong: "        for e in ended {
-            self.record_outcome(e)?;
-            if !e.owned_by_other_plan {
-                lab::stop_run(&e.run.run)?;
-            }
-        }
-        if !ended.is_empty() {
-            return Ok(true);
-        }
-        let stops = side_by_side(ended, |e| {
-",
+        desc: "evidence::is_as_sealed ignores an added file",
+        file: EVIDENCE,
+        test_filter: "evidence::tests::a_seal_shows_every_change",
+        expected_reason: "called `Result::unwrap_err()` on an `Ok` value",
+        real: "    if now != sealed {\n        return Err(invalid_data_error(\"a file was added since the evidence was sealed\"));\n    }",
+        wrong: "    let _ = now;",
         ..PLAIN
     },
     Mutant {
         id: "M39",
-        desc: "after a restart, nobody finishes a stop that was cut off",
-        file: RUN_PLAN,
+        desc: "lab::stop_run leaves auxiliary units running when stopping a cut-off computer",
+        file: LAB,
         test_filter: "run_plan::machine_tests::a_stop_that_was_cut_off",
         expected_reason: "the plan ended and left on",
-        real: "            } else if lab::has_runtime_dir(&c.run) {
-                lab::stop_run(&c.run)
-            } else {
-",
-        wrong: "            } else {
-",
+        real: "    exec_checked(\n        \"systemctl\",\n        [\n            \"stop\",\n            &format!(\"queue@{run}.socket\"),\n            &format!(\"queue@{run}\"),\n            &format!(\"trace@{run}.socket\"),\n            &format!(\"trace@{run}\"),\n            &format!(\"net@{run}\"),\n        ],\n    )?;",
+        wrong: "    let _ = run;",
         ..PLAIN
     },
     Mutant {
@@ -1043,10 +1073,8 @@ const HOST_MUTANTS: &[Mutant] = &[
         file: COMPUTER,
         test_filter: "computer::machine_tests::memory_is_promised",
         expected_reason: "memory was promised without the lab lock",
-        real: r#"    let _lock = acquire_lab_lock()?;
-    if state_path("runs").join(run_name).join("discarded").exists() {"#,
-        wrong: r#"    let _ = acquire_lab_lock()?;
-    if state_path("runs").join(run_name).join("discarded").exists() {"#,
+        real: "    let _lock = acquire_lab_lock()?;\n    let run_dir = state_path(\"runs\").join(run_name);",
+        wrong: "    let _ = acquire_lab_lock()?;\n    let run_dir = state_path(\"runs\").join(run_name);",
         ..PLAIN
     },
     Mutant {
@@ -1675,9 +1703,10 @@ fn judge_by_verus(m: &Mutant, w: &Workspace, path: &OsString) -> Result<(), (&'s
         return Err(("VERUS WRONG REASON", tail_snippet(&out, 350)));
     }
     let expected = m.expected_verus_obligations;
-    if !out.contains("src/lib.rs") || !expected.iter().any(|ob| out.contains(ob)) {
+    let rel = m.file.strip_prefix("crates/rules/").unwrap_or(m.file);
+    if !out.contains(rel) || !expected.iter().any(|ob| out.contains(ob)) {
         let got = tail_snippet(&out, 350);
-        let detail = format!("expected one of {expected:?} in src/lib.rs, got:\n{got}");
+        let detail = format!("expected one of {expected:?} in {rel}, got:\n{got}");
         return Err(("VERUS OBLIGATION MISMATCH", detail));
     }
     Ok(())

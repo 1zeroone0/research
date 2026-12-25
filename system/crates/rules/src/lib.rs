@@ -43,6 +43,9 @@
 //!        `budget_spent` records exact committed spend (saturating only at `u64::MAX`) and
 //!        `budget_overrun()` reports any excess above `budget_cap`.
 
+pub mod on;
+pub use on::{start, Start};
+
 use vstd::prelude::*;
 
 verus! {
@@ -1926,5 +1929,13 @@ mod tests {
         assert_eq!(core.allocated(), PoolCounts::zero());
         assert_eq!(core.budget_spent(), 2_000);
         assert_eq!(core.budget_overrun(), 0);
+    }
+
+    #[test]
+    fn start_rule_protects_computers_on_for_another_plan() {
+        assert_eq!(start(true, true, false), Start::Ours);
+        assert_eq!(start(true, false, true), Start::Busy, "computer on for another plan must be Busy");
+        assert_eq!(start(false, false, true), Start::Go);
+        assert_eq!(start(false, true, false), Start::NoRoom);
     }
 }

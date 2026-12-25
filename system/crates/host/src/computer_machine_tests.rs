@@ -8,7 +8,12 @@ use crate::test_machine::{be_a_child, definition, Machine, COMPUTER_MB};
 fn child() {
     be_a_child(|words| match words {
         ["create", sample] => create_run(definition(sample.parse().unwrap(), 1).to_string().as_bytes()),
-        ["start", run] => Ok(if start_run(run)? { "on" } else { "no room" }.to_owned()),
+        ["start", run] => Ok(match start_run(run, None)? {
+            Started::On => "on",
+            Started::NoRoom => "no room",
+            Started::Over => "over",
+        }
+        .to_owned()),
         _ => Err(io_error(format!("not something to do: {words:?}"))),
     });
 }

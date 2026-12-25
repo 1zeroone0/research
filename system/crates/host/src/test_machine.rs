@@ -80,10 +80,10 @@ impl Machine {
         names
     }
 
-    /// Runs one lab-host to its end, which `rules` may bring about, and does `what` in it.
-    pub fn lab_host(&self, what: &str) -> Said {
+    /// Starts one lab-host in the background. Caller must wait for or kill it.
+    pub fn spawn_lab_host(&self, what: &str) -> std::process::Child {
         let test_binary = env::current_exe().unwrap();
-        let out = Command::new(&test_binary)
+        Command::new(&test_binary)
             .args(["--exact", &self.child, "--ignored", "--nocapture"])
             .current_dir(&self.dir)
             .env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display()))
@@ -91,8 +91,15 @@ impl Machine {
             .env("LAB_TEST_BIN", &test_binary)
             .env("LAB_TEST_CHILD", &self.child)
             .stdin(Stdio::null())
-            .output()
-            .unwrap();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// Runs one lab-host to its end, which `rules` may bring about, and does `what` in it.
+    pub fn lab_host(&self, what: &str) -> Said {
+        let out = self.spawn_lab_host(what).wait_with_output().unwrap();
         let text = [out.stdout, out.stderr].concat();
         Said { ok: out.status.success(), text: String::from_utf8_lossy(&text).into_owned() }
     }

@@ -12,7 +12,7 @@
 use crate::engine::{
     verify_wal_bytes, Engine, EngineConfig, ExitManifestDigest, HostAdapter, HostSnapshot, Launch,
     Launched,
-    LiveUnit, PlanIndex, PlanWal, VecMetricsSink, WalEvent, WalStore,
+    LiveUnit, PlanIndex, PlanWal, TerminalFailure, VecMetricsSink, WalEvent, WalStore,
 };
 use rules::{NodeSpec, NodeState, Pool, PoolCounts, PoolFlags};
 use std::{
@@ -166,7 +166,6 @@ enum SimEvent {
     CrashCoordinator {
         inject_torn_tail: bool,
         drop_some_live: bool,
-        add_orphan: bool,
         restart_delay_ms: u64,
     },
     RestartCoordinator,
@@ -402,6 +401,18 @@ struct SimHost {
     completed_artifacts: BTreeMap<(usize, u64), ExitManifestDigest>,
     effect_counts: BTreeMap<usize, u32>,
     fail_next_spawn: bool,
+    /// The next launch that fails leaves its computer on.
+    leave_next_on: bool,
+    /// Those that were left on so. After a crash they may come up after all.
+    left_on: BTreeSet<(usize, u64)>,
+    fail_stops: u32,
+    /// How attempts failed, as their agents wrote it to disk. A restart reads this once their computer is off.
+    exit_markers: BTreeMap<(usize, u64), TerminalFailure>,
+    /// Nodes whose computer someone else has on.
+    held: BTreeSet<usize>,
+    waited: u64,
+    /// As in `SystemdHost`: `probe_state` tells only of nodes that were active in the WAL or launched since.
+    known: BTreeSet<usize>,
     would_block_ram_gte: Option<u64>,
     /// Never have room, for a reason that `vm_ram` doesn't tell.
     no_room_for: BTreeSet<usize>,
@@ -425,7 +436,10 @@ impl SimHost {
             return; // the coordinator crashed since
         };
         let (node, attempt) = key;
-        let refusal = if self.would_block_ram_gte.is_some_and(|lim| ram_mb >= lim)
+        let refusal = if self.held.contains(&node) {
+            self.waited += 1;
+            Some(io::ErrorKind::ResourceBusy)
+        } else if self.would_block_ram_gte.is_some_and(|lim| ram_mb >= lim)
             || self.no_room_for.contains(&node)
         {
             Some(io::ErrorKind::WouldBlock)
@@ -433,14 +447,19 @@ impl SimHost {
             std::mem::take(&mut self.fail_next_spawn).then_some(io::ErrorKind::Other)
         };
         self.spawn_log.push((node, attempt, worker_epoch, refusal.is_none()));
+        let failed = refusal == Some(io::ErrorKind::Other);
+        let leaves_on = failed && std::mem::take(&mut self.leave_next_on);
+        if leaves_on {
+            self.left_on.insert(key);
+        }
         let run = match refusal {
-            Some(kind) => Err(kind),
-            None => {
+            Some(kind) if !leaves_on => Err(kind),
+            _ => {
                 self.next_run += 1;
                 let run_name = format!("r{:04}", self.next_run);
                 let unit = LiveUnit { node, attempt, worker_epoch, run_name: run_name.clone() };
                 assert!(self.live.insert(key, unit).is_none(), "{key:?} launched twice");
-                Ok(run_name)
+                refusal.map_or(Ok(run_name), Err)
             }
         };
         self.ended.push((key, run));
@@ -489,13 +508,22 @@ impl SimHost {
 impl HostAdapter for SimHost {
     fn probe_state(&mut self, _plan_id: &str) -> io::Result<HostSnapshot> {
         Ok(HostSnapshot {
-            live_units: self.live.values().cloned().collect(),
+            live_units: self.live.values().filter(|u| self.known.contains(&u.node)).cloned().collect(),
             completed_artifacts: self.completed_artifacts.clone(),
         })
     }
 
+    fn probe_terminal_failures(
+        &mut self,
+        _plan_id: &str,
+    ) -> io::Result<BTreeMap<(usize, u64), TerminalFailure>> {
+        let is_off = |key: &(usize, u64)| !self.live.contains_key(key);
+        Ok(self.exit_markers.iter().filter(|(k, _)| is_off(k)).map(|(k, f)| (*k, f.clone())).collect())
+    }
+
     fn begin_launch(&mut self, launch: Launch<'_>) {
         let Launch { node, attempt, worker_epoch, definition, .. } = launch;
+        self.known.insert(node);
         let ram_mb = definition["demands"]["vm_ram"].as_u64().unwrap_or(1024);
         let begun = self.in_flight.insert((node, attempt), InFlight { worker_epoch, ram_mb });
         assert!(begun.is_none(), "{:?} launched twice", (node, attempt));
@@ -520,15 +548,14 @@ impl HostAdapter for SimHost {
         launched
     }
 
-    fn stop_attempt(
-        &mut self,
-        _plan_id: &str,
-        node: usize,
-        attempt: u64,
-        run_name: &str,
-    ) -> io::Result<()> {
-        self.stop_log.push((node, attempt, run_name.to_owned()));
+    fn stop_attempt(&mut self, _plan_id: &str, node: usize, attempt: u64) -> io::Result<()> {
+        if self.live.contains_key(&(node, attempt)) && self.fail_stops > 0 {
+            self.fail_stops -= 1;
+            return Err(io::Error::other("injected stop failure"));
+        }
         if let Some(u) = self.live.remove(&(node, attempt)) {
+            self.left_on.remove(&(node, attempt));
+            self.stop_log.push((node, attempt, u.run_name.clone()));
             let entry = (u.node, u.attempt, u.worker_epoch, u.run_name);
             self.zombies.push(entry.clone());
             self.newly_stopped.push(entry);
@@ -921,10 +948,7 @@ impl SimOracle {
                 let bound = engine.active_meta().get(&i).and_then(|m| m.run_name.as_ref());
                 let has_run = bound.is_some() || engine.unbound_runs().contains_key(&(i, attempt));
                 if has_run {
-                    let stopped_pending_release = engine
-                        .pending_releases()
-                        .get(&(i, attempt))
-                        .is_some_and(|pr| !pr.stop_after_release);
+                    let stopped_pending_release = engine.pending_releases().contains_key(&(i, attempt));
                     let accounted = host.live.contains_key(&(i, attempt))
                         || host.completed_artifacts.contains_key(&(i, attempt))
                         || stopped_pending_release;
@@ -937,11 +961,7 @@ impl SimOracle {
             }
         }
         for &(node, attempt) in host.live.keys() {
-            let pending_stop = engine
-                .pending_stops()
-                .iter()
-                .any(|(n, a, _)| *n == node && *a == attempt);
-            if !pending_stop && (node >= n || core.state(node) != (NodeState::Active { attempt })) {
+            if node >= n || core.state(node) != (NodeState::Active { attempt }) {
                 self.fail(&format!(
                     "pool conservation mismatch: SimHost.live contains non-active unit ({node}, {attempt})"
                 ));
@@ -1575,6 +1595,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 mac_worker_id: "mac".into(),
                 launch_width: 1,
                 no_room_retry_ms: 1,
+                busy_retry_ms: 5_000,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1610,6 +1631,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 mac_worker_id: "mac".into(),
                 launch_width: 1,
                 no_room_retry_ms: 1,
+                busy_retry_ms: 5_000,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1645,6 +1667,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 mac_worker_id: "mac".into(),
                 launch_width: 1,
                 no_room_retry_ms: 1,
+                busy_retry_ms: 5_000,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1717,6 +1740,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 mac_worker_id: "mac".into(),
                 launch_width: 1,
                 no_room_retry_ms: 1,
+                busy_retry_ms: 5_000,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1752,6 +1776,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 mac_worker_id: "mac".into(),
                 launch_width: 1,
                 no_room_retry_ms: 1,
+                busy_retry_ms: 5_000,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1789,6 +1814,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 mac_worker_id: "mac".into(),
                 launch_width: 1,
                 no_room_retry_ms: 1,
+                busy_retry_ms: 5_000,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1830,6 +1856,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 mac_worker_id: "mac".into(),
                 launch_width: 1,
                 no_room_retry_ms: 1,
+                busy_retry_ms: 5_000,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1883,6 +1910,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 mac_worker_id: "mac".into(),
                 launch_width: 1,
                 no_room_retry_ms: 1,
+                busy_retry_ms: 5_000,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1948,6 +1976,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 mac_worker_id: "mac".into(),
                 launch_width: 1,
                 no_room_retry_ms: 1,
+                busy_retry_ms: 5_000,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1968,6 +1997,7 @@ struct Simulator {
     scenario: Scenario,
     rng: SplitMix64Rng,
     launch_rng: SplitMix64Rng,
+    stop_rng: SplitMix64Rng,
     setup: ScenarioSetup,
     queue: BinaryHeap<Reverse<(u64, u64, SimEvent)>>,
     event_seq: u64,
@@ -2019,6 +2049,7 @@ impl Simulator {
             scenario,
             rng,
             launch_rng: SplitMix64Rng::new(launches_of(seed).1),
+            stop_rng: SplitMix64Rng::new(seed ^ 0x570b),
             setup,
             queue: BinaryHeap::new(),
             event_seq: 0,
@@ -2068,13 +2099,11 @@ impl Simulator {
                     }
                     let restart_delay = self.rng.range(80, 260);
                     let drop_some = self.rng.chance(1, 2);
-                    let add_orphan = self.rng.chance(1, 2);
                     self.schedule(
                         t,
                         SimEvent::CrashCoordinator {
                             inject_torn_tail: true,
                             drop_some_live: drop_some,
-                            add_orphan,
                             restart_delay_ms: restart_delay,
                         },
                     );
@@ -2089,7 +2118,6 @@ impl Simulator {
                     SimEvent::CrashCoordinator {
                         inject_torn_tail: false,
                         drop_some_live: true,
-                        add_orphan: true,
                         restart_delay_ms: 120,
                     },
                 );
@@ -2178,14 +2206,12 @@ impl Simulator {
                         2 => {
                             let inject_torn = self.rng.chance(2, 3);
                             let drop_live = self.rng.chance(1, 2);
-                            let add_orphan = self.rng.chance(1, 2);
                             let restart_delay = self.rng.range(80, 350);
                             self.schedule(
                                 t,
                                 SimEvent::CrashCoordinator {
                                     inject_torn_tail: inject_torn,
                                     drop_some_live: drop_live,
-                                    add_orphan,
                                     restart_delay_ms: restart_delay,
                                 },
                             );
@@ -2472,6 +2498,23 @@ impl Simulator {
                     self.tick_scheduled = false;
                     let mut had_wal_err = false;
                     if let Some(engine) = self.engine.as_mut() {
+                        let (rng, host) = (&mut self.stop_rng, engine.host_mut());
+                        // A stop that fails puts off the end of a silent attempt, whose bound is measured there.
+                        if self.faults_active && self.oracle.scenario != Scenario::SilentStall {
+                            if rng.chance(1, 10) {
+                                host.fail_stops = rng.range(1, 3) as u32;
+                            }
+                        }
+                        if self.faults_active && self.oracle.scenario == Scenario::ChaosAll7 {
+                            if rng.chance(1, 8) {
+                                host.held.insert(rng.range(0, self.setup.plan.specs.len() as u64 - 1) as usize);
+                            }
+                            if rng.chance(1, 5) {
+                                host.held.pop_first();
+                            }
+                        } else {
+                            host.held.clear();
+                        }
                         let free = engine.wal().store().free_bytes;
                         match engine.tick(t) {
                             Ok(_rep) => {
@@ -2556,13 +2599,11 @@ impl Simulator {
                             let crash_at = t + (deliver_delay_ms / 4).max(1);
                             let restart_delay = deliver_delay_ms + self.rng.range(20, 80);
                             let inject_torn_tail = self.rng.chance(1, 2);
-                            let add_orphan = self.rng.chance(1, 2);
                             self.schedule(
                                 crash_at,
                                 SimEvent::CrashCoordinator {
                                     inject_torn_tail,
                                     drop_some_live: false,
-                                    add_orphan,
                                     restart_delay_ms: restart_delay,
                                 },
                             );
@@ -2582,10 +2623,7 @@ impl Simulator {
                     if let Some(engine) = self.engine.as_mut() {
                         let is_stale_attempt =
                             engine.core().state(node) != NodeState::Active { attempt };
-                        let is_pending_stopped_release = engine
-                            .pending_releases()
-                            .get(&(node, attempt))
-                            .is_some_and(|pr| !pr.stop_after_release);
+                        let is_pending_stopped_release = engine.pending_releases().contains_key(&(node, attempt));
                         let is_stale_epoch = self.setup.plan.uses_mac_worker[node]
                             && worker_epoch
                                 != engine.worker_epoch(&self.setup.config.mac_worker_id);
@@ -2707,10 +2745,7 @@ impl Simulator {
                     if let Some(engine) = self.engine.as_mut() {
                         let is_stale_attempt =
                             engine.core().state(node) != NodeState::Active { attempt };
-                        let is_pending_stopped_release = engine
-                            .pending_releases()
-                            .get(&(node, attempt))
-                            .is_some_and(|pr| !pr.stop_after_release);
+                        let is_pending_stopped_release = engine.pending_releases().contains_key(&(node, attempt));
                         let is_stale_epoch = self.setup.plan.uses_mac_worker[node]
                             && worker_epoch
                                 != engine.worker_epoch(&self.setup.config.mac_worker_id);
@@ -2733,7 +2768,6 @@ impl Simulator {
 
                         let before = EngineStateSnapshot::from_engine(engine);
                         let before_stale = engine.stale_replies_rejected();
-                        let was_live_before = engine.host().live.contains_key(&(node, attempt));
                         let mut had_wal_err = false;
                         let is_live_fatal = !retryable
                             && !is_zombie
@@ -2741,6 +2775,10 @@ impl Simulator {
                             && !is_pending_stopped_release
                             && !is_stale_epoch;
 
+                        if is_live_fatal {
+                            let marker = TerminalFailure { reason: reason.clone(), cost_micros: spent_cost_micros };
+                            engine.host_mut().exit_markers.insert((node, attempt), marker);
+                        }
                         match engine.on_attempt_failed(
                             node,
                             attempt,
@@ -2769,7 +2807,12 @@ impl Simulator {
                                             "zombie reply mutated active attempt: Engine::on_attempt_failed accepted stale attempt {attempt} on node {node}"
                                         ));
                                     }
-                                } else if accepted {
+                                } else if !accepted {
+                                    self.oracle.pending_failure_costs.insert((node, attempt), spent_cost_micros);
+                                    if is_live_fatal {
+                                        self.oracle.unpersisted_fatal_failures.insert((node, attempt));
+                                    }
+                                } else {
                                     self.oracle.truth_budget_spent = self
                                         .oracle
                                         .truth_budget_spent
@@ -2812,13 +2855,6 @@ impl Simulator {
                                             self.oracle.truth_fatal_failed.insert(node);
                                         }
                                     } else {
-                                        if was_live_before
-                                            && !engine.host().live.contains_key(&(node, attempt))
-                                        {
-                                            self.oracle.fail(&format!(
-                                                "fatal failure became free retry: on_attempt_failed stopped live unit ({node}, {attempt}) before WAL durability"
-                                            ));
-                                        }
                                         if is_live_fatal {
                                             self.oracle
                                                 .unpersisted_fatal_failures
@@ -2943,7 +2979,6 @@ impl Simulator {
                 SimEvent::CrashCoordinator {
                     inject_torn_tail,
                     drop_some_live,
-                    add_orphan,
                     restart_delay_ms,
                 } => {
                     if let Some(engine) = self.engine.take() {
@@ -2956,6 +2991,7 @@ impl Simulator {
                         wal.fail_sync_after_write = None;
                         wal.poisoned = false;
                         host.fail_next_spawn = false;
+                        host.fail_stops = 0;
                         host.abandon_launches(|| self.launch_rng.chance(1, 2));
                         host.newly_stopped.clear();
 
@@ -2979,19 +3015,6 @@ impl Simulator {
                                     ));
                                 }
                             }
-                        }
-                        if add_orphan {
-                            let orphan_node = self.setup.plan.specs.len() + 77;
-                            let orphan_attempt = 900 + (self.step % 90);
-                            host.live.insert(
-                                (orphan_node, orphan_attempt),
-                                LiveUnit {
-                                    node: orphan_node,
-                                    attempt: orphan_attempt,
-                                    worker_epoch: 0,
-                                    run_name: format!("r99{:02}", self.step % 99),
-                                },
-                            );
                         }
                         self.crashed_wal = Some(wal);
                         self.crashed_host = Some(host);
@@ -3030,10 +3053,19 @@ impl Simulator {
                             .crashed_wal
                             .take()
                             .expect("crashed_wal must exist on restart");
-                        let host = self
+                        let mut host = self
                             .crashed_host
                             .take()
                             .expect("crashed_host must exist on restart");
+                        host.known = PlanWal::inspect_existing_locked(&wal, &self.setup.plan)
+                            .unwrap()
+                            .map(|w| w.active_meta.into_keys().collect())
+                            .unwrap_or_default();
+                        for key in std::mem::take(&mut host.left_on) {
+                            if let Some(u) = host.live.get(&key) {
+                                host.newly_spawned.push((u.node, u.attempt, u.worker_epoch));
+                            }
+                        }
                         let had_torn_tail = wal.bytes.last().is_some_and(|&b| b != b'\n');
 
                         let engine = match Engine::open(
@@ -3087,8 +3119,26 @@ impl Simulator {
                         self.oracle.oracle_disk_low = false;
                         self.oracle.oracle_backoff.clear();
                         self.oracle.expected_paused = PoolFlags::none();
-                        self.oracle.pending_failure_costs.clear();
-                        self.oracle.unpersisted_fatal_failures.clear();
+                        let markers = engine.host().exit_markers.clone();
+                        let is_off = |key: &(usize, u64)| !engine.host().live.contains_key(key);
+                        self.oracle.pending_failure_costs.retain(|key, _| markers.contains_key(key) && is_off(key));
+                        for key in std::mem::take(&mut self.oracle.unpersisted_fatal_failures) {
+                            let (node, last_attempt) = key;
+                            if !is_off(&key) {
+                                continue; // the plan loop finds its agents ended, as before the crash
+                            }
+                            if engine.core().state(node) != (NodeState::Failed { last_attempt }) {
+                                self.oracle.fail(&format!(
+                                    "fatal failure became free retry: {key:?} was stopped but not logged, and a restart made it {:?}",
+                                    engine.core().state(node)
+                                ));
+                            }
+                            self.oracle.truth_fatal_failed.insert(node);
+                        }
+                        let ended_but_on: Vec<_> = markers
+                            .iter()
+                            .filter_map(|(key, f)| Some((engine.host().live.get(key)?.clone(), f.clone())))
+                            .collect();
                         for (&(node, att), stall_ts) in &mut self.oracle.stalled_since_ms {
                             if engine.core().state(node) == (NodeState::Active { attempt: att }) {
                                 *stall_ts = t;
@@ -3098,6 +3148,20 @@ impl Simulator {
                         self.oracle.last_wal_replay = None;
                         self.oracle.check_safety(&engine, false);
                         self.engine = Some(engine);
+                        for (unit, TerminalFailure { reason, cost_micros }) in ended_but_on {
+                            self.schedule(
+                                t + 20,
+                                SimEvent::DeliverFailure {
+                                    node: unit.node,
+                                    attempt: unit.attempt,
+                                    worker_epoch: unit.worker_epoch,
+                                    spent_cost_micros: cost_micros,
+                                    retryable: false,
+                                    reason,
+                                    is_zombie: false,
+                                },
+                            );
+                        }
                         self.drain_host_side_effects();
                         self.ensure_tick_scheduled(t + 10);
                     }
@@ -3123,6 +3187,7 @@ impl Simulator {
                 SimEvent::InjectSpawnFailure => {
                     if let Some(engine) = self.engine.as_mut() {
                         engine.host_mut().fail_next_spawn = true;
+                        engine.host_mut().leave_next_on = t % 2 == 0;
                     }
                 }
                 SimEvent::LaunchEnds { node, attempt } => {
@@ -3355,6 +3420,7 @@ fn would_block_storage_full_and_small_node_bypass() {
         mac_worker_id: "mac".into(),
         launch_width: 1,
         no_room_retry_ms: 1,
+        busy_retry_ms: 5_000,
     };
     let mut host = SimHost::default();
     host.would_block_ram_gte = Some(4096);
@@ -3468,6 +3534,7 @@ fn wal_torn_cut_every_byte() {
         mac_worker_id: "mac".into(),
         launch_width: 1,
         no_room_retry_ms: 1,
+        busy_retry_ms: 5_000,
     };
 
     let mut engine = Engine::open(
@@ -3840,6 +3907,7 @@ fn mid_cascade_storage_full() {
         mac_worker_id: "mac".into(),
         launch_width: 1,
         no_room_retry_ms: 1,
+        busy_retry_ms: 5_000,
     };
     let mut engine = Engine::open(
         plan.clone(),
@@ -3934,6 +4002,7 @@ fn partial_reconnect_storage_full() {
         mac_worker_id: "mac".into(),
         launch_width: 1,
         no_room_retry_ms: 1,
+        busy_retry_ms: 5_000,
     };
     let mut engine = Engine::open(
         plan.clone(),
@@ -4030,6 +4099,7 @@ fn bind_run_storage_full() {
         mac_worker_id: "mac".into(),
         launch_width: 1,
         no_room_retry_ms: 1,
+        busy_retry_ms: 5_000,
     };
     let mut engine = Engine::open(
         plan.clone(),
@@ -4108,6 +4178,7 @@ fn roots(
         mac_worker_id: "mac".into(),
         launch_width,
         no_room_retry_ms: 1,
+        busy_retry_ms: 5_000,
     };
     let (wal, host) = (SimWalStore::new(50_000), SimHost::default());
     let engine =
@@ -4209,6 +4280,55 @@ fn a_node_that_never_has_room_does_not_keep_others_from_asking() {
     }
     let live: Vec<usize> = engine.host().live.keys().map(|&(node, _)| node).collect();
     assert_eq!(live, [1], "the other one gets its turn");
+}
+
+#[test]
+fn a_computer_that_someone_else_has_on_is_waited_for() {
+    let (mut engine, mut oracle) = roots(&[2048; 2], 2); // max_retries is 0
+    engine.host_mut().held = BTreeSet::from([0]);
+    for t in 1..=100 {
+        engine.tick(100 * t).unwrap();
+        engine.on_heartbeat(1, 2, 100 * t);
+        oracle.check_safety(&engine, false);
+        assert_eq!(engine.retry_counts(), &[0, 0], "waiting isn't failing");
+        assert!(!engine.is_quiescent(), "the plan goes on while it waits");
+    }
+    assert!(matches!(engine.core().state(1), NodeState::Active { .. }), "nor holds it up others");
+    assert_eq!(engine.host().waited, 2, "it is asked for every five seconds");
+    engine.host_mut().held.clear();
+    engine.tick(10_100).unwrap();
+    assert!(matches!(engine.core().state(0), NodeState::Active { .. }), "then it is ours");
+    oracle.check_safety(&engine, false);
+}
+
+#[test]
+fn no_end_is_logged_while_its_computer_is_on() {
+    let (mut engine, mut oracle) = roots(&[2048; 3], 3);
+    engine.host_mut().fail_next_spawn = true; // the first launch fails
+    engine.host_mut().leave_next_on = true;
+    engine.host_mut().fail_stops = u32::MAX;
+    engine.tick(100).unwrap();
+    oracle.check_safety(&engine, false);
+    assert_eq!(engine.host().live.len(), 3);
+    assert_eq!(active_nodes(&engine), 3, "a failed launch lasts until its computer is off");
+    engine.host_mut().fail_stops = 0;
+    engine.tick(200).unwrap();
+    oracle.check_safety(&engine, false);
+    assert!(matches!(engine.core().state(0), NodeState::Failed { .. }));
+
+    engine.host_mut().fail_stops = 2;
+    assert!(!engine.on_attempt_failed(1, 2, 0, 5, false, "agent_failed", 400).unwrap());
+    assert!(!engine.on_completion(2, 3, 0, 5, "h2".into(), 400).unwrap());
+    assert_eq!(active_nodes(&engine), 2);
+    oracle.check_safety(&engine, false);
+
+    // The log is all that a new process knows. It still finds both.
+    let wal = SimWalStore::from_bytes(engine.wal().store().bytes.clone(), 50_000);
+    let known = PlanWal::inspect_existing_locked(&wal, engine.plan()).unwrap().unwrap().active_meta;
+    assert_eq!(known.into_keys().collect::<Vec<_>>(), engine.host().live.keys().map(|k| k.0).collect::<Vec<_>>());
+    engine.tick(500).unwrap();
+    assert!(engine.on_completion(2, 3, 0, 5, "h2".into(), 600).unwrap());
+    assert!(engine.host().live.is_empty() && engine.is_done());
 }
 
 #[test]

@@ -5,6 +5,7 @@ use crate::{
     roots::LAB_STATE_ROOT,
     test_machine::{be_a_child, definition, Machine},
 };
+use lab_primitives::schema::computer_id;
 
 const PLAN: &str = "aaaaaaaaaaaaaaaa";
 const OTHER_PLAN: &str = "bbbbbbbbbbbbbbbb";
@@ -29,7 +30,8 @@ fn child() {
                 libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
                 libc::setrlimit(libc::RLIMIT_FSIZE, &libc::rlimit { rlim_cur: 0, rlim_max: 0 });
             }
-            claim_or_verify_plan_owner(Path::new(LAB_STATE_ROOT), run, plan, 0, 1, "c")?;
+            let owner = PlanOwner { plan_id: (*plan).to_owned(), node: 0, attempt: 1 };
+            PlanOwner::replace(&Path::new(LAB_STATE_ROOT).join("runs").join(run), Some(&owner))?;
             Ok("claimed".to_owned())
         }
         _ => Err(io_error(format!("not something to do: {words:?}"))),
@@ -127,22 +129,56 @@ fn a_computer_that_another_plan_works_in_is_left_alone() {
     };
     let is_untouched = |m: &Machine| {
         let (on, asked) = (m.list("on"), m.read("asked"));
+        let other_wal = m.read(&format!("srv/lab/plans/{OTHER_PLAN}.wal"));
         assert!(
-            on == WHILE_ON && asked.is_empty(),
+            on == WHILE_ON && asked.is_empty() && !other_wal.contains("\"type\":\"bind_run\""),
             "a plan used a computer that another plan works in: on {on:?}, asked {asked:?}"
         );
     };
-    // Refused a computer it can't have, the other plan ends without it.
-    let ends_without = |m: &Machine| {
-        let said = m.lab_host(&format!("run {OTHER_PLAN}"));
+    // The other plan waits without touching the computer until the first plan finishes, then uses the result.
+    struct KillOnDrop(Option<std::process::Child>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+    let waits_then_uses = |m: &Machine| {
+        let wal = format!("srv/lab/plans/{OTHER_PLAN}.wal");
+        let mut other = KillOnDrop(Some(m.spawn_lab_host(&format!("run {OTHER_PLAN}"))));
+        let start = std::time::Instant::now();
+        loop {
+            let text = m.read(&wal);
+            let done = other.0.as_mut().unwrap().try_wait().unwrap().is_some();
+            if text.contains("\"reason\":\"busy\"")
+                || text.contains("\"type\":\"bind_run\"")
+                || done
+                || start.elapsed() > Duration::from_secs(5)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
         is_untouched(m);
-        assert!(said.ok && said.text.contains("said: 0 finished"), "{}", said.text);
+        assert!(
+            other.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "the other plan ended instead of waiting for {PLAN}"
+        );
+        finishes(m, PLAN, 1);
+        let out = other.0.take().unwrap().wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        assert!(
+            out.status.success() && text.contains("said: 1 finished"),
+            "other plan after {PLAN} finished: {text}"
+        );
+        assert_eq!(m.read("asked"), "r0001-a-1\nr0001-a-2\n");
+        is_at_rest(m);
     };
     let m = machine();
     first_dies(&m);
-    ends_without(&m);
-    finishes(&m, PLAN, 1);
-    is_at_rest(&m);
+    waits_then_uses(&m);
 
     // The other plan may also die while it tries, and then find the computer on when it starts again.
     let m = machine();
@@ -151,9 +187,7 @@ fn a_computer_that_another_plan_works_in_is_left_alone() {
         grep -q '"type":"admit"' srv/lab/plans/bbbbbbbbbbbbbbbb.wal && die;; esac; }"#);
     assert!(!m.lab_host(&format!("run {OTHER_PLAN}")).ok);
     m.write("rules", "");
-    ends_without(&m);
-    finishes(&m, PLAN, 1);
-    is_at_rest(&m);
+    waits_then_uses(&m);
 }
 
 #[test]
@@ -161,9 +195,12 @@ fn a_claim_that_was_cut_off_is_no_claim() {
     let m = machine();
     fs::create_dir(m.path("srv/lab/runs/r0001")).unwrap();
     assert!(!m.lab_host(&format!("claim-on-a-full-disk r0001 {PLAN}")).ok);
-    let root = m.path("srv/lab");
-    let claimed = claim_or_verify_plan_owner(&root, "r0001", OTHER_PLAN, 0, 1, "c");
-    assert!(claimed.is_ok(), "a claim that was cut off is still there: {claimed:?}");
+    let run_dir = m.path("srv/lab/runs/r0001");
+    let read = PlanOwner::read(&run_dir);
+    assert!(
+        matches!(read, Ok(None)),
+        "a claim that was cut off is still there: {read:?}"
+    );
 }
 
 /// `share@` is what lets agents read each other's conversations. It fails once each time.
@@ -186,10 +223,15 @@ fn no_agent_is_asked_while_its_share_is_off() {
 #[test]
 fn a_failed_launch_ends_only_once_its_computer_is_off() {
     let m = machine();
-    // Its share never starts. At the second and last launch, the computer can't be stopped at first.
+    // Its share never starts. At the second and last launch, both the launch thread's own stop and the
+    // engine's first stop fail; only a later tick succeeds.
     m.write("rules", r#"before() { case "$line" in
         *"start share@"*) exit 1;;
-        *"stop computer@"*) [ "$(grep -c 'start share@' log)" != 2 ] || [ -e failed ] || { touch failed; exit 1; };;
+        *"stop computer@"*)
+            if [ "$(grep -c 'start share@' log)" = 2 ]; then
+                if [ ! -e failed1 ]; then touch failed1; exit 1; fi
+                if [ ! -e failed2 ]; then touch failed2; exit 1; fi
+            fi;;
     esac; }"#);
     finishes(&m, PLAN, 0);
     is_at_rest(&m);

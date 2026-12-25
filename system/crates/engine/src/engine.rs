@@ -45,9 +45,15 @@ use std::{
 /// coordinator ended while it was being launched. Neither uses up a retry.
 const NO_ROOM: &str = "no_room";
 const LAUNCH_CUT_OFF: &str = "launch_cut_off";
+/// Someone else has the computer on.
+pub const BUSY: &str = "busy";
 
 fn uses_retry(reason: &str) -> bool {
-    reason != NO_ROOM && reason != LAUNCH_CUT_OFF
+    reason != NO_ROOM && reason != LAUNCH_CUT_OFF && reason != BUSY
+}
+
+fn still_on(node: usize, attempt: u64) -> io::Error {
+    io::Error::other(format!("node {node}, attempt {attempt}: its computer won't turn off"))
 }
 
 pub const WAL_GENESIS_PREV_HASH: [u8; 32] = [0u8; 32];
@@ -1439,13 +1445,8 @@ pub trait HostAdapter {
     fn begin_launch(&mut self, launch: Launch<'_>);
     /// The launches that ended since the last call, each exactly once.
     fn take_launched(&mut self) -> Vec<Launched>;
-    fn stop_attempt(
-        &mut self,
-        plan_id: &str,
-        node: usize,
-        attempt: u64,
-        run_name: &str,
-    ) -> io::Result<()>;
+    /// Returns once the computer of this attempt is off, which it may be already.
+    fn stop_attempt(&mut self, plan_id: &str, node: usize, attempt: u64) -> io::Result<()>;
 }
 
 /// Sink for structured 6-stage funnel and runtime-guard telemetry events.
@@ -1509,6 +1510,8 @@ pub struct EngineConfig {
     /// How long nodes wait after the host had no room, before one of them asks again. They wait no
     /// longer once a computer has ended.
     pub no_room_retry_ms: u64,
+    /// How long to leave a computer alone that someone else has on.
+    pub busy_retry_ms: u64,
 }
 
 impl Default for EngineConfig {
@@ -1531,6 +1534,7 @@ impl Default for EngineConfig {
             mac_worker_id: "mac".to_owned(),
             launch_width: 8,
             no_room_retry_ms: 1_000,
+            busy_retry_ms: 5_000,
         }
     }
 }
@@ -1599,7 +1603,6 @@ pub struct ReconcileReport {
     pub reaped: usize,
     pub failed: usize,
     pub cascaded_failed: usize,
-    pub orphans_stopped: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1620,7 +1623,6 @@ pub struct PendingRelease {
     pub spent_cost_micros: u64,
     pub retryable: bool,
     pub reason: String,
-    pub stop_after_release: bool,
 }
 
 /// The host had no room for a computer of `ram_mb`. Smaller ones may still fit, so they are launched
@@ -1636,6 +1638,8 @@ struct NoRoom {
 }
 
 enum ReleaseOutcome {
+    /// Not released: its computer couldn't be turned off.
+    StillOn,
     Reaped,
     Failed { cascaded: usize },
 }
@@ -1656,7 +1660,8 @@ pub struct Engine<S: WalStore, H: HostAdapter, M: MetricsSink> {
     disk_low: bool,
     queued_emitted: Vec<bool>,
     stale_replies_rejected: u64,
-    pending_stops: BTreeSet<(usize, u64, String)>,
+    /// Nodes whose computer someone else has on, and when to ask again.
+    busy: BTreeMap<usize, u64>,
     unbound_runs: BTreeMap<(usize, u64), String>,
     pending_releases: BTreeMap<(usize, u64), PendingRelease>,
     reconcile_report: ReconcileReport,
@@ -1684,6 +1689,9 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         }
         if config.no_room_retry_ms == 0 {
             return Err(io_error("no_room_retry_ms must be > 0"));
+        }
+        if config.busy_retry_ms == 0 {
+            return Err(io_error("busy_retry_ms must be > 0"));
         }
         if config.stall_timeout_ms == 0 {
             return Err(io_error("stall_timeout_ms must be > 0"));
@@ -1727,7 +1735,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             disk_low: false,
             queued_emitted,
             stale_replies_rejected: 0,
-            pending_stops: BTreeSet::new(),
+            busy: BTreeMap::new(),
             unbound_runs: BTreeMap::new(),
             pending_releases: BTreeMap::new(),
             reconcile_report: ReconcileReport {
@@ -1756,8 +1764,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         };
 
         let current_mac_epoch = self.worker_epoch(&self.config.mac_worker_id);
-        let mut kept_units: BTreeSet<(usize, u64, String)> = BTreeSet::new();
-        let mut stopped_units: BTreeSet<(usize, u64, String)> = BTreeSet::new();
 
         let active_nodes: Vec<(usize, u64)> = (0..self.core.len())
             .filter_map(|i| match self.core.state(i) {
@@ -1768,13 +1774,10 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
 
         for (node, attempt) in active_nodes {
             if let Some(art) = snap.completed_artifacts.get(&(node, attempt)) {
-                self.publish_verified_artifact(
-                    node,
-                    attempt,
-                    art.cost_micros,
-                    &art.artifact_hash,
-                    now_ms,
-                )?;
+                let (cost, hash) = (art.cost_micros, &art.artifact_hash);
+                if !self.publish_verified_artifact(node, attempt, cost, hash, now_ms)? {
+                    return Err(still_on(node, attempt));
+                }
                 report.published_from_artifacts += 1;
                 continue;
             }
@@ -1782,6 +1785,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 terminal_failures.get(&(node, attempt))
             {
                 match self.reap_or_fail_active(node, attempt, *cost_micros, false, reason, now_ms)? {
+                    ReleaseOutcome::StillOn => {}
                     ReleaseOutcome::Reaped => report.reaped += 1,
                     ReleaseOutcome::Failed { cascaded } => {
                         report.failed += 1;
@@ -1807,7 +1811,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 !self.plan.uses_mac_worker[node]
                     || (u.worker_epoch == current_mac_epoch && meta_epoch_ok)
             }) {
-                kept_units.insert((unit.node, unit.attempt, unit.run_name.clone()));
                 let already_bound = self
                     .active_meta
                     .get(&node)
@@ -1834,29 +1837,14 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 continue;
             }
 
-            let mut saw_stale_epoch = false;
-            for unit in &matching_live {
-                saw_stale_epoch = true;
-                let key = (unit.node, unit.attempt, unit.run_name.clone());
-                if stopped_units.insert(key) {
-                    self.host.stop_attempt(
-                        &self.plan.plan_id,
-                        unit.node,
-                        unit.attempt,
-                        &unit.run_name,
-                    )?;
-                }
-            }
-            if saw_stale_epoch {
+            let saw_stale_epoch = !matching_live.is_empty();
+            if saw_stale_epoch && self.is_off(node, attempt, now_ms) {
                 let post_stop_snap = self.host.probe_state(&self.plan.plan_id)?;
                 if let Some(art) = post_stop_snap.completed_artifacts.get(&(node, attempt)) {
-                    self.publish_verified_artifact(
-                        node,
-                        attempt,
-                        art.cost_micros,
-                        &art.artifact_hash,
-                        now_ms,
-                    )?;
+                    let (cost, hash) = (art.cost_micros, &art.artifact_hash);
+                    if !self.publish_verified_artifact(node, attempt, cost, hash, now_ms)? {
+                        return Err(still_on(node, attempt));
+                    }
                     report.published_from_artifacts += 1;
                     continue;
                 }
@@ -1869,24 +1857,12 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 "reconcile_missing_unit"
             };
             match self.reap_or_fail_active(node, attempt, 0, true, reason, now_ms)? {
+                ReleaseOutcome::StillOn => {}
                 ReleaseOutcome::Reaped => report.reaped += 1,
                 ReleaseOutcome::Failed { cascaded } => {
                     report.failed += 1;
                     report.cascaded_failed += cascaded;
                 }
-            }
-        }
-
-        for unit in &snap.live_units {
-            let key = (unit.node, unit.attempt, unit.run_name.clone());
-            if !kept_units.contains(&key) && stopped_units.insert(key) {
-                self.host.stop_attempt(
-                    &self.plan.plan_id,
-                    unit.node,
-                    unit.attempt,
-                    &unit.run_name,
-                )?;
-                report.orphans_stopped += 1;
             }
         }
 
@@ -1903,7 +1879,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 "reaped": report.reaped,
                 "failed": report.failed,
                 "cascaded_failed": report.cascaded_failed,
-                "orphans_stopped": report.orphans_stopped,
             }),
         );
         Ok(report)
@@ -1914,23 +1889,20 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
     pub fn tick(&mut self, now_ms: u64) -> io::Result<TickReport> {
         let mut report = TickReport::default();
 
-        // 1. Finish any pending host stops before admitting new work.
-        self.flush_pending_stops()?;
-
-        // 2. Bind every run whose launch has ended, or whose BindRun failed before (e.g. StorageFull).
+        // 1. Bind every run whose launch has ended, or whose BindRun failed before (e.g. StorageFull).
         self.take_launched(now_ms, &mut report);
         self.flush_unbound_runs(now_ms)?;
 
-        // 3. Release what could not be launched, or whose WAL Reap/Fail previously failed.
+        // 2. Release what could not be launched, or whose WAL Reap/Fail previously failed.
         let (pr_reaped, pr_failed, pr_cascaded) = self.flush_pending_releases(now_ms)?;
         report.stalled_reaped += pr_reaped;
         report.stalled_failed += pr_failed;
         report.cascaded_failed += pr_cascaded;
 
-        // 4. Resume any parent-failure cascade interrupted by a transient WAL failure.
+        // 3. Resume any parent-failure cascade interrupted by a transient WAL failure.
         report.cascaded_failed += self.cascade_failed_parents(now_ms)?;
 
-        // 5. Sweep any stale-epoch Mac attempts left active by a partial on_worker_reconnect.
+        // 4. Sweep any stale-epoch Mac attempts left active by a partial on_worker_reconnect.
         report.cascaded_failed += self.sweep_stale_mac_epochs(now_ms)?;
 
         self.check_disk_floor(now_ms)?;
@@ -1944,13 +1916,13 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             report.unpaused_pools += 1;
         }
 
-        let stalled: Vec<(usize, u64, Option<String>)> = (0..self.core.len())
+        let stalled: Vec<(usize, u64)> = (0..self.core.len())
             .filter_map(|node| match self.core.state(node) {
                 NodeState::Active { attempt } => {
                     let meta = self.active_meta.get(&node)?;
                     if now_ms.saturating_sub(meta.last_heartbeat_ms) >= self.config.stall_timeout_ms
                     {
-                        Some((node, attempt, self.run_name_for(node, attempt)))
+                        Some((node, attempt))
                     } else {
                         None
                     }
@@ -1996,9 +1968,10 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 break;
             }
             let has_to_wait = self.has_to_wait_for_room(node);
-            if (has_to_wait && asks_again != Some(node)) || !self.core.can_admit(node) {
+            if (has_to_wait && asks_again != Some(node)) || !self.may_launch(node, now_ms) {
                 continue;
             }
+            self.busy.remove(&node);
             let attempt = self.core.next_attempt();
             let worker_epoch = if self.plan.uses_mac_worker[node] {
                 self.worker_epoch(&self.config.mac_worker_id)
@@ -2071,7 +2044,12 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         }
         (full.next_to_ask..self.core.len())
             .chain(0..full.next_to_ask)
-            .find(|&node| self.has_to_wait_for_room(node) && self.core.can_admit(node))
+            .find(|&node| self.has_to_wait_for_room(node) && self.may_launch(node, now_ms))
+    }
+
+    /// Ready, within all limits, and not on for someone else when we last asked.
+    fn may_launch(&self, node: usize, now_ms: u64) -> bool {
+        self.busy.get(&node).is_none_or(|&at| now_ms >= at) && self.core.can_admit(node)
     }
 
     /// A computer has ended, so a host that was full may have room.
@@ -2110,6 +2088,14 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                     });
                     NO_ROOM.to_owned()
                 }
+                Err(err) if err.kind() == io::ErrorKind::ResourceBusy => {
+                    if let Some(full) = self.no_room.as_mut().filter(|_| asked_again) {
+                        full.asking = None;
+                        full.next_to_ask = node + 1;
+                    }
+                    self.busy.insert(node, now_ms.saturating_add(self.config.busy_retry_ms));
+                    BUSY.to_owned()
+                }
                 Err(err) => {
                     if let Some(full) = self.no_room.as_mut().filter(|_| asked_again) {
                         full.asking = None;
@@ -2126,7 +2112,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                     spent_cost_micros: 0,
                     retryable: true,
                     reason,
-                    stop_after_release: false,
                 },
             );
         }
@@ -2153,7 +2138,8 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
     }
 
     /// Handles a verified completion reply. Rejects stale epochs and non-active/wrong attempts with zero mutation.
-    /// The caller has stopped the computer: nothing does after this.
+    /// Returns whether it was logged. If its computer can't be turned off yet, or the disk is full, later
+    /// ticks log it.
     pub fn on_completion(
         &mut self,
         node: usize,
@@ -2188,11 +2174,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             self.record_stale_reply(node, attempt, worker_epoch, "stale_attempt", now_ms);
             return Ok(false);
         }
-        if self
-            .pending_releases
-            .get(&(node, attempt))
-            .is_some_and(|pr| !pr.stop_after_release)
-        {
+        if self.pending_releases.contains_key(&(node, attempt)) {
             self.record_stale_reply(
                 node,
                 attempt,
@@ -2209,13 +2191,11 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             actual_cost_micros,
             &artifact_hash,
             now_ms,
-        )?;
-        Ok(true)
+        )
     }
 
-    /// Handles an explicit attempt failure (retryable or terminal). The caller has stopped the computer.
-    /// This stops it again after writing the failure to the WAL, but don't rely on that: after a crash
-    /// in between, `lab-host` no longer looks at the computer of an attempt that has ended.
+    /// Handles an explicit attempt failure (retryable or terminal). Returns whether it was logged. If its
+    /// computer can't be turned off yet, or the disk is full, later ticks log it.
     pub fn on_attempt_failed(
         &mut self,
         node: usize,
@@ -2251,11 +2231,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             self.record_stale_reply(node, attempt, worker_epoch, "stale_attempt", now_ms);
             return Ok(false);
         }
-        if self
-            .pending_releases
-            .get(&(node, attempt))
-            .is_some_and(|pr| !pr.stop_after_release)
-        {
+        if self.pending_releases.contains_key(&(node, attempt)) {
             self.record_stale_reply(
                 node,
                 attempt,
@@ -2267,28 +2243,16 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         }
 
         assert!(!self.launching.contains(&(node, attempt)), "failed before its launch ended");
-        let run_name = self.run_name_for(node, attempt);
         let release_res =
             self.reap_or_fail_active(node, attempt, spent_cost_micros, retryable, reason, now_ms);
         let transitioned = self.core.state(node) != (NodeState::Active { attempt });
         if transitioned {
-            if let Some(rn) = run_name {
-                if self
-                    .host
-                    .stop_attempt(&self.plan.plan_id, node, attempt, &rn)
-                    .is_err()
-                {
-                    self.pending_stops.insert((node, attempt, rn));
-                }
-            }
             self.expect_room();
             release_res?;
             return Ok(true);
         }
 
-        let err = release_res
-            .err()
-            .expect("non-transitioning release must return Err");
+        let Err(err) = release_res else { return Ok(false) };
         if err.kind() == io::ErrorKind::StorageFull && !self.wal.is_poisoned() {
             self.pending_releases.insert(
                 (node, attempt),
@@ -2298,7 +2262,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                     spent_cost_micros,
                     retryable,
                     reason: reason.to_owned(),
-                    stop_after_release: true,
                 },
             );
         }
@@ -2354,24 +2317,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             let _ = self.sweep_stale_mac_epochs(now_ms)?;
         }
         Ok(new_epoch)
-    }
-
-    fn run_name_for(&self, node: usize, attempt: u64) -> Option<String> {
-        self.active_meta
-            .get(&node)
-            .filter(|m| m.attempt == attempt)
-            .and_then(|m| m.run_name.clone())
-            .or_else(|| self.unbound_runs.get(&(node, attempt)).cloned())
-    }
-
-    fn flush_pending_stops(&mut self) -> io::Result<()> {
-        let stops: Vec<(usize, u64, String)> = self.pending_stops.iter().cloned().collect();
-        for key in stops {
-            self.host
-                .stop_attempt(&self.plan.plan_id, key.0, key.1, &key.2)?;
-            self.pending_stops.remove(&key);
-        }
-        Ok(())
     }
 
     fn flush_unbound_runs(&mut self, now_ms: u64) -> io::Result<()> {
@@ -2436,11 +2381,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 self.pending_releases.remove(&key);
                 continue;
             }
-            let run_name = if pr.stop_after_release {
-                self.run_name_for(pr.node, pr.attempt)
-            } else {
-                None
-            };
             let res = self.reap_or_fail_active(
                 pr.node,
                 pr.attempt,
@@ -2451,17 +2391,9 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             );
             if self.core.state(pr.node) != (NodeState::Active { attempt: pr.attempt }) {
                 self.pending_releases.remove(&key);
-                if let Some(rn) = run_name {
-                    if self
-                        .host
-                        .stop_attempt(&self.plan.plan_id, pr.node, pr.attempt, &rn)
-                        .is_err()
-                    {
-                        self.pending_stops.insert((pr.node, pr.attempt, rn));
-                    }
-                }
             }
             match res? {
+                ReleaseOutcome::StillOn => {}
                 ReleaseOutcome::Reaped => {
                     if pr.reason == "stall_timeout" {
                         stalled_reaped += 1;
@@ -2480,7 +2412,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
 
     fn sweep_stale_mac_epochs(&mut self, now_ms: u64) -> io::Result<usize> {
         let current_epoch = self.worker_epoch(&self.config.mac_worker_id);
-        let fenced: Vec<(usize, u64, Option<String>)> = (0..self.core.len())
+        let fenced: Vec<(usize, u64)> = (0..self.core.len())
             .filter_map(|node| {
                 if !self.plan.uses_mac_worker[node] {
                     return None;
@@ -2490,7 +2422,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 };
                 let meta = self.active_meta.get(&node)?;
                 if meta.worker_epoch < current_epoch {
-                    Some((node, attempt, self.run_name_for(node, attempt)))
+                    Some((node, attempt))
                 } else {
                     None
                 }
@@ -2503,7 +2435,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
 
     fn stop_probe_and_release(
         &mut self,
-        candidates: Vec<(usize, u64, Option<String>)>,
+        candidates: Vec<(usize, u64)>,
         reason: &str,
         now_ms: u64,
     ) -> io::Result<(usize, usize, usize)> {
@@ -2511,7 +2443,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         let mut stalled_failed = 0usize;
         let mut cascaded_failed = 0usize;
 
-        for (node, attempt, run_name) in candidates {
+        for (node, attempt) in candidates {
             if self.core.state(node) != (NodeState::Active { attempt }) {
                 continue;
             }
@@ -2522,9 +2454,8 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 continue;
             }
             // Stop-then-probe order prevents TOCTOU double-execution if an artifact lands before stop.
-            if let Some(rn) = run_name {
-                self.host
-                    .stop_attempt(&self.plan.plan_id, node, attempt, &rn)?;
+            if !self.is_off(node, attempt, now_ms) {
+                continue; // a later tick finds it again
             }
             let snap = self.host.probe_state(&self.plan.plan_id)?;
             let maybe_art = snap.completed_artifacts.get(&(node, attempt)).cloned();
@@ -2546,7 +2477,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                     spent_cost_micros: 0,
                     retryable: true,
                     reason: reason.to_owned(),
-                    stop_after_release: false,
                 },
             );
             let (r, f, c) = self.flush_pending_releases(now_ms)?;
@@ -2557,6 +2487,18 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         Ok((stalled_reaped, stalled_failed, cascaded_failed))
     }
 
+    /// Makes sure that an attempt's computer is off. Nothing may log that the attempt has ended before
+    /// this: a restart looks only at the attempts that the log calls active. So the log that says it was
+    /// admitted is also what remembers that it must be stopped.
+    fn is_off(&mut self, node: usize, attempt: u64, now_ms: u64) -> bool {
+        let Err(e) = self.host.stop_attempt(&self.plan.plan_id, node, attempt) else {
+            return true;
+        };
+        self.emit_stage("stop_failed", node, attempt, now_ms, json!({"error": e.to_string()}));
+        false
+    }
+
+    /// Returns whether it was published. It isn't while its computer is on.
     fn publish_verified_artifact(
         &mut self,
         node: usize,
@@ -2564,8 +2506,11 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         actual_cost_micros: u64,
         artifact_hash: &str,
         now_ms: u64,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         assert!(!self.launching.contains(&(node, attempt)), "completed before its launch ended");
+        if !self.is_off(node, attempt, now_ms) {
+            return Ok(false);
+        }
         let publish_ev = WalEvent::Publish {
             node,
             attempt,
@@ -2598,7 +2543,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             now_ms,
             json!({"actual_cost_micros": actual_cost_micros, "artifact_hash": artifact_hash}),
         );
-        Ok(())
+        Ok(true)
     }
 
     fn check_disk_floor(&mut self, now_ms: u64) -> io::Result<()> {
@@ -2634,6 +2579,13 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         reason: &str,
         now_ms: u64,
     ) -> io::Result<ReleaseOutcome> {
+        if !self.is_off(node, attempt, now_ms) {
+            // It stays active, and each tick tries again.
+            let reason = reason.to_owned();
+            let release = PendingRelease { node, attempt, spent_cost_micros, retryable, reason };
+            self.pending_releases.insert((node, attempt), release);
+            return Ok(ReleaseOutcome::StillOn);
+        }
         let uses_retry = uses_retry(reason);
         if retryable && (!uses_retry || self.retry_counts[node] < self.config.max_retries) {
             self.wal.append(&WalEvent::Reap {
@@ -2826,9 +2778,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
     pub fn worker_epochs(&self) -> &BTreeMap<String, u64> {
         &self.worker_epochs
     }
-    pub fn pending_stops(&self) -> &BTreeSet<(usize, u64, String)> {
-        &self.pending_stops
-    }
     pub fn pending_releases(&self) -> &BTreeMap<(usize, u64), PendingRelease> {
         &self.pending_releases
     }
@@ -2858,7 +2807,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
 
     pub fn is_quiescent(&self) -> bool {
         if self.has_active()
-            || !self.pending_stops.is_empty()
             || !self.unbound_runs.is_empty()
             || !self.pending_releases.is_empty()
         {
@@ -2951,7 +2899,6 @@ mod tests {
         live: BTreeMap<(usize, u64), LiveUnit>,
         artifacts: BTreeMap<(usize, u64), ExitManifestDigest>,
         terminal_failures: BTreeMap<(usize, u64), TerminalFailure>,
-        stopped: Vec<(usize, u64, String)>,
         next_run: u64,
         would_block_ram_gte: Option<u64>,
         launched: Vec<Launched>,
@@ -2988,15 +2935,8 @@ mod tests {
         fn take_launched(&mut self) -> Vec<Launched> {
             std::mem::take(&mut self.launched)
         }
-        fn stop_attempt(
-            &mut self,
-            _plan_id: &str,
-            node: usize,
-            attempt: u64,
-            run_name: &str,
-        ) -> io::Result<()> {
+        fn stop_attempt(&mut self, _plan_id: &str, node: usize, attempt: u64) -> io::Result<()> {
             self.live.remove(&(node, attempt));
-            self.stopped.push((node, attempt, run_name.to_owned()));
             Ok(())
         }
     }
@@ -3282,6 +3222,7 @@ mod tests {
             mac_worker_id: "mac".into(),
             launch_width: 1,
             no_room_retry_ms: 1,
+            busy_retry_ms: 5_000,
         };
         let mut host = FakeHost::default();
         host.would_block_ram_gte = Some(4096); // big nodes hit WouldBlock, small node fits!
@@ -3374,6 +3315,7 @@ mod tests {
             mac_worker_id: "mac".into(),
             launch_width: 1,
             no_room_retry_ms: 1,
+            busy_retry_ms: 5_000,
         };
 
         let mut engine1 = Engine::open(

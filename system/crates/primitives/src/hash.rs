@@ -1,6 +1,20 @@
 //! Domain-separated SHA-256 hashing and lowercase hexadecimal codecs.
 
 use sha2::{Digest, Sha256};
+use std::io::{self, Read};
+
+/// Hashes all that `r` yields.
+pub fn sha256_reader(mut r: impl Read) -> io::Result<[u8; 32]> {
+    let (mut hasher, mut buf) = (Sha256::new(), vec![0; 1 << 20]);
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return Ok(hasher.finalize().into()),
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 /// Hashes an ordered sequence of byte slices using explicit u64-LE length prefixing
 /// so part boundaries are cryptographically unambiguous.

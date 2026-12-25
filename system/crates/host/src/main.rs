@@ -5,7 +5,9 @@
 mod agent;
 mod computer;
 mod daemons;
+mod evidence;
 mod lab;
+mod owner;
 mod roots;
 mod run_plan;
 #[cfg(all(test, target_os = "macos"))]
@@ -89,8 +91,8 @@ fn main() {
             ["wal-verify", plan, wal] => run_wal_verify(plan, wal),
             ["create"] => computer::create_run(io::stdin()).map(|run| println!("{run}")),
             ["start", run] => parse_run_number(run)
-                .and_then(|_| computer::start_run(run))
-                .map(|on| println!("{}", if on { "on" } else { "no room" })),
+                .and_then(|_| computer::start_run(run, None))
+                .map(|s| println!("{}", if s == computer::Started::On { "on" } else { "no room" })),
             ["status"] => computer::collect_runs_status().map(|s| println!("{s}")),
             ["ask", run, agent, n] => parse_run_number(run)
                 .and_then(|_| {

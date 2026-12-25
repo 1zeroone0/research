@@ -4,8 +4,10 @@
 use crate::{
     computer::{self, AgentRequestSpec},
     daemons::copy_quiesced_run,
+    evidence,
+    owner::PlanOwner,
     roots::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT},
-    run_plan::is_owned_by_other_plan,
+    run_plan::computers_on,
 };
 use lab_engine::engine::persist_plan_json;
 use lab_primitives::{
@@ -836,8 +838,20 @@ pub fn has_runtime_dir(run: &str) -> bool {
     Path::new(LAB_RUNTIME_ROOT).join(run).exists()
 }
 
-pub fn stop_run(run: &str) -> io::Result<()> {
+/// Turns a computer off, with all that serves it. For a plan, only if it is still that plan's:
+/// someone else may have turned it on since the plan looked.
+pub fn stop_run(run: &str, only_for: Option<&str>) -> io::Result<()> {
     require_run_exists(run)?;
+    let _one_at_a_time = computer::acquire_stop_lock(run)?;
+    if !has_runtime_dir(run) {
+        return Ok(());
+    }
+    if let Some(plan_id) = only_for {
+        let owner = PlanOwner::read(&Path::new(LAB_STATE_ROOT).join("runs").join(run))?;
+        if owner.is_none_or(|o| o.plan_id != plan_id) {
+            return Ok(());
+        }
+    }
     let _ = record_cgroup_usage(run);
     exec_checked("systemctl", ["stop", &format!("computer@{run}")])?;
     let _ = record_cgroup_usage(run);
@@ -911,20 +925,8 @@ fn cmd_cancel(plan: &str) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     exec_checked("systemctl", ["stop", &format!("plan@{plan}")])?;
-    let plan_val: Value =
-        serde_json::from_slice(&fs::read(plans_dir.join(format!("{plan}.json")))?)?;
-    let Some(computers) = plan_val["computers"].as_object() else {
-        return Ok(());
-    };
-    for (id, c) in computer::list_runs()? {
-        // A computer whose start was cut off isn't active yet, but systemd may still be starting it.
-        let is_started = c.active || has_runtime_dir(&c.run);
-        if computers.contains_key(&id)
-            && is_started
-            && !is_owned_by_other_plan(Path::new(LAB_STATE_ROOT), &c.run, plan)?
-        {
-            stop_run(&c.run)?;
-        }
+    for on in computers_on(Path::new(LAB_RUNTIME_ROOT), Path::new(LAB_STATE_ROOT), plan)? {
+        stop_run(&on.run_name, Some(plan))?;
     }
     Ok(())
 }
@@ -983,10 +985,9 @@ fn cmd_create() -> io::Result<()> {
 fn cmd_start(run: &str) -> io::Result<()> {
     require_run_exists(run)?;
     if !is_systemd_unit_active(&format!("computer@{run}"))? {
-        stop_run(run)?;
+        stop_run(run, None)?;
     }
-    let started = computer::start_run(run)?;
-    if started {
+    if computer::start_run(run, None)? == computer::Started::On {
         exec_checked("systemctl", ["start", &format!("share@{run}")])?;
         println!("on");
     } else {
@@ -997,12 +998,25 @@ fn cmd_start(run: &str) -> io::Result<()> {
 
 /// Prepares per-agent directories without following symlinks and launches a confined
 /// `agent-{run}-{agent}-{n}` transient systemd unit.
-pub fn launch_agent_request(run: &str, agent: &str, n: usize) -> io::Result<()> {
+///
+/// For a plan, only if the computer is on for that plan.
+pub fn launch_agent_request(
+    run: &str,
+    agent: &str,
+    n: usize,
+    only_for: Option<&str>,
+) -> io::Result<()> {
     require_run_exists(run)?;
     if !is_valid_agent_name(agent) || n == 0 || n > 999 {
         return Err(io_error("not a request"));
     }
     let _lock = computer::acquire_lab_lock()?;
+    if let Some(plan_id) = only_for {
+        let owner = PlanOwner::read(&Path::new(LAB_STATE_ROOT).join("runs").join(run))?;
+        if owner.is_none_or(|o| o.plan_id != plan_id) {
+            return Err(io_error(format!("{run} isn't on for plan {plan_id}")));
+        }
+    }
 
     // Verify existing conversation & native paths BEFORE writing `{n}-prompt.txt` so a
     // symlink attack fails cleanly without marking request `n` as asked!
@@ -1093,14 +1107,14 @@ fn cmd_ask(run: &str, agent: &str, n_str: &str) -> io::Result<()> {
     let n = parse_request_index(n_str).ok_or_else(|| io_error("not a request"))?;
     require_run_exists(run)?;
     computer::wait_while_starting(run)?;
-    launch_agent_request(run, agent, n)
+    launch_agent_request(run, agent, n, None)
 }
 
 fn cmd_discard(run: &str) -> io::Result<()> {
     require_run_exists(run)?;
     // Or a plan could start it between its stop and the marker, after which nobody looks at it.
     let _lock = computer::acquire_lab_lock()?;
-    stop_run(run)?;
+    stop_run(run, None)?;
     let run_dir = Path::new(LAB_STATE_ROOT).join("runs").join(run);
     let marker = run_dir.join("discarded");
     let f = OpenOptions::new()
@@ -1214,6 +1228,7 @@ fn cmd_archive(run: &str) -> io::Result<()> {
         let _lock = computer::acquire_lab_lock()?;
         copy_run(run, to)?;
     }
+    evidence::is_as_sealed(&tmp)?;
     let status = Command::new("tar")
         .args(["-C", to, "--sparse", "--zstd", "-cf", "-", "."])
         .stdout(Stdio::inherit())
@@ -1687,7 +1702,7 @@ pub fn dispatch_lab_cli(args: &[String]) -> io::Result<()> {
         ["create"] => cmd_create(),
         ["start", run] => cmd_start(run),
         ["ask", run, agent, n] => cmd_ask(run, agent, n),
-        ["stop", run] => stop_run(run),
+        ["stop", run] => stop_run(run, None),
         ["record-used", run] => {
             require_run_exists(run)?;
             record_cgroup_usage(run)

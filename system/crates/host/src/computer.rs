@@ -16,7 +16,8 @@
 
 use crate::{
     daemons::connect_guest_vsock,
-    lab,
+    evidence, lab,
+    owner::PlanOwner,
     roots::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT, SYSTEMD_RUNTIME_UNITS},
 };
 use lab_primitives::{
@@ -33,6 +34,7 @@ use lab_primitives::{
     },
     validate::{is_valid_run_name, parse_run_number},
 };
+use rules::Start;
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -99,15 +101,15 @@ fn chmod_tree_group_rw_reject_symlinks(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens `path` and takes its exclusive flock (retrying on `EINTR`), which ends with the file or us.
-/// With `LOCK_NB`, returns `None` when another holds it.
 fn lock_file(path: &Path, flags: libc::c_int) -> io::Result<Option<File>> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(false);
+    lock(opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?, flags)
+}
+
+/// Takes the exclusive flock of `file` (retrying on `EINTR`), which ends with the file or us.
+/// With `LOCK_NB`, returns `None` when another holds it.
+fn lock(file: File, flags: libc::c_int) -> io::Result<Option<File>> {
     loop {
         // SAFETY: `flock` on a valid descriptor owned exclusively by `file`.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | flags) } == 0 {
@@ -126,6 +128,13 @@ fn lock_file(path: &Path, flags: libc::c_int) -> io::Result<Option<File>> {
 /// `lab snapshot` and `lab archive` can't, and hold it for as long as they copy.
 pub fn acquire_lab_lock() -> io::Result<File> {
     lock_file(&state_path(".lock"), 0)?.ok_or_else(|| io_error("a blocking lock was refused"))
+}
+
+/// Lets one stop of a computer happen at a time. A second one, which may be late, then sees what the
+/// first left, and doesn't hit a computer that someone turned on in between.
+pub fn acquire_stop_lock(run_name: &str) -> io::Result<File> {
+    let run_dir = File::open(state_path("runs").join(run_name))?;
+    lock(run_dir, 0)?.ok_or_else(|| io_error("a blocking lock was refused"))
 }
 
 /// One of `BUILD_SLOTS` places, `building/{n}`, where a computer is put together by `make@{n}`
@@ -1032,45 +1041,75 @@ fn is_ready(_run_dir: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Starts a computer VM when slice memory budgets permit. Returns `Ok(false)` when full, and
-/// `Ok(true)` once its guest answers, whoever started it.
-pub fn start_run(run_name: &str) -> io::Result<bool> {
-    if !start_within_memory(run_name)? {
-        return Ok(false);
+/// What came of turning a computer on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Started {
+    On,
+    NoRoom,
+    /// Only for a plan: it was used before. Each request is asked once, so what it came to is final.
+    Over,
+}
+
+/// Starts a computer VM for a node of a plan, or for a person, when slice memory budgets permit, and
+/// waits until its guest answers. If another plan has it on, that is an error of kind `ResourceBusy`.
+pub fn start_run(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Started> {
+    let started = start_within_memory(run_name, by)?;
+    if started == Started::On {
+        wait_until_ready(run_name)?;
     }
-    wait_until_ready(run_name)?;
-    Ok(true)
+    Ok(started)
 }
 
 /// Promises memory to a computer and starts its unit, both under the lab lock. From then on the
 /// unit itself holds the promise, so the guest boots without the lock.
-fn start_within_memory(run_name: &str) -> io::Result<bool> {
+fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Started> {
     let _lock = acquire_lab_lock()?;
-    if state_path("runs").join(run_name).join("discarded").exists() {
+    let run_dir = state_path("runs").join(run_name);
+    if run_dir.join("discarded").exists() {
         return Err(io_error(format!("{run_name} was discarded")));
     }
     let computers = computers_with_memory()?;
     let unit = format!("computer@{run_name}");
-    if matches!(computers.get(&unit).map(String::as_str), Some("active" | "reloading")) {
-        return Ok(true);
-    }
     let holding: BTreeSet<String> = computers.into_keys().collect();
     let runs_dir = state_path("runs");
     let (vm_promised, agents_promised) = promised_memory_mb(&runs_dir, &holding)?;
     let c = inspect_run_in(&runs_dir, run_name, &holding)?;
+    let on = lab::has_runtime_dir(run_name);
+    let was_used = c.is_complete() || c.agents.values().any(|r| !r.is_empty());
+    if by.is_some() && was_used && !on {
+        return Ok(Started::Over);
+    }
     let d = &c.definition;
-    if vm_memory_budget_mb(d) > slice_memory_max_mb("lab.slice")?.saturating_sub(vm_promised)
-        || agent_cli_memory_budget_mb(d)
-            > slice_memory_max_mb("agents.slice")?.saturating_sub(agents_promised)
-    {
-        return Ok(false);
+    let room = vm_memory_budget_mb(d)
+        <= slice_memory_max_mb("lab.slice")?.saturating_sub(vm_promised)
+        && agent_cli_memory_budget_mb(d)
+            <= slice_memory_max_mb("agents.slice")?.saturating_sub(agents_promised);
+    let owner = PlanOwner::read(&run_dir)?;
+    // A person may use any computer that is on.
+    let mine = by.is_none_or(|by| owner.as_ref().is_some_and(|o| o.plan_id == by.plan_id));
+    match rules::start(on, mine, room) {
+        Start::Go => {}
+        Start::Ours => return Ok(Started::On),
+        Start::NoRoom => return Ok(Started::NoRoom),
+        Start::Busy => {
+            let whom = owner.map_or_else(|| "a person".to_owned(), |o| format!("plan {}", o.plan_id));
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{run_name} is on for {whom}"),
+            ));
+        }
+    }
+    PlanOwner::replace(&run_dir, by)?; // before it counts as on
+    match fs::remove_file(run_dir.join(evidence::SEAL)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {} // its files may change from now on
     }
     let n = parse_run_number(run_name)?;
     let jobs = state_path("jobs").join(run_name);
     fs::create_dir_all(&jobs)?;
     write_file_atomic(&jobs.join("limit"), d["inkling"].to_string().as_bytes())?;
     give(&jobs, "agents", "agents", 0o770)?;
-    let scratch = runs_dir.join(run_name).join("scratch.img");
+    let scratch = run_dir.join("scratch.img");
     if !scratch.exists() {
         File::create(&scratch)?.set_len(disk_size_bytes(d))?;
     }
@@ -1081,7 +1120,7 @@ fn start_within_memory(run_name: &str) -> io::Result<bool> {
     give(&lines, "computers", "agents", 0o750)?;
     set_unit_limits(run_name, d)?;
     exec_checked("systemctl", ["start", &unit])?;
-    Ok(true)
+    Ok(Started::On)
 }
 
 /// The units of all computers that have memory or are about to, each with its state. One that is

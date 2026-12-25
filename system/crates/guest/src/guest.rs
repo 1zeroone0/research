@@ -198,7 +198,8 @@ pub(crate) fn format_trace_trailer(
         }
         None => out.push_str("TRUNCATIONS UNKNOWN\n"),
     }
-    if drops == Some(0) && read_errors == Some(0) && truncations == Some(0) {
+    // A long argument that was cut short is no lost event: it is counted above, and marked where it is.
+    if drops == Some(0) && read_errors == Some(0) && truncations.is_some() {
         out.push_str("TRACE_STATUS OK\n");
     } else {
         out.push_str("TRACE_STATUS INCOMPLETE\n");
@@ -835,7 +836,7 @@ fn drain_ebpf_ringbuf_loop(mut tracer: BpfTracer) {
     let trailer = format_trace_trailer(drops, read_errors, truncations);
     let _ = ctx.host.write_all(trailer.as_bytes());
     let _ = ctx.host.flush();
-    if drops != Some(0) || read_errors != Some(0) || truncations != Some(0) {
+    if trailer.contains("INCOMPLETE") {
         eprintln!(
             "TRACE_STATUS INCOMPLETE drops={drops:?} read_errors={read_errors:?} truncations={truncations:?}"
         );
@@ -1394,7 +1395,7 @@ mod tests {
         );
         assert_eq!(
             format_trace_trailer(Some(0), Some(0), Some(3)),
-            "DROPS 0\nREAD_ERRORS 0\nTRUNCATIONS 3\nTRACE_STATUS INCOMPLETE\nTRACE_EOF\n"
+            "DROPS 0\nREAD_ERRORS 0\nTRUNCATIONS 3\nTRACE_STATUS OK\nTRACE_EOF\n"
         );
         // Never fake DROPS 0 when BPF lookup fails!
         let lookup_err = format_trace_trailer(None, Some(0), Some(0));
