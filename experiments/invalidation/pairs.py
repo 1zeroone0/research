@@ -2,11 +2,12 @@
 """Deterministic counterfactual paired-passage generator for the invalidation progression.
 
 Reuses experiments/base-or-post/passages.py and wordings.json.
-Each pair (orig, flipped) has `chains=2` four-sentence chains plus one unasked single-sentence
-distractor fact, interleaved with `order="mixed"`, and two questions (Q1, Q2 with Q2 depth in
-spec.depths). Exchanging the two initial fact values not used by Q1 (Q2's chain and the distractor
-fact) flips Q2's ground-truth answer while keeping Q1, Q2 prompt/site, token length, and body
-answer-token multiset identical. Every changed index is verified explicitly.
+Calibrated to experiments/base-or-post/final.json: each pair (orig, flipped) has `chains=3`
+full four-sentence chains interleaved with `order="mixed"` (12 body sentences — identical body
+distribution to final.json), followed by two questions (Q1 on chain c_q1, Q2 on chain c_q2 with
+depth in spec.depths). Exchanging the initial fact values of Q2's chain (c_q2) and the unasked
+third chain (c_alt) flips Q2's ground-truth answer while keeping Q1, Q2 prompt/site, token length,
+and body answer-token multiset identical. Every changed index is verified explicitly.
 
 Usage:
   pairs.py --selftest [--tokenizer PATH]
@@ -184,43 +185,43 @@ def build_pair(
     wordings_map: dict,
 ) -> dict:
     """Build one matched (orig, flipped) pair and assert every structural & token-index invariant."""
-    assert chains == 2, f"counterfactual swap requires chains=2 (got {chains})"
+    assert chains >= 3, f"counterfactual swap requires chains >= 3 so Q2 swaps with an unasked chain (got {chains})"
     assert order in ("mixed", "grouped"), f"invalid order: {order!r}"
     assert len(depths) >= 1 and all(0 <= d <= 3 for d in depths), f"bad depths: {depths!r}"
 
     names, answers, first, later, question, end = wordings_map[wording].values()
-    assert len(names) >= 4 * chains + 1, f"wording {wording!r} has too few names"
-    assert len(answers) >= chains + 1, f"wording {wording!r} has too few answers"
+    assert len(names) >= 4 * chains, f"wording {wording!r} has too few names ({len(names)} < {4 * chains})"
+    assert len(answers) >= chains, f"wording {wording!r} has too few answers ({len(answers)} < {chains})"
 
-    n = rng.sample(names, 4 * chains + 1)
-    v = rng.sample(answers, chains + 1)
-    q_chains = rng.sample(range(chains), chains)
-    c_q1, c_q2 = q_chains[0], q_chains[1]
+    n = rng.sample(names, 4 * chains)
+    v = rng.sample(answers, chains)
+    c_q1, c_q2, c_alt = rng.sample(range(chains), 3)
     d_q1 = (turn // len(depths)) % 4
     d_q2 = depths[turn % len(depths)]
 
-    # Values not used by Q1: Q2's chain (v_q2) and the unasked distractor fact (v_alt).
-    v_q1 = v[0]
-    v_orig = v[1]
-    v_flip = v[2]
+    # Exchange Q2's chain initial value with the unasked third chain's initial value.
+    # Q1's chain (and any additional chains when chains > 3) stays identical across orig and flip.
+    orig_vals = {c: v[c] for c in range(chains)}
+    flip_vals = dict(orig_vals)
+    flip_vals[c_q2], flip_vals[c_alt] = orig_vals[c_alt], orig_vals[c_q2]
 
-    orig_vals = {c_q1: v_q1, c_q2: v_orig, 2: v_flip}
-    flip_vals = {c_q1: v_q1, c_q2: v_flip, 2: v_orig}
+    v_q1 = orig_vals[c_q1]
+    v_orig = orig_vals[c_q2]
+    v_flip = orig_vals[c_alt]
 
     def render_body(vals: dict[int, str], turns: list[int]) -> list[str]:
         said = {
             c: [(first if d == 0 else later).format(a=n[4 * c + d], b=n[4 * c + d - 1], v=vals[c]) for d in range(4)]
             for c in range(chains)
         }
-        said[2] = [first.format(a=n[4 * chains], v=vals[2])]
-        at = {0: 0, 1: 0, 2: 0}
+        at = [0] * chains
         body = []
         for c in turns:
             body.append(said[c][at[c]])
             at[c] += 1
         return body
 
-    turns = [c for c in range(chains) for _ in range(4)] + [2]
+    turns = [c for c in range(chains) for _ in range(4)]
     if order == "mixed":
         rng.shuffle(turns)
 
@@ -324,6 +325,10 @@ def generate_pairs(
 
 def selftest(tokenizer_path: str | None = None) -> dict:
     spec = load_spec()
+    assert len(spec["investigationSteps"]) == 5
+    assert len(spec["validChecks"]) == 15
+    assert int(spec["chains"]) == 3
+
     passages = _import_passages()
     all_wordings = list(spec["wordings"]["dev"]) + list(spec["wordings"]["holdout"])
 
@@ -341,14 +346,23 @@ def selftest(tokenizer_path: str | None = None) -> dict:
             assert len(p["orig_ids"]) + 1 < spec["gates"]["maxSeqLen"]
 
     real_checked = False
+    real_lengths = {}
     if tokenizer_path is not None:
         enc = make_encoder(tokenizer_path)
         for w in all_wordings:
-            rows = generate_pairs(enc, w, 32, spec, wordings_map=passages.WORDINGS)
-            assert len(rows) == 32
+            rows = generate_pairs(enc, w, 128, spec, wordings_map=passages.WORDINGS)
+            assert len(rows) == 128
+            lens = [len(r["orig_ids"]) + 1 for r in rows]
+            real_lengths[w] = dict(count=128, min_T=min(lens), max_T=max(lens))
         real_checked = True
 
-    return dict(wordings=all_wordings, spec_sha256=spec_sha256(spec), real_tokenizer_checked=real_checked)
+    return dict(
+        wordings=all_wordings,
+        chains=int(spec["chains"]),
+        spec_sha256=spec_sha256(spec),
+        real_tokenizer_checked=real_checked,
+        real_lengths=real_lengths,
+    )
 
 
 def main(argv: list[str]):

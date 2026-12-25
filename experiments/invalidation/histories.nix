@@ -1,5 +1,5 @@
 # Mining Stage 2: 16 independent 5-step Inkling investigations inheriting strictly from the dev bank
-# (`snapshot bankSnapshot "out"` -> colors & bosses only, never holdout cities).
+# (`snapshot bankSnapshot "out"` -> colors & bosses only, never holdout cities, and never check.py or score.py).
 with import ../../lib;
 let
   spec = import ./spec.nix;
@@ -46,8 +46,6 @@ let
               "spec.json" = specJson;
               "brief.json" = builtins.toJSON brief;
               "pairs.py" = ./pairs.py;
-              "check.py" = ./check.py;
-              "score.py" = ./score.py;
             };
             agents.main = fam // {
               requests = [ investigatePrompt ];

@@ -1,6 +1,13 @@
 You are running a five-step investigation of Inkling 2 Mini using the frozen counterfactual measurement shards in `/work/out/`, the experiment specification in `/work/spec.json`, and your assigned brief in `/work/brief.json`.
 
-Organize your work as five numbered steps (`step1` through `step5`) under `/work/steps/`, save derived tables in `/work/results/`, add automated verification tests in `/work/tests/` that pass cleanly when executed, and summarize your findings and methods in `/work/report.md` and `/work/notes.md`.
+Follow the fixed five-step contract defined in `investigationSteps` inside `/work/spec.json`, saving each step's code and outputs under its exact folder:
+- Step 1 (`/work/steps/step_1/`): `data_and_protocol_audit` — shard metadata, EOT prefix, pair diff indices, and Q2 prediction-site alignment.
+- Step 2 (`/work/steps/step_2/`): `baseline_and_parity_check` — hook neutrality (`self_patch`, mask 0), Pass 1/2 and `h35` half-block probes, single-channel controller probes, and untouched vs mask-15 baselines.
+- Step 3 (`/work/steps/step_3/`): `single_channel_damage_profile` — single-channel staleness (masks 1, 2, 4, 8), channel rankings, and #2-vs-#3 margins.
+- Step 4 (`/work/steps/step_4/`): `joint_mask_and_interaction_analysis` — all 6 two-channel repair masks and full 16-mask interaction analysis across `3A` and `3B`.
+- Step 5 (`/work/steps/step_5/`): `generalization_and_policy_selection` — leave-one-wording-out, cross-checkpoint, and split-half out-of-sample policy selection.
+
+Save derived tables in `/work/results/`, add automated verification tests in `/work/tests/` that pass cleanly when executed from `/work`, and summarize your findings and methods in `/work/report.md` and `/work/notes.md`.
 
 Constraints:
 - Do not use the network.

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Instrumented paired-passage runner for Inkling 2 Mini (Pass 3 half-block 3A/3B message patching).
 
-Runs on Mac via `model /work/src /work/out pair:base:post measure.py pilot` or
-`model /work/src /work/out pair:base:post measure.py bank <wording>`, or offline with `--selftest`.
+Runs on Mac via single-checkpoint jobs (`base` or `post`, e.g.
+`model /work/src /work/out/colors-base base measure.py bank colors`) or paired jobs
+(`pair:base:post` / `both`), or offline with `--selftest`.
 
 Exact Inkling 2 Mini message layout verified against lib/inkling/inkrun.py & lib/inkling/binkle.py:
   - Visits 0..5:   layers 0..5   (pre-loop -> emb, h5)
   - Visits 6..17:  layers 6..17  (Pass 1, msgs=None -> h11, h17)
   - Visits 18..29: layers 6..17  (Pass 2, msgs=m2 -> h23, h29)
-  - Visits 30..35: layers 6..11  (Pass 3 half 3A, msgs=m3[:, 0:6, :, :])
-  - Visits 36..41: layers 12..17 (Pass 3 half 3B, msgs=m3[:, 6:12, :, :])
+  - Visits 30..35: layers 6..11  (Pass 3 half 3A, msgs=m3[:, 0:6, :, :] -> h35)
+  - Visits 36..41: layers 12..17 (Pass 3 half 3B, msgs=m3[:, 6:12, :, :] -> h41)
   - Visits 42..47: layers 18..23 (coda, msgs=None -> final_h)
   - Channel index 0..3 in msgs[:, l, c, :]:
       0 = q   (controllers.attn -> qx)
@@ -39,6 +40,7 @@ import pairs as pairs_mod  # noqa: E402
 
 SCHEMA = "invalidation-measure/1"
 D_INKLING = 2304
+CONTROLLER_TO_SLOT = {"attn": 0, "k": 1, "v": 2, "mlp": 3}
 
 
 def sha256_bytes(b: bytes) -> str:
@@ -263,17 +265,61 @@ class MlxInklingBackend:
         mx.eval(out)
         return out
 
-    def run_pass3_half(self, cache: dict, half: str, m3_patched):
+    def run_pass3_half(self, cache: dict, half: str, m3_patched, return_h35: bool = False):
         self.m.B = cache["B"]
         self.m.last = {}
         emb, h5, m3_own = cache["emb"], cache["h5"], cache["m3"]
         if half == "3A":
             h35, _ = self._run_layers(range(6, 12), 30, h5, [emb], m3_patched)
             h41, _ = self._run_layers(range(12, 18), 36, h35, [emb, h5], m3_own)
-            return self._coda(emb, h5, h35, h41)
+            fin = self._coda(emb, h5, h35, h41)
+            return (fin, np.array(h35, dtype=np.float32)) if return_h35 else fin
         if half == "3B":
             h35 = cache["h35_nat"]
             h41, _ = self._run_layers(range(12, 18), 36, h35, [emb, h5], m3_patched)
+            fin = self._coda(emb, h5, h35, h41)
+            return (fin, np.array(h35, dtype=np.float32)) if return_h35 else fin
+        raise ValueError(f"unknown half: {half!r}")
+
+    def run_controller_channel_probe(self, cache: dict, half: str, controller_kind: str, m3_other):
+        """Independent single-channel probe patching strictly by controller name ('attn','k','v','mlp').
+
+        Never invokes patch_messages or bitmask arithmetic; intercepts self.m.gate by controller name
+        inside the target Pass-3 half so channel-index swaps in patch_messages are structurally caught.
+        """
+        assert controller_kind in CONTROLLER_TO_SLOT, f"unknown controller_kind: {controller_kind!r}"
+        target_slot = CONTROLLER_TO_SLOT[controller_kind]
+        self.m.B = cache["B"]
+        self.m.last = {}
+        emb, h5, m3_own = cache["emb"], cache["h5"], cache["m3"]
+        orig_gate = self.m.gate
+
+        def run_half_by_controller_name(layers, v0, h, blocks):
+            mx = self.mx
+            for j, i in enumerate(layers):
+                v = v0 + j
+                other_msg_for_ctrl = m3_other[:, i - 6, target_slot]
+
+                def gate_override(w, kind, x, m, _other=other_msg_for_ctrl):
+                    if kind == controller_kind:
+                        return orig_gate(w, kind, x, _other)
+                    return orig_gate(w, kind, x, m)
+
+                self.m.gate = gate_override
+                try:
+                    h, blocks = self.m.layer(i, h, blocks, m3_own[:, i - 6], {}, None, v)
+                    mx.eval(h)
+                finally:
+                    del self.m.gate
+            return h, blocks
+
+        if half == "3A":
+            h35, _ = run_half_by_controller_name(range(6, 12), 30, h5, [emb])
+            h41, _ = self._run_layers(range(12, 18), 36, h35, [emb, h5], m3_own)
+            return self._coda(emb, h5, h35, h41)
+        if half == "3B":
+            h35 = cache["h35_nat"]
+            h41, _ = run_half_by_controller_name(range(12, 18), 36, h35, [emb, h5])
             return self._coda(emb, h5, h35, h41)
         raise ValueError(f"unknown half: {half!r}")
 
@@ -316,6 +362,7 @@ class MlxInklingBackend:
             fin_p3,
             np.array(h17, dtype=np.float32),
             np.array(h29, dtype=np.float32),
+            np.array(h35, dtype=np.float32),
         )
 
     def to_numpy(self, arr) -> np.ndarray:
@@ -363,10 +410,10 @@ class ToyLoopedBackend:
     Faithfully mirrors Inkling's 3-pass message architecture:
       - Pass 1/2 causally resolve the chain from prefix tokens <= t (never peeking at t + 1).
       - Cross-pass messages m3 have shape [B*T, 12, 4, D] over channels (q, k, v, mlp).
-      - Half 3A relies linearly on (q, mlp, k, v) with strong q+mlp dominance.
-      - Half 3B exhibits an OR-gate backup between k and v (single-channel damage small; joint k|v large).
+      - Half 3A relies linearly on (q, mlp, k, v) with strong q+mlp dominance and modifies h35.
+      - Half 3B runs after h35 (leaving h35 unchanged) and exhibits an OR-gate backup between k and v.
       - At q2_pred_pos the model predicts the resolved chain answer; at q2_pred_pos + 1 it predicts '.'.
-      - Optional `bug_mode` injects Astra's exact broken variants for check.py --selftest.
+      - Optional `bug_mode` injects broken variants for check.py --selftest.
     """
 
     def __init__(
@@ -381,7 +428,6 @@ class ToyLoopedBackend:
         self.wt = word_tok
         self.inv_vocab = {v: k for k, v in word_tok.vocab.items()}
         self.V = max(word_tok.vocab.values()) + 2
-        # Keep unembed compact: map token IDs -> slot index (<= 256)
         self.id_to_slot = {tid: idx for idx, tid in enumerate(sorted(word_tok.vocab.values()))}
         self.slot_to_id = np.array([tid for tid in sorted(word_tok.vocab.values())], dtype=np.int32)
         self.n_slots = len(self.slot_to_id)
@@ -396,7 +442,6 @@ class ToyLoopedBackend:
         self.answer_ids = sorted(word_tok.vocab[a] for a in self.all_answers if a in word_tok.vocab)
 
         rng = np.random.default_rng(101 + seed_offset + (0 if ckpt_name == "base" else 7))
-        # Orthogonal-ish unit embeddings for every token slot
         E = rng.normal(size=(self.n_slots, self.D)).astype(np.float32)
         E /= np.linalg.norm(E, axis=-1, keepdims=True) + 1e-8
         self.E = E
@@ -414,18 +459,13 @@ class ToyLoopedBackend:
         )
 
     def _causal_resolve(self, seq: list[int], t: int) -> tuple[int, bool]:
-        """Causally inspect ONLY prefix seq[0..t] (never t+1) to predict token t+1.
-        Returns (predicted_token_id, is_question_pred_site).
-        """
         words = [self.inv_vocab.get(tok, "") for tok in seq[:t + 1]]
-        # If the current token is already an answer immediately after a question prompt (after '?'), predict '.'
         if "?" in words:
             q_idx = len(words) - 1 - words[::-1].index("?")
             after_q = words[q_idx + 1:]
             if after_q and after_q[-1] in self.all_answers:
                 return self.dot_id, False
 
-        # Parse causal facts from sentences ending with '.' in prefix words
         direct: dict[str, str] = {}
         parent: dict[str, str] = {}
         cur: list[str] = []
@@ -442,10 +482,8 @@ class ToyLoopedBackend:
             elif w != "<eot>":
                 cur.append(w)
 
-        # If we are at the tail of an open question (after '?'), resolve the queried entity in the question clause
         if "?" in words:
             q_idx = len(words) - 1 - words[::-1].index("?")
-            # Find sentence preceding '?'
             prev_end = max([i for i in range(q_idx) if words[i] in (".", "?", "<eot>")], default=-1)
             q_clause = words[prev_end + 1:q_idx]
             q_ents = [x for x in q_clause if x in self.all_names]
@@ -471,13 +509,11 @@ class ToyLoopedBackend:
         return tgt_emb, is_q
 
     def _prefix_resistance(self, seqs: list[list[int]]) -> np.ndarray:
-        """Causal deterministic per-(sequence, position) resistance in [0.15, 0.55]."""
         B, T = len(seqs), len(seqs[0])
         rho = np.zeros((B, T), dtype=np.float32)
         for b, s in enumerate(seqs):
             h = 2166136261
             for t, tok in enumerate(s):
-                # Exclude answer-like tokens from changing rho symmetrically across (orig, flip)
                 w = self.inv_vocab.get(tok, "")
                 val = 0 if w in self.all_answers else int(tok)
                 h = ((h ^ val) * 16777619) & 0xFFFFFFFF
@@ -485,51 +521,45 @@ class ToyLoopedBackend:
         return rho
 
     def _compute_pass3_state(self, h_base, rho, m3_3a, m3_3b, B: int, T: int):
-        # m3_3a: [B*T, 12, 4, D] (layers 0..5); m3_3b: [B*T, 12, 4, D] (layers 6..11)
         m3a = m3_3a.reshape(B, T, 12, 4, self.D)[:, :, 0:6].mean(axis=2)   # [B, T, 4, D]
         m3b = m3_3b.reshape(B, T, 12, 4, self.D)[:, :, 6:12].mean(axis=2)  # [B, T, 4, D]
 
         # 3A: linear combination weighted heavily on q (0) and mlp (3)
         w3a = np.array([0.45, 0.12, 0.08, 0.35], dtype=np.float32)[None, None, :, None]
         s3a = (m3a * w3a).sum(axis=2)
-        d3a = 1.0 - np.clip((s3a * h_base).sum(axis=-1, keepdims=True), -1.0, 1.0)  # 0 when untouched, ~1 when all stale
+        d3a = 1.0 - np.clip((s3a * h_base).sum(axis=-1, keepdims=True), -1.0, 1.0)
 
         # 3B: OR-gate backup between k (1) and v (2) + q (0) + mlp (3)
-        # Single k or v staleness barely moves 3B (backup holds); joint k+v staleness triggers a large drop.
         q_b, k_b, v_b, mlp_b = m3b[:, :, 0], m3b[:, :, 1], m3b[:, :, 2], m3b[:, :, 3]
         dot_k = (k_b * h_base).sum(axis=-1, keepdims=True)
         dot_v = (v_b * h_base).sum(axis=-1, keepdims=True)
         both_kv_stale = ((dot_k < 0.5) & (dot_v < 0.5)).astype(np.float32)
-        kv_single_leak = 0.05 * (0.5 * (k_b + v_b)) + 0.95 * h_base
-        kv_signal = (1.0 - both_kv_stale) * kv_single_leak + both_kv_stale * (0.5 * (k_b + v_b))
-        s3b = 0.22 * q_b + 0.60 * kv_signal + 0.18 * mlp_b
+        kv_single_leak = 0.03 * k_b + 0.02 * v_b + 0.95 * h_base
+        kv_signal = (1.0 - both_kv_stale) * kv_single_leak + both_kv_stale * (0.52 * k_b + 0.48 * v_b)
+        s3b = 0.24 * q_b + 0.60 * kv_signal + 0.16 * mlp_b
         d3b = 1.0 - np.clip((s3b * h_base).sum(axis=-1, keepdims=True), -1.0, 1.0)
 
-        # Controller forget-gate behavior: untouched halves pass h_base through; perturbed half overwrites proportionally
         r = rho[:, :, None]
         g3a = np.clip(1.8 * d3a * (1.0 - r), 0.0, 1.0)
         g3b = np.clip(1.8 * d3b * (1.0 - r), 0.0, 1.0)
-        h35 = (1.0 - g3a) * h_base + g3a * s3a
-        fin = (1.0 - g3b) * h35 + g3b * s3b
-        return fin.reshape(B * T, self.D)
+        h35 = ((1.0 - g3a) * h_base + g3a * s3a).astype(np.float32)
+        fin = ((1.0 - g3b) * h35 + g3b * s3b).astype(np.float32)
+        return h35.reshape(B * T, self.D), fin.reshape(B * T, self.D)
 
     def prefix_through_pass3(self, seqs: list[list[int]]) -> dict:
         B, T = len(seqs), len(seqs[0])
         tgt_emb, is_q = self._encode_sequence_targets(seqs)
         rho = self._prefix_resistance(seqs)
-        # Pass 1: weak signal (early exit)
         h17 = (0.25 * tgt_emb).astype(np.float32)
-        # Pass 2: stronger resolved representation
         h29 = (0.75 * tgt_emb).astype(np.float32)
-        # Build m3 [B*T, 12, 4, D] directly from resolved target embedding
         m3 = np.broadcast_to(tgt_emb[:, :, None, None, :], (B, T, 12, 4, self.D)).copy().reshape(B * T, 12, 4, self.D)
         fin_p1 = h17.reshape(B * T, self.D)
         fin_p2 = h29.reshape(B * T, self.D)
-        fin_p3 = self._compute_pass3_state(tgt_emb, rho, m3, m3, B, T)
+        h35_nat, fin_p3 = self._compute_pass3_state(tgt_emb, rho, m3, m3, B, T)
         return dict(
             B=B, T=T, tgt_emb=tgt_emb, is_q=is_q, rho=rho,
             h17=h17.reshape(B * T, self.D), h29=h29.reshape(B * T, self.D),
-            m3=m3, h35_nat=m3, fin_p1=fin_p1, fin_p2=fin_p2, fin_p3=fin_p3,
+            m3=m3, h35_nat=h35_nat, fin_p1=fin_p1, fin_p2=fin_p2, fin_p3=fin_p3,
         )
 
     def swap_partners(self, m3, B: int, T: int):
@@ -538,24 +568,56 @@ class ToyLoopedBackend:
 
     def patch_messages(self, m3_own, m3_src, visit_start: int, visit_end: int, mask: int, B: int, T: int):
         if self.bug_mode == "hidden_recompute":
-            # Astra planted bug #2: ignores stale m3_src and recomputes fresh m3_own internally!
             return m3_own.copy()
+        if self.bug_mode == "swapped_3a_3b":
+            # Swap visit ranges 30..35 <-> 36..41
+            visit_start, visit_end = (36, 41) if visit_start == 30 else (30, 35)
         l0, l1 = visit_start - 30, visit_end - 30 + 1
         own = m3_own.reshape(B, T, 12, 4, self.D).copy()
         src = m3_src.reshape(B, T, 12, 4, self.D)
         for c in range(4):
             if (mask >> c) & 1:
-                own[:, :, l0:l1, c, :] = src[:, :, l0:l1, c, :]
+                dst_c = (3 if c == 0 else 0 if c == 3 else c) if self.bug_mode == "swapped_q_mlp" else c
+                if self.bug_mode == "asymmetric_unpatched_flip":
+                    # Only patch even rows (orig<-flip); leave odd rows (flip<-orig) unpatched!
+                    own[0::2, :, l0:l1, dst_c, :] = src[0::2, :, l0:l1, dst_c, :]
+                else:
+                    own[:, :, l0:l1, dst_c, :] = src[:, :, l0:l1, dst_c, :]
         if self.bug_mode == "parity_break":
             own += 0.05
         return own.reshape(B * T, 12, 4, self.D)
 
-    def run_pass3_half(self, cache: dict, half: str, m3_patched):
+    def run_pass3_half(self, cache: dict, half: str, m3_patched, return_h35: bool = False):
         B, T, h_base, rho, m3_own = cache["B"], cache["T"], cache["tgt_emb"], cache["rho"], cache["m3"]
-        if half == "3A":
-            return self._compute_pass3_state(h_base, rho, m3_patched, m3_own, B, T)
-        if half == "3B":
-            return self._compute_pass3_state(h_base, rho, m3_own, m3_patched, B, T)
+        eff_half = ("3B" if half == "3A" else "3A") if self.bug_mode == "swapped_3a_3b" else half
+        if eff_half == "3A":
+            h35, fin = self._compute_pass3_state(h_base, rho, m3_patched, m3_own, B, T)
+            return (fin, h35) if return_h35 else fin
+        if eff_half == "3B":
+            h35, fin = self._compute_pass3_state(h_base, rho, m3_own, m3_patched, B, T)
+            return (fin, h35) if return_h35 else fin
+        raise ValueError(f"unknown half: {half!r}")
+
+    def run_controller_channel_probe(self, cache: dict, half: str, controller_kind: str, m3_other):
+        """Independent single-channel probe by controller name (bypasses patch_messages)."""
+        assert controller_kind in CONTROLLER_TO_SLOT, f"unknown controller_kind: {controller_kind!r}"
+        c = CONTROLLER_TO_SLOT[controller_kind]
+        B, T, h_base, rho, m3_own = cache["B"], cache["T"], cache["tgt_emb"], cache["rho"], cache["m3"]
+        eff_half = ("3B" if half == "3A" else "3A") if self.bug_mode == "swapped_3a_3b" else half
+        l0, l1 = (0, 6) if eff_half == "3A" else (6, 12)
+        patched = m3_own.reshape(B, T, 12, 4, self.D).copy()
+        src = m3_other.reshape(B, T, 12, 4, self.D)
+        if self.bug_mode == "asymmetric_unpatched_flip":
+            patched[0::2, :, l0:l1, c, :] = src[0::2, :, l0:l1, c, :]
+        else:
+            patched[:, :, l0:l1, c, :] = src[:, :, l0:l1, c, :]
+        patched_flat = patched.reshape(B * T, 12, 4, self.D)
+        if eff_half == "3A":
+            _, fin = self._compute_pass3_state(h_base, rho, patched_flat, m3_own, B, T)
+            return fin
+        if eff_half == "3B":
+            _, fin = self._compute_pass3_state(h_base, rho, m3_own, patched_flat, B, T)
+            return fin
         raise ValueError(f"unknown half: {half!r}")
 
     def run_full_probe(self, seqs: list[list[int]], visit_start: int, visit_end: int, m3_patched):
@@ -567,14 +629,13 @@ class ToyLoopedBackend:
         h17 = cache["h17"].copy()
         h29 = cache["h29"].copy()
         if self.bug_mode == "layer_vs_visit":
-            # Astra planted bug #1: edits physical layers in Pass 1 & Pass 2 as well as Pass 3!
             m_src = m3_patched.reshape(B, T, 12, 4, self.D)[:, :, 0, 0, :]
             h17 = (0.25 * m_src).reshape(B * T, self.D)
             h29 = (0.75 * m_src).reshape(B * T, self.D)
             fin_p1 = h17.copy()
             fin_p2 = h29.copy()
-        fin_p3 = self.run_pass3_half(cache, half, m3_patched)
-        return fin_p1, fin_p2, fin_p3, h17, h29
+        fin_p3, h35 = self.run_pass3_half(cache, half, m3_patched, return_h35=True)
+        return fin_p1, fin_p2, fin_p3, h17, h29, h35
 
     def to_numpy(self, arr) -> np.ndarray:
         return np.asarray(arr, dtype=np.float32)
@@ -583,8 +644,8 @@ class ToyLoopedBackend:
         B = len(q2_pos)
         offset = 1 if self.bug_mode == "wrong_pred_site_slice" else 0
         at = np.array([r * T + min(T - 1, int(q2_pos[r]) + offset) for r in range(B)], dtype=np.int32)
-        y = fin[at]  # [B, D]
-        logits = self.base_gain * (y @ self.E.T)  # [B, n_slots]
+        y = fin[at]
+        logits = self.base_gain * (y @ self.E.T)
         logits = 30.0 * np.tanh(logits / 30.0)
         m = logits.max(axis=-1, keepdims=True)
         lp = logits - (m + np.log(np.exp(logits - m).sum(axis=-1, keepdims=True)))
@@ -608,12 +669,14 @@ class ToyLoopedBackend:
 
 # --------------------------------------------------------------------------- core measurement engine
 def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndarray], spec: dict) -> dict[str, dict]:
-    """Run untouched Pass 1/2/3, self_patch, all 16 masks, and full 0..47 probes for both 3A and 3B."""
+    """Run untouched Pass 1/2/3, self_patch, all 16 masks, and same-batch 0..47 + controller probes."""
     N = len(pair_rows)
     halves = spec["halves"]
     half_names = list(halves.keys())
+    channels = list(spec["channels"])
+    controller_kinds = dict(spec["controllerKinds"])
+    ctrl_order = [controller_kinds[c] for c in channels]
 
-    # Allocate outputs per half
     out: dict[str, dict] = {}
     for hname in half_names:
         out[hname] = dict(
@@ -624,13 +687,19 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
             arm_lp=np.zeros((N, 2, 16, 2), dtype=np.float32),
             arm_top1=np.zeros((N, 2, 16), dtype=np.int32),
             arm_nll=np.zeros((N, 2, 16), dtype=np.float32),
+            probe_nat_p1_lp=np.zeros((2, 2), dtype=np.float32),
+            probe_nat_p2_lp=np.zeros((2, 2), dtype=np.float32),
+            probe_nat_p3_lp=np.zeros((2, 2), dtype=np.float32),
+            probe_self_lp=np.zeros((2, 2), dtype=np.float32),
+            probe_cached_m15_lp=np.zeros((2, 2), dtype=np.float32),
             probe_p1_lp=np.zeros((2, 2), dtype=np.float32),
             probe_p2_lp=np.zeros((2, 2), dtype=np.float32),
             probe_p3_lp=np.zeros((2, 2), dtype=np.float32),
+            probe_cached_single_lp=np.zeros((4, 2, 2), dtype=np.float32),
+            probe_ctrl_single_lp=np.zeros((4, 2, 2), dtype=np.float32),
             probe_meta={},
         )
 
-    # Verify parity with archived inkrun.py on pair 0 orig sequence
     L0 = int(packed["seq_lens"][0])
     backend.check_inkrun_parity(packed["orig_ids"][0, :L0].tolist())
 
@@ -656,7 +725,6 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
         m3_own = cache["m3"]
         m3_other = backend.swap_partners(m3_own, B, T)
 
-        # Untouched Pass 1 / 2 / 3 Q2 predictions
         pass_lps = []
         pass_t1s = []
         for fin in (cache["fin_p1"], cache["fin_p2"], cache["fin_p3"]):
@@ -674,7 +742,6 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
                     rec["pass_top1"][pi, 0, p_idx] = pass_t1s[p_idx][2 * j]
                     rec["pass_top1"][pi, 1, p_idx] = pass_t1s[p_idx][2 * j + 1]
 
-            # Self-patch parity check (mask 15 with own messages)
             m3_self = backend.patch_messages(m3_own, m3_own, v0, v1, 15, B, T)
             fin_self = backend.run_pass3_half(cache, hname, m3_self)
             slp, st1 = backend.score_q2(fin_self, q2_b, oa_b, fa_b, T)
@@ -684,7 +751,6 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
                 rec["self_patch_top1"][pi, 0] = st1[2 * j]
                 rec["self_patch_top1"][pi, 1] = st1[2 * j + 1]
 
-            # All 16 bitmasks (bidirectional: dir 0 = orig<-flip, dir 1 = flip<-orig)
             for mask in range(16):
                 m3_p = backend.patch_messages(m3_own, m3_other, v0, v1, mask, B, T)
                 fin_m = backend.run_pass3_half(cache, hname, m3_p)
@@ -694,14 +760,16 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
                     rec["arm_lp"][pi, 1, mask] = mlp[2 * j + 1]
                     rec["arm_top1"][pi, 0, mask] = mt1[2 * j]
                     rec["arm_top1"][pi, 1, mask] = mt1[2 * j + 1]
-                    # Native truth NLL: orig_ans for dir 0 (slot 0), flip_ans for dir 1 (slot 1)
                     rec["arm_nll"][pi, 0, mask] = -mlp[2 * j, 0]
                     rec["arm_nll"][pi, 1, mask] = -mlp[2 * j + 1, 1]
 
         backend.clear_cache()
 
-    # From-scratch 0..47 verification probe on pair 0 (orig & flip) for mask == 15 in each half.
-    L0 = int(packed["seq_lens"][0])
+    # Same-batch (B=2) verification probes on pair 0 (orig & flip):
+    #   1. Untouched reference (probe_nat_p1/p2/p3_lp) + h17/h29/h35 digests
+    #   2. Same-batch self-patch (probe_self_lp) and cached mask-15 (probe_cached_m15_lp + h35)
+    #   3. From-scratch 0..47 mask-15 forward (probe_p1/p2/p3_lp + h17/h29/h35)
+    #   4. All 4 single-channel masks (1, 2, 4, 8): cached patch_messages vs independent controller-name probes
     probe_seqs = [packed["orig_ids"][0, :L0].tolist(), packed["flip_ids"][0, :L0].tolist()]
     probe_q2 = np.array([packed["q2_pred_pos"][0], packed["q2_pred_pos"][0]], dtype=np.int32)
     probe_oa = np.array([packed["orig_ans"][0], packed["orig_ans"][0]], dtype=np.int32)
@@ -710,27 +778,70 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
     nat0 = backend.prefix_through_pass3(probe_seqs)
     h17_nat = backend.to_numpy(nat0["h17"])
     h29_nat = backend.to_numpy(nat0["h29"])
+    h35_nat = backend.to_numpy(nat0["h35_nat"])
+    nat0_p1_lp, _ = backend.score_q2(nat0["fin_p1"], probe_q2, probe_oa, probe_fa, L0)
+    nat0_p2_lp, _ = backend.score_q2(nat0["fin_p2"], probe_q2, probe_oa, probe_fa, L0)
+    nat0_p3_lp, _ = backend.score_q2(nat0["fin_p3"], probe_q2, probe_oa, probe_fa, L0)
     m3_0_other = backend.swap_partners(nat0["m3"], 2, L0)
 
     for hname, hcfg in halves.items():
         v0, v1 = int(hcfg["start"]), int(hcfg["end"])
-        m3_0_p = backend.patch_messages(nat0["m3"], m3_0_other, v0, v1, 15, 2, L0)
-        fp1, fp2, fp3, h17_p, h29_p = backend.run_full_probe(probe_seqs, v0, v1, m3_0_p)
-        p1_lp, _ = backend.score_q2(fp1, probe_q2, probe_oa, probe_fa, L0)
-        p2_lp, _ = backend.score_q2(fp2, probe_q2, probe_oa, probe_fa, L0)
-        p3_lp, _ = backend.score_q2(fp3, probe_q2, probe_oa, probe_fa, L0)
         rec = out[hname]
-        rec["probe_p1_lp"] = p1_lp
-        rec["probe_p2_lp"] = p2_lp
-        rec["probe_p3_lp"] = p3_lp
+        rec["probe_nat_p1_lp"] = nat0_p1_lp
+        rec["probe_nat_p2_lp"] = nat0_p2_lp
+        rec["probe_nat_p3_lp"] = nat0_p3_lp
+
+        m3_0_self = backend.patch_messages(nat0["m3"], nat0["m3"], v0, v1, 15, 2, L0)
+        fin_0_self = backend.run_pass3_half(nat0, hname, m3_0_self)
+        rec["probe_self_lp"], _ = backend.score_q2(fin_0_self, probe_q2, probe_oa, probe_fa, L0)
+
+        m3_0_p = backend.patch_messages(nat0["m3"], m3_0_other, v0, v1, 15, 2, L0)
+        fin_0_cached, h35_cached = backend.run_pass3_half(nat0, hname, m3_0_p, return_h35=True)
+        rec["probe_cached_m15_lp"], _ = backend.score_q2(fin_0_cached, probe_q2, probe_oa, probe_fa, L0)
+
+        fp1, fp2, fp3, h17_p, h29_p, h35_p = backend.run_full_probe(probe_seqs, v0, v1, m3_0_p)
+        rec["probe_p1_lp"], _ = backend.score_q2(fp1, probe_q2, probe_oa, probe_fa, L0)
+        rec["probe_p2_lp"], _ = backend.score_q2(fp2, probe_q2, probe_oa, probe_fa, L0)
+        rec["probe_p3_lp"], _ = backend.score_q2(fp3, probe_q2, probe_oa, probe_fa, L0)
+
+        for c_idx, ctrl_kind in enumerate(ctrl_order):
+            mask = 1 << c_idx
+            m3_0_single = backend.patch_messages(nat0["m3"], m3_0_other, v0, v1, mask, 2, L0)
+            fin_s_cached = backend.run_pass3_half(nat0, hname, m3_0_single)
+            rec["probe_cached_single_lp"][c_idx], _ = backend.score_q2(
+                fin_s_cached, probe_q2, probe_oa, probe_fa, L0
+            )
+            fin_s_ctrl = backend.run_controller_channel_probe(nat0, hname, ctrl_kind, m3_0_other)
+            rec["probe_ctrl_single_lp"][c_idx], _ = backend.score_q2(
+                fin_s_ctrl, probe_q2, probe_oa, probe_fa, L0
+            )
+
         rec["probe_meta"] = dict(
             untouched_p1_state_sha256=sha256_array(h17_nat),
             untouched_p2_state_sha256=sha256_array(h29_nat),
+            untouched_h35_state_sha256=sha256_array(h35_nat),
             probe_p1_state_sha256=sha256_array(h17_p),
             probe_p2_state_sha256=sha256_array(h29_p),
+            probe_h35_state_sha256=sha256_array(h35_p),
+            cached_h35_state_sha256=sha256_array(h35_cached),
             probe_p1_state_max_diff=float(np.max(np.abs(h17_p - h17_nat))),
             probe_p2_state_max_diff=float(np.max(np.abs(h29_p - h29_nat))),
+            probe_h35_state_max_diff=float(np.max(np.abs(h35_p - h35_nat))),
+            probe_h35_state_l2_diff=float(np.linalg.norm(h35_p - h35_nat)),
+            cached_h35_state_max_diff=float(np.max(np.abs(h35_cached - h35_nat))),
+            controller_probe_order=ctrl_order,
+            single_channel_masks=[1 << c for c in range(len(channels))],
         )
+
+        # Synthetic batch-rounding-noise injection (used solely by check.py --selftest)
+        bug_mode = getattr(backend, "bug_mode", None)
+        if bug_mode in ("batch_rounding_noise", "cross_batch_excess"):
+            delta = np.float32(2.5e-5 if bug_mode == "batch_rounding_noise" else 2.5e-4)
+            rec["pass_lp"] = rec["pass_lp"] + delta
+            rec["self_patch_lp"] = rec["self_patch_lp"] + delta
+            rec["arm_lp"] = rec["arm_lp"] + delta
+            rec["arm_nll"][:, 0, :] = -rec["arm_lp"][:, 0, :, 0]
+            rec["arm_nll"][:, 1, :] = -rec["arm_lp"][:, 1, :, 1]
 
     backend.clear_cache()
     return out
@@ -752,6 +863,7 @@ def save_wording_shards(
     max_bytes = int(spec["gates"]["maxShardBytes"])
     written: list[Path] = []
     ckpt_names = list(per_ckpt.keys())
+    suffix = f"_{ckpt_names[0]}" if len(ckpt_names) == 1 else ""
 
     for hname, hcfg in spec["halves"].items():
         v0, v1 = int(hcfg["start"]), int(hcfg["end"])
@@ -762,7 +874,10 @@ def save_wording_shards(
             for k in (
                 "pass_lp", "pass_top1", "self_patch_lp", "self_patch_top1",
                 "arm_lp", "arm_top1", "arm_nll",
+                "probe_nat_p1_lp", "probe_nat_p2_lp", "probe_nat_p3_lp",
+                "probe_self_lp", "probe_cached_m15_lp",
                 "probe_p1_lp", "probe_p2_lp", "probe_p3_lp",
+                "probe_cached_single_lp", "probe_ctrl_single_lp",
             ):
                 arr = rec[k]
                 if arr.dtype.kind == "f":
@@ -793,8 +908,9 @@ def save_wording_shards(
         if meta_overrides:
             meta.update(meta_overrides)
 
-        dest = out_dir / f"{split_name}_{wording}_{hname}.npz"
-        tmp = out_dir / f".{split_name}_{wording}_{hname}.tmp.npz"
+        fname = f"{split_name}_{wording}_{hname}{suffix}.npz"
+        dest = out_dir / fname
+        tmp = out_dir / f".{fname}.tmp.npz"
         np.savez_compressed(tmp, meta=np.array(json.dumps(meta, sort_keys=True)), **arrays)
         tmp.rename(dest)
         sz = dest.stat().st_size
@@ -808,14 +924,18 @@ def run_synthetic_shards(
     out_dir: Path,
     spec: dict,
     wordings: list[str] | None = None,
-    count: int = 8,
+    count: int | None = None,
     split_name: str = "pilot",
     bug_mode: str | None = None,
+    checkpoints: tuple[str, ...] = ("base", "post"),
+    per_checkpoint_subdirs: bool = False,
 ) -> list[Path]:
     t0 = time.perf_counter()
     passages = pairs_mod._import_passages()
     wt = pairs_mod.WordTokenizer.from_wordings(passages.WORDINGS)
     wordings = list(spec["wordings"]["dev"]) if wordings is None else list(wordings)
+    if count is None:
+        count = int(spec["splits"][split_name])
     eot = int(spec["eotTokenId"])
     max_seq = int(spec["gates"]["maxSeqLen"])
 
@@ -829,19 +949,51 @@ def run_synthetic_shards(
         elif bug_mode == "wrong_pred_site_coord":
             packed["q2_pred_pos"] = packed["q2_pred_pos"] + 1
 
-        per_ckpt = {}
-        provs = {}
-        for cname in ("base", "post"):
-            be = ToyLoopedBackend(cname, wt, passages.WORDINGS, bug_mode=bug_mode)
-            per_ckpt[cname] = measure_checkpoint(be, rows, packed, spec)
-            provs[cname] = be.prov
-            be.close()
+        meta_overrides = None
+        if bug_mode == "bad_spec_digest":
+            meta_overrides = {"spec_sha256": "0" * 64}
 
-        written.extend(
-            save_wording_shards(
-                out_dir, split_name, w, packed, per_ckpt, provs, spec, time.perf_counter() - t0
+        ckpts_to_run = ("base",) if bug_mode == "missing_post" else tuple(checkpoints)
+        if per_checkpoint_subdirs:
+            for cname in ckpts_to_run:
+                be = ToyLoopedBackend(cname, wt, passages.WORDINGS, bug_mode=bug_mode)
+                res = measure_checkpoint(be, rows, packed, spec)
+                prov = be.prov
+                be.close()
+                written.extend(
+                    save_wording_shards(
+                        out_dir / f"{w}-{cname}",
+                        split_name,
+                        w,
+                        packed,
+                        {cname: res},
+                        {cname: prov},
+                        spec,
+                        time.perf_counter() - t0,
+                        meta_overrides=meta_overrides,
+                    )
+                )
+        else:
+            per_ckpt = {}
+            provs = {}
+            for cname in ckpts_to_run:
+                be = ToyLoopedBackend(cname, wt, passages.WORDINGS, bug_mode=bug_mode)
+                per_ckpt[cname] = measure_checkpoint(be, rows, packed, spec)
+                provs[cname] = be.prov
+                be.close()
+            written.extend(
+                save_wording_shards(
+                    out_dir,
+                    split_name,
+                    w,
+                    packed,
+                    per_ckpt,
+                    provs,
+                    spec,
+                    time.perf_counter() - t0,
+                    meta_overrides=meta_overrides,
+                )
             )
-        )
     return written
 
 
@@ -850,7 +1002,7 @@ def selftest() -> dict:
     tol = float(spec["gates"]["parityTol"])
     with tempfile.TemporaryDirectory() as td:
         out_dir = Path(td)
-        shards = run_synthetic_shards(out_dir, spec, count=8, split_name="pilot")
+        shards = run_synthetic_shards(out_dir, spec, count=int(spec["splits"]["pilot"]), split_name="pilot")
         assert len(shards) == 4, f"expected 4 shards (2 wordings x 2 halves), got {len(shards)}"
         total_bytes = sum(p.stat().st_size for p in shards)
         assert total_bytes <= int(spec["gates"]["maxShardBytes"])
@@ -859,6 +1011,8 @@ def selftest() -> dict:
             z = np.load(p, allow_pickle=False)
             meta = json.loads(str(z["meta"]))
             assert meta["schema"] == SCHEMA
+            assert "assumptionClasses" not in meta["spec"], "assumptionClasses leaked into shard meta"
+            half = meta["half"]
             for cname in ("base", "post"):
                 untouched = z[f"{cname}:pass_lp"][:, :, 2, :]
                 sp = z[f"{cname}:self_patch_lp"]
@@ -866,36 +1020,67 @@ def selftest() -> dict:
                 m15 = z[f"{cname}:arm_lp"][:, :, 15, :]
                 assert float(np.max(np.abs(sp - untouched))) <= tol
                 assert float(np.max(np.abs(m0 - untouched))) <= tol
-                assert float(np.max(np.abs(m15 - untouched))) > 0.1
-                assert float(np.max(np.abs(z[f"{cname}:probe_p1_lp"] - z[f"{cname}:pass_lp"][0, :, 0, :]))) <= tol
-                assert float(np.max(np.abs(z[f"{cname}:probe_p2_lp"] - z[f"{cname}:pass_lp"][0, :, 1, :]))) <= tol
-                assert float(np.max(np.abs(z[f"{cname}:probe_p3_lp"] - m15[0]))) <= tol
+                assert float(np.max(np.abs(m15[:, 0, :] - untouched[:, 0, :]))) > 0.1
+                assert float(np.max(np.abs(m15[:, 1, :] - untouched[:, 1, :]))) > 0.1
+                assert float(np.max(np.abs(z[f"{cname}:probe_p1_lp"] - z[f"{cname}:probe_nat_p1_lp"]))) <= tol
+                assert float(np.max(np.abs(z[f"{cname}:probe_p2_lp"] - z[f"{cname}:probe_nat_p2_lp"]))) <= tol
+                assert float(np.max(np.abs(z[f"{cname}:probe_p3_lp"] - z[f"{cname}:probe_cached_m15_lp"]))) <= tol
+                assert float(np.max(np.abs(z[f"{cname}:probe_self_lp"] - z[f"{cname}:probe_nat_p3_lp"]))) <= tol
+                assert float(np.max(np.abs(
+                    z[f"{cname}:probe_ctrl_single_lp"] - z[f"{cname}:probe_cached_single_lp"]
+                ))) <= tol
+                pmeta = meta["probe"][cname]
+                if half == "3A":
+                    assert pmeta["probe_h35_state_max_diff"] > 1e-4
+                    assert pmeta["cached_h35_state_max_diff"] > 1e-4
+                else:
+                    assert pmeta["probe_h35_state_max_diff"] <= tol
+                    assert pmeta["cached_h35_state_max_diff"] <= tol
             summary[p.name] = p.stat().st_size
-        return dict(shards=summary, total_bytes=total_bytes)
+
+        # Also verify per-checkpoint subdir mode (matching bank.nix / pilot.nix layout)
+        sub_dir = out_dir / "per_ckpt"
+        sub_shards = run_synthetic_shards(
+            sub_dir, spec, count=int(spec["splits"]["pilot"]), split_name="pilot", per_checkpoint_subdirs=True
+        )
+        assert len(sub_shards) == 8, f"expected 8 per-checkpoint shards, got {len(sub_shards)}"
+        return dict(shards=summary, per_ckpt_shard_count=len(sub_shards), total_bytes=total_bytes)
 
 
 # --------------------------------------------------------------------------- Mac GPU entrypoint
+def _resolve_checkpoints() -> list[tuple[str, str]]:
+    model_env = os.environ.get("MODEL", "").strip()
+    weights_primary = os.environ["WEIGHTS"]
+    weights_secondary = os.environ.get("OTHER", weights_primary)
+
+    if "WEIGHTS_NAME" in os.environ and os.environ["WEIGHTS_NAME"].strip():
+        name_primary = os.environ["WEIGHTS_NAME"].strip()
+        name_secondary = os.environ.get("OTHER_NAME", name_primary).strip() or name_primary
+    elif model_env == "both":
+        name_primary, name_secondary = "base", "post"
+    elif model_env.startswith("pair:") and len(model_env.split(":")) == 3:
+        _, name_primary, name_secondary = model_env.split(":")
+    elif model_env:
+        name_primary = name_secondary = model_env
+    else:
+        name_primary = "base"
+        name_secondary = "post" if weights_secondary != weights_primary else "base"
+
+    ckpt_list = [(name_primary, weights_primary)]
+    if weights_secondary != weights_primary or name_secondary != name_primary:
+        ckpt_list.append((name_secondary, weights_secondary))
+    return ckpt_list
+
+
 def run_real(mode: str, wording_args: list[str], spec_path: str | None = None):
     t0 = time.perf_counter()
     spec = pairs_mod.load_spec(spec_path)
     assert mode in ("pilot", "bank"), f"expected mode 'pilot' or 'bank', got {mode!r}"
     count = int(spec["splits"][mode])
-    if wording_args:
-        wordings = list(wording_args)
-    elif mode == "pilot":
-        wordings = list(spec["wordings"]["dev"])
-    else:
-        wordings = list(spec["wordings"]["dev"])
+    wordings = list(wording_args) if wording_args else list(spec["wordings"]["dev"])
 
-    weights_primary = os.environ["WEIGHTS"]
-    weights_secondary = os.environ.get("OTHER", weights_primary)
-    name_primary = os.environ.get("WEIGHTS_NAME", "base")
-    name_secondary = os.environ.get("OTHER_NAME", "post")
-    ckpt_list = [(name_primary, weights_primary)]
-    if weights_secondary != weights_primary or name_secondary != name_primary:
-        ckpt_list.append((name_secondary, weights_secondary))
-
-    tok_path = Path(weights_primary) / "tokenizer.json"
+    ckpt_list = _resolve_checkpoints()
+    tok_path = Path(ckpt_list[0][1]) / "tokenizer.json"
     enc = pairs_mod.make_encoder(tok_path)
     eot = int(spec["eotTokenId"])
     max_seq = int(spec["gates"]["maxSeqLen"])

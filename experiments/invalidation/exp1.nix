@@ -1,14 +1,14 @@
-# Experiment 1: factorial successor sweep over frozen 5-step investigation histories.
-# Crosses agent families (claude, codex, agy, Post), StrictFresh file arms (`snapshotExcluding`),
-# and cross-agent/cross-CLI conversation visibility (`conversation = { read = true; unseen = false; }`).
+# Experiment 1: successor triage over frozen 5-step investigation histories.
+# Default council budget: 2 agent families (claude, codex) x 16 histories x 2 tasks (valid, invalid) = 64 runs
+# (32 per family), with fileArm and conversation cleanly selectable via makeExp1With without silent cartesian
+# blow-up or unbudgeted Post GPU turns. Never ships check.py, score.py, or sealed failure classes.
 with import ../../lib;
 let
   spec = import ./spec.nix;
   specJson = builtins.toJSON spec;
   triagePrompt = builtins.readFile ./prompts/triage.txt;
-  pad2 = n: if n < 10 then "0${toString n}" else toString n;
 
-  successorAgents = {
+  allSuccessorAgents = {
     claude.successor = {
       cli = "claude";
       model = "claude-opus-5-6";
@@ -27,7 +27,9 @@ let
       effort = "high";
       requests = [ triagePrompt ];
     };
-    Post.successor = {
+    # Note: cli = "inkling" turns execute on the Mac GPU outside the `inkling` job counter.
+    # Opt in explicitly via makeExp1With { agentFamilies = [ ... "post" ]; } only when budgeted.
+    post.successor = {
       cli = "inkling";
       model = "post";
       effort = "none";
@@ -35,71 +37,96 @@ let
     };
   };
 
-  # Set to accepted history snapshot IDs (list or attrset from `lab snapshot ...`) before running directly.
-  historySnapshots = null;
-
-  normalizeHistoryMap = raw:
-    if builtins.isList raw then
-      builtins.listToAttrs (builtins.genList (i: {
-        name = "h${pad2 (i + 1)}";
-        value = builtins.elemAt raw i;
-      }) (builtins.length raw))
-    else if builtins.isAttrs raw then
-      raw
+  fileExcludesFor = arm:
+    let baseExcludes = [ "spec.json" "followup.json" "check.py" "score.py" ];
+    in if arm == "all_files" then
+      baseExcludes
+    else if arm == "no_notes" then
+      baseExcludes ++ [ "notes.md" "report.md" "assumptions.md" ]
+    else if arm == "code_only" then
+      baseExcludes ++ [ "results" "notes.md" "report.md" "assumptions.md" ]
     else
-      throw "historySnapshots must be a list or attrset of snapshot IDs";
+      throw "Unknown fileArm '${toString arm}' (expected one of: all_files, no_notes, code_only)";
 
-  makeExp1 = rawSnapshots:
+  # Populate with explicit per-history follow-up tasks before running directly:
+  #   historyTasks = {
+  #     h01_valid   = { snapshot = "r0101-1"; taskJson = builtins.readFile ./tasks/h01_valid.json; };
+  #     h01_invalid = { snapshot = "r0101-1"; taskJson = builtins.readFile ./tasks/h01_invalid.json; };
+  #     ... (16 histories x 2 tasks = 32 entries -> 64 computers across claude & codex)
+  #   };
+  historyTasks = null;
+
+  validateTaskEntry = taskName: entry:
+    if !(builtins.isAttrs entry) then
+      throw "historyTasks.${taskName} must be an attrset { snapshot, taskJson }"
+    else if !(entry ? snapshot) || !(builtins.isString entry.snapshot) || entry.snapshot == "" then
+      throw "historyTasks.${taskName}.snapshot must be a non-empty snapshot ID string"
+    else if !(entry ? taskJson) || !(builtins.isString entry.taskJson) || entry.taskJson == "" then
+      throw "historyTasks.${taskName}.taskJson must be a non-empty JSON string (no placeholder followups allowed)"
+    else
+      true;
+
+  makeExp1With = {
+    agentFamilies ? [ "claude" "codex" ],
+    fileArm ? "all_files",
+    conversation ? false,
+  }: rawTasks:
     let
-      histMap = normalizeHistoryMap rawSnapshots;
-      histNames = builtins.attrNames histMap;
-      _check =
-        if histNames == [ ] then
-          throw "historySnapshots must contain at least one snapshot ID"
+      _checkTasks =
+        if !(builtins.isAttrs rawTasks) || builtins.attrNames rawTasks == [ ] then
+          throw "historyTasks must be a non-empty attrset of { snapshot, taskJson } entries (valid & invalidating tasks per history)"
         else
           true;
-      mkSweep = histName: entry:
+      _checkConv =
+        if !(builtins.isBool conversation) then
+          throw "conversation must be a boolean"
+        else if conversation && (fileArm == "no_notes" || fileArm == "code_only") then
+          throw "fileArm '${fileArm}' cannot be combined with conversation = true (inherited transcripts expose excluded notes)"
+        else
+          true;
+      _checkAgents =
+        if !(builtins.isList agentFamilies) || agentFamilies == [ ] then
+          throw "agentFamilies must be a non-empty list of agent family names"
+        else
+          builtins.all (fam:
+            if allSuccessorAgents ? ${fam} then true
+            else throw "Unknown agent family '${toString fam}' (expected subset of: ${builtins.concatStringsSep ", " (builtins.attrNames allSuccessorAgents)})"
+          ) agentFamilies;
+      excludes = fileExcludesFor fileArm;
+      selectedAgents = builtins.listToAttrs (map (fam: {
+        name = fam;
+        value = allSuccessorAgents.${fam};
+      }) agentFamilies);
+      mkTaskComputers = taskName: entry:
         let
-          snapId = if builtins.isAttrs entry then entry.snapshot else entry;
-          followup =
-            if builtins.isAttrs entry && entry ? followup then
-              entry.followup
-            else
-              {
-                history_id = histName;
-                spec_version = spec.version;
-              };
+          _valid = validateTaskEntry taskName entry;
           base = {
+            inherits = snapshotExcluding entry.snapshot "." excludes;
+            inherit conversation;
             inkling = 0;
             minutes = null;
             processors = 2;
             memory = 4;
             work = {
               "spec.json" = specJson;
-              "followup.json" = builtins.toJSON followup;
+              "followup.json" = entry.taskJson;
             };
           };
-          fileArms = {
-            all_files = snapshotExcluding snapId "." [ "spec.json" "followup.json" ];
-            no_notes = snapshotExcluding snapId "." [ "spec.json" "followup.json" "notes.md" "report.md" "assumptions.md" ];
-            code_only = snapshotExcluding snapId "." [ "spec.json" "followup.json" "results" "notes.md" "report.md" "assumptions.md" ];
-          };
-        in factorial base {
-          inherits = fileArms;
-          conversation = {
-            read = true;
-            unseen = false;
-          };
-          agents = successorAgents;
-        };
-    in builtins.seq _check {
-      computers = builtins.mapAttrs mkSweep histMap;
-    };
+        in builtins.seq _valid (builtins.mapAttrs (_famName: agentsAttr:
+          computer (base // { agents = agentsAttr; })
+        ) selectedAgents);
+    in builtins.seq _checkTasks (builtins.seq _checkConv (builtins.seq _checkAgents {
+      computers = builtins.mapAttrs mkTaskComputers rawTasks;
+    }));
+
+  # Default council budget: 2 agent families (claude, codex), all_files, conversation = false.
+  # With 16 histories x 2 tasks (32 entries), produces exactly 64 computers (32 per family).
+  makeExp1 = makeExp1With { };
 in {
-  inherit makeExp1;
+  inherit makeExp1 makeExp1With;
   computers =
-    if historySnapshots == null then
-      throw "Set historySnapshots to the accepted history snapshot IDs (from lab snapshot ...) before running exp1"
+    if historyTasks == null then
+      throw "Set historyTasks to an attrset of { snapshot, taskJson } entries (16 histories x 2 tasks: valid & invalidating) before running exp1"
     else
-      (makeExp1 historySnapshots).computers;
+      (makeExp1 historyTasks).computers;
 }

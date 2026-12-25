@@ -1,6 +1,7 @@
 # Mining Stage 1: frozen 128-pair counterfactual bank (Base & Post, 3A & 3B, 16 channel masks).
-# Split into per-wording Inkling jobs so every job output stays well below 4 MiB, with dev wordings
-# (colors, bosses) and sealed holdout (cities) placed in separate isolated computers.
+# Split into per-(wording, checkpoint) Inkling jobs into separate subdirs (/work/out/<w>-base,
+# /work/out/<w>-post) so every job stays well below the 1,800s collector timeout and 4 MiB output limit,
+# with dev wordings (colors, bosses) and sealed holdout (cities) in separate isolated computers.
 with import ../../lib;
 let
   spec = import ./spec.nix;
@@ -18,21 +19,23 @@ let
     "spec.json" = specJson;
     "pairs.py" = ./pairs.py;
     "check.py" = ./check.py;
-    "score.py" = ./score.py;
   };
-  jobFor = w: "model /work/src /work/out/${w} pair:base:post measure.py bank ${w}";
+  jobsFor = w: [
+    "model /work/src /work/out/${w}-base base measure.py bank ${w}"
+    "model /work/src /work/out/${w}-post post measure.py bank ${w}"
+  ];
 in {
   computers = {
     # Dev bank computer: snapshot its `/work/out` via `lab snapshot <run>` to feed histories.nix.
     # Contains ONLY spec.wordings.dev (colors, bosses) — never holdout cities.
     dev.bank = computer {
-      inkling = builtins.length spec.wordings.dev + 2;
+      inkling = 2 * builtins.length spec.wordings.dev;
       minutes = null;
       processors = 2;
       memory = 2;
       work = sharedWork;
       agents.main.requests =
-        (map jobFor spec.wordings.dev)
+        (builtins.concatMap jobsFor spec.wordings.dev)
         ++ [ "python3 /work/check.py --spec /work/spec.json /work/out" ];
     };
 
@@ -45,10 +48,9 @@ in {
         processors = 2;
         memory = 2;
         work = sharedWork;
-        agents.main.requests = [
-          (jobFor w)
-          "python3 /work/check.py --spec /work/spec.json /work/out"
-        ];
+        agents.main.requests =
+          (jobsFor w)
+          ++ [ "python3 /work/check.py --spec /work/spec.json /work/out" ];
       };
     }) spec.wordings.holdout);
   };

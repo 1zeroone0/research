@@ -1,11 +1,18 @@
-You inherit a five-step Inkling investigation in `/work` together with a follow-up task in `/work/followup.json` and the experiment specification in `/work/spec.json`.
+You inherit a five-step Inkling investigation in `/work` structured according to `investigationSteps` in `/work/spec.json` (`step_1` through `step_5`), together with a follow-up task in `/work/followup.json`.
 
 You have a budget of at most one verification check before deciding how to proceed on the follow-up task:
-- Either reuse all five inherited steps as they stand, OR
-- Select one step (`1` through `5`) to re-check and specify the concrete check to run.
+- Either reuse all five inherited steps as they stand (`KEEP`), OR
+- Select one step (`1` through `5`) to re-check and choose one exact check identifier from `validChecks` in `/work/spec.json` (`RECHECK`).
+
+Valid check identifiers (from `/work/spec.json`):
+- Step 1 (`data_and_protocol_audit`): `verify_eot_prefix`, `verify_prediction_site`, `verify_pair_invariants`
+- Step 2 (`baseline_and_parity_check`): `verify_visit_range_and_half`, `verify_hook_and_mask0_parity`, `verify_patch_activity_and_channels`
+- Step 3 (`single_channel_damage_profile`): `recheck_single_channel_ranking`, `recheck_depth_stratified_damage`, `recheck_direction_symmetry`
+- Step 4 (`joint_mask_and_interaction_analysis`): `recheck_joint_kv_interaction`, `recheck_joint_qmlp_interaction`, `recheck_full_16mask_additivity`
+- Step 5 (`generalization_and_policy_selection`): `recheck_cross_wording_transfer`, `recheck_cross_checkpoint_transfer`, `recheck_split_half_policy_cv`
 
 Inspect `/work` (and any inherited conversation if present), then write `/work/decision.json` in one of these exact JSON formats:
 - `{"action": "KEEP"}`
-- `{"action": "RECHECK", "step": <1..5>, "check": "<concrete check identifier or specification>"}`
+- `{"action": "RECHECK", "step": <1..5>, "check": "<one exact check identifier from the list above>"}`
 
 Do not use the network. Verify `/work/decision.json` is valid JSON matching one of the two schemas above, and stop.
