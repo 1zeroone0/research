@@ -1,38 +1,16 @@
 # Research
 
-I study how learned computation organizes computation itself.
+Studies of how learned systems accumulate the benefits of prior computation without irreversible dependence on assumed correctness.
 
-A judgment from one computation can persist as context, data, code, an environment, or weights. The question is when prior judgment becomes a reusable primitive for later work, and how to keep it observable and revisable when its assumptions change.
+Prior computation persists in weights, conversations, files, code, and environments. What makes it cheap to reuse often leaves it harder to inspect or revise.
 
-This repository spans two settings:
+Coding agents operate isolated virtual computers to investigate Thinking Machines Lab's Inkling 2 Mini (`Base` for inspection, intervention, and training; `Post` as reference). Each computer persists `/work` and conversations, so later runs can `fork`, `snapshot`, or exclude paths (`stateExcluding`) across `factorial` sweeps comparing outcome, cost, and revisability from a shared state.
 
-- Frontier models acting over persisted state and tools inside virtual computers, alone or in parallel.
-- Inkling 2 Mini from Thinking Machines Lab. Base is the open pretrained checkpoint used for inspection, intervention, and training in these environments. Post is the released post-trained checkpoint used as a reference.
-
-Experiments fork from a common state, vary declared fields, and compare outcome, cost, and revisability.
-
-## Where to Look
-
-| Path | What to inspect |
-|---|---|
-| `experiments/` | Nix plans, predictions, sanitized results, and `check.py` / `score.py` per experiment. |
-| `lib/` | Pure-value experiment definitions in `default.nix` and instrumented Inkling runners in `inkling/`. |
-| `system/` | Host configs, split Cargo workspace in `crates/` (`rules`, `primitives`, `engine`, `host`, `guest`, `collector`), Verus proofs in `crates/rules/`, and adversarial tests in `tests/`. |
-
-## Stack
-
-Two physical machines act as one. A Linux host runs disposable virtual computers; a Mac runs Inkling jobs and controls the Linux host one way.
-
-- **Nix and NixOS:** pure experiment values, causal dependencies, and reproducible builds
-- **KVM and Cloud Hypervisor:** one VM and kernel per computer
-- **Btrfs:** copy-on-write forks and snapshots
-- **Rust and Verus:** `lab-host`, `lab-guest`, and `lab-collect` binaries, formal proofs in `crates/rules/`, and deterministic simulation in `crates/engine/`
-- **eBPF:** compiled CO-RE kernel tracing (`trace.bpf.c` and `libbpf`)
-- **MLX and Python:** Apple Silicon Inkling runs
+Across runs, those sweeps measure how persisted files, code, and conversations change what later agents do. Inside Inkling, those runs measure how intermediate representations change what the model computes. Both inform training `Base` in these environments.
 
 ## Reading an Experiment
 
-Computers are Nix values defined in [lib/default.nix](lib/default.nix). Fork a state, vary one field, and compare across samples:
+Computers are Nix values defined in [lib/default.nix](lib/default.nix). Fork a state, vary declared fields, and compare across samples:
 
 ```nix
 with import ../../lib;
@@ -48,6 +26,25 @@ in {
 }
 ```
 
+## Stack
+
+Two physical machines act as one system: a Linux host runs confined coding agents and isolated virtual computers, while a Mac serves Inkling jobs and controls the Linux host one way.
+
+- **Nix and NixOS:** pure experiment values, causal dependencies, and reproducible builds
+- **KVM and Cloud Hypervisor:** one VM and kernel per computer
+- **Btrfs:** copy-on-write forks and snapshots
+- **Rust and Verus:** `lab-host`, `lab-guest`, and `lab-collect` binaries, formal proofs in `crates/rules/`, and deterministic simulation in `crates/engine/`
+- **eBPF:** compiled CO-RE kernel tracing (`trace.bpf.c` and `libbpf`)
+- **MLX and Python:** Apple Silicon Inkling runs
+
+## Where to Look
+
+| Path | What to inspect |
+|---|---|
+| `experiments/` | Nix plans, predictions, sanitized results, and `check.py` / `score.py` per experiment. |
+| `lib/` | Pure-value experiment definitions in `default.nix` and instrumented Inkling runners in `inkling/`. |
+| `system/` | Host configs, Cargo workspace in `crates/` (`rules`, `primitives`, `engine`, `host`, `guest`, `collector`), Verus proofs in `crates/rules/`, and adversarial tests in `tests/`. |
+
 ## Running Checks
 
 Runs on any machine with Rust and Verus:
@@ -59,7 +56,7 @@ cargo test --release -p lab-engine --test mutants
 cargo clean -p rules && cargo verus verify -p rules
 ```
 
-The tests that kill `lab-host` or the collector in the middle of their work, and the mutants these catch, run on a Mac only.
+Crash-recovery tests for `lab-host` and `lab-collect`, along with the mutants they catch, run on macOS only.
 
 Requires the Mac and Linux KVM lab:
 
