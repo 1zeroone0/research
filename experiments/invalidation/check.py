@@ -142,7 +142,7 @@ def verify_shard(shard_path: Path, spec: dict) -> tuple[list[tuple[str, str]], d
 
     gates = spec["gates"]
     tol = float(gates["parityTol"])
-    cross_tol = float(gates.get("crossBatchTol", 1e-4))
+    cross_tol = float(gates.get("crossBatchTol", 2e-3))
     max_bytes = int(gates["maxShardBytes"])
     max_seq = int(gates["maxSeqLen"])
     eot = int(spec["eotTokenId"])
@@ -422,7 +422,7 @@ def verify_shard(shard_path: Path, spec: dict) -> tuple[list[tuple[str, str]], d
                 f"{cname}: same-batch 0..47 probe disagrees with cached mask-15 by {p3_same_diff:.3e} > {tol:.1e}",
             )
 
-        # 5. Cross-batch (B=2 probe vs full-batch row 0) consistency at looser crossBatchTol (1e-4).
+        # 5. Cross-batch (B=2 probe vs full-batch row 0) consistency at looser crossBatchTol.
         cb_p1 = float(np.max(np.abs(probe_nat_p1 - pass_lp[0, :, 0, :])))
         cb_p2 = float(np.max(np.abs(probe_nat_p2 - pass_lp[0, :, 1, :])))
         cb_p3 = float(np.max(np.abs(probe_nat_p3 - pass_lp[0, :, 2, :])))
@@ -897,7 +897,7 @@ def selftest() -> dict:
         assert ind_ok, f"independent valid shards rejected: {ind_rep}"
         results["independent_valid_ok"] = True
 
-        # 4. Realistic batch-size FP rounding noise (2.5e-5 > parityTol=1e-5, < crossBatchTol=1e-4) MUST PASS
+        # 4. Realistic batch-size FP rounding noise (0.4 * crossBatchTol > parityTol, < crossBatchTol) MUST PASS
         noise_dir = root / "batch_noise_ok"
         noise_shards = measure_mod.run_synthetic_shards(
             noise_dir, spec, wordings=[spec["wordings"]["dev"][0]], count=pilot_n,

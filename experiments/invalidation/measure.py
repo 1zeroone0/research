@@ -836,7 +836,8 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
         # Synthetic batch-rounding-noise injection (used solely by check.py --selftest)
         bug_mode = getattr(backend, "bug_mode", None)
         if bug_mode in ("batch_rounding_noise", "cross_batch_excess"):
-            delta = np.float32(2.5e-5 if bug_mode == "batch_rounding_noise" else 2.5e-4)
+            cross_tol = float(spec["gates"]["crossBatchTol"])
+            delta = np.float32(0.4 * cross_tol if bug_mode == "batch_rounding_noise" else 2.5 * cross_tol)
             rec["pass_lp"] = rec["pass_lp"] + delta
             rec["self_patch_lp"] = rec["self_patch_lp"] + delta
             rec["arm_lp"] = rec["arm_lp"] + delta
