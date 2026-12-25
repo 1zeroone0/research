@@ -11,8 +11,10 @@
 //! - Launches computers side by side, one thread each, which only report back; the engine, its WAL
 //!   and every decision stay on one thread.
 //! - Never destroys healthy Linux VMs when Mac `.epoch-mac` bumps (fencing happens at `job-put`).
-//! - Always cleans up auxiliary systemd units on `start_run` failure and terminal settlement.
-//! - Charges real conservative measured/reserved cost on completion & failure.
+//! - Stops the computer and its auxiliary units on a failed launch and before an outcome is recorded.
+//!   Auxiliary units that won't stop while the computer itself is off are only logged, and stay on.
+//! - Charges real conservative measured/reserved cost on completion & failure. A run that was discarded
+//!   or is gone is charged 0: nothing is left to measure.
 //!
 //! Names: a `computer_id` is the hash of a definition and is what a plan lists; a `run_name`
 //! (`r0001`) is the one place on this machine where that computer was made. State is looked up by the
@@ -288,7 +290,7 @@ fn detect_rate_limited_pools(
 }
 
 /// Computes conservative measured/reserved cost in micro-dollars so `budget_spent` accurately
-/// reflects executed requests, guest Inkling jobs, and VM usage (never hardcoded `0`).
+/// reflects executed requests, guest Inkling jobs, and VM usage.
 pub fn estimate_attempt_cost_micros(
     state_root: &Path,
     run_name: &str,
@@ -500,6 +502,8 @@ fn stop_until_off(run_name: &str) {
 }
 
 impl SystemdHost {
+    /// `state_root` moves only what this file reads and writes itself. Computers are always made and
+    /// started under the folders in `roots.rs`, so on Linux a test must not launch through this.
     pub fn for_plan(
         plan: PlanIndex,
         state_root: impl Into<PathBuf>,
@@ -794,7 +798,7 @@ impl PlanRun {
         let cfg = EngineConfig {
             capacity,
             budget_cap,
-            max_retries: 1,
+            max_retries: 1, // of a failed launch only: see EngineConfig
             stall_timeout_ms: u64::MAX / 4, // never: research work has no time limit
             disk_floor_bytes,
             disk_resume_bytes,

@@ -1839,7 +1839,8 @@ struct SandboxedPythonRun {
     /// importing MLX, reading weights and computing. None of the collector's own work is in it
     /// (fetching the job, checking weights, unpacking the input, packing the output, replying).
     python_ms: u64,
-    /// CPU, GPU and memory use of the same process (`parse_rusage_cost`).
+    /// CPU, GPU and memory use of the same process (`parse_rusage_cost`). GPU time is sampled every 2 s,
+    /// so what comes after the last sample is missing: up to 2 s, or all of a shorter job.
     cost: Value,
 }
 

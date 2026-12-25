@@ -1495,6 +1495,8 @@ impl MetricsSink for VecMetricsSink {
 pub struct EngineConfig {
     pub capacity: PoolCounts,
     pub budget_cap: u64,
+    /// For attempts that failed without doing any work: a failed launch, or a computer found gone after
+    /// a restart. What an agent did is never tried again.
     pub max_retries: u32,
     pub stall_timeout_ms: u64,
     pub disk_floor_bytes: u64,

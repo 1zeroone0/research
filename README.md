@@ -59,6 +59,8 @@ cargo test --release -p lab-engine --test mutants
 cargo clean -p rules && cargo verus verify -p rules
 ```
 
+The tests that kill `lab-host` in the middle of a plan, and their mutants, run on a Mac only.
+
 Requires the Mac and Linux KVM lab:
 
 ```sh

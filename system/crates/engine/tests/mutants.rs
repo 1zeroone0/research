@@ -1708,6 +1708,7 @@ fn run_suite(mutants: &[Mutant], check_verus: bool) -> Vec<Outcome> {
             fs::read_to_string(workspace_root.join(m.file))
                 .unwrap_or_else(|e| panic!("failed to read {}: {e}", m.file))
         });
+        assert!(!m.expected_reason.is_empty(), "{}: any reason contains an empty one", m.id);
         let count = src.matches(m.real).count();
         assert_eq!(
             count, 1,
@@ -1892,6 +1893,10 @@ fn all_mutants_killed() {
     .concat();
     let testable = |m: &&Mutant| cfg!(target_os = "macos") || !m.test_filter.contains("::machine_tests::");
     let mutants: Vec<Mutant> = every.iter().filter(chosen).filter(testable).copied().collect();
+    let left_out = every.iter().filter(chosen).count() - mutants.len();
+    if left_out > 0 {
+        println!("{left_out} mutants left out: their tests run whole plans, which only a Mac can");
+    }
     assert!(!mutants.is_empty(), "LAB_MUTANTS_ONLY={only} names no mutant");
     let ids: BTreeSet<&str> = mutants.iter().map(|m| m.id).collect();
     assert_eq!(ids.len(), mutants.len(), "two mutants share an id");
