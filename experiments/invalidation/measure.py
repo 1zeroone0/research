@@ -29,6 +29,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 import numpy as np
 
 os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "4")
@@ -180,6 +181,10 @@ class MlxInklingBackend:
             return self.m.held[i]
 
         self.m.packed = keep
+        # Override inkrun.py's 1 GiB cache cap so MLX recycles m2/m3 (1.78 GB) and batched
+        # unembed_f32 (1.84 GB) buffers without kernel VM munmap/mmap thrashing; clear_cache()
+        # still releases cached buffers between batches.
+        mx.set_cache_limit(2 << 30)
         self.max_tokens = int(self.m.chunk)
         self.prov = dict(
             name=ckpt_name,
@@ -199,6 +204,9 @@ class MlxInklingBackend:
             m_layer = None if msgs is None else msgs[:, i - 6]
             h, blocks = self.m.layer(i, h, blocks, m_layer, {}, None, v)
             mx.eval(h)
+            # binkle.Batched.moe caches per-layer outputs in self.m.last for self.plan edits;
+            # measure.py never sets self.m.plan, so clearing drops up to ~890 MB of dead tensors.
+            self.m.last.clear()
         return h, blocks
 
     def _messages(self, a, b):
@@ -221,25 +229,96 @@ class MlxInklingBackend:
         emb_in = self.m.embed(np.concatenate([np.asarray(q, dtype=np.int32) for q in seqs]))
         h5, bl = self._run_layers(range(6), 0, emb_in, [], None)
         (emb,) = bl
+        del emb_in
 
         h11, _ = self._run_layers(range(6, 12), 6, h5, [emb], None)
         h17, _ = self._run_layers(range(12, 18), 12, h11, [emb, h5], None)
         fin_p1 = self._coda(emb, h5, h11, h17)
         m2 = self._messages(h11, h17)
+        del h11
 
         h23, _ = self._run_layers(range(6, 12), 18, h5, [emb], m2)
         h29, _ = self._run_layers(range(12, 18), 24, h23, [emb, h5], m2)
+        del m2
         fin_p2 = self._coda(emb, h5, h23, h29)
         m3 = self._messages(h23, h29)
+        del h23
 
         h35_nat, _ = self._run_layers(range(6, 12), 30, h5, [emb], m3)
         h41_nat, _ = self._run_layers(range(12, 18), 36, h35_nat, [emb, h5], m3)
         fin_p3 = self._coda(emb, h5, h35_nat, h41_nat)
+        del h41_nat
 
         return dict(
             B=B, T=T, emb=emb, h5=h5, h17=h17, h29=h29,
             m3=m3, h35_nat=h35_nat, fin_p1=fin_p1, fin_p2=fin_p2, fin_p3=fin_p3,
         )
+
+    def make_partner_index(self, B: int):
+        assert B % 2 == 0, f"paired batch size B={B} must be even"
+        return self.mx.array(np.array([r ^ 1 for r in range(B)], dtype=np.int32))
+
+    def _patch_layer_messages(self, m3_own_bt, layer_offset: int, partner_idx, mask: int, self_patch: bool, bt: int):
+        """Assemble single-layer [B*T, 4, D] messages (~148 MB max) without 12-layer m3_other/m3_p buffers."""
+        mx = self.mx
+        own_l = m3_own_bt[:, :, layer_offset, :, :]
+        ch = [
+            (own_l[:, :, c, :] if self_patch else own_l[:, :, c, :][partner_idx])
+            if ((mask >> c) & 1)
+            else own_l[:, :, c, :]
+            for c in range(4)
+        ]
+        return mx.stack(ch, axis=2).reshape(bt, 4, self.D)
+
+    def run_pass3_half_masked(
+        self,
+        cache: dict,
+        half: str,
+        partner_idx,
+        mask: int,
+        self_patch: bool = False,
+        return_h35: bool = False,
+    ):
+        """Run Pass 3 half 3A or 3B patching one layer at a time without materializing 12-layer m3_other/m3_p.
+
+        Executes mask == 0 through the exact same _patch_layer_messages stack path (no shortcut) so
+        check.py's mask0 == untouched check genuinely exercises the masked execution path.
+        """
+        mx = self.mx
+        B, T = cache["B"], cache["T"]
+        bt = B * T
+        self.m.B = B
+        self.m.last = {}
+        emb, h5, m3_own = cache["emb"], cache["h5"], cache["m3"]
+        m3_own_bt = m3_own.reshape(B, T, 12, 4, self.D)
+
+        if half == "3A":
+            h, blocks = h5, [emb]
+            for j, i in enumerate(range(6, 12)):
+                m_layer = self._patch_layer_messages(m3_own_bt, i - 6, partner_idx, mask, self_patch, bt)
+                h, blocks = self.m.layer(i, h, blocks, m_layer, {}, None, 30 + j)
+                mx.eval(h)
+                self.m.last.clear()
+                del m_layer
+            h35 = h
+            h41, _ = self._run_layers(range(12, 18), 36, h35, [emb, h5], m3_own)
+            fin = self._coda(emb, h5, h35, h41)
+            return (fin, np.array(h35, dtype=np.float32)) if return_h35 else fin
+
+        if half == "3B":
+            h35 = cache["h35_nat"]
+            h, blocks = h35, [emb, h5]
+            for j, i in enumerate(range(12, 18)):
+                m_layer = self._patch_layer_messages(m3_own_bt, i - 6, partner_idx, mask, self_patch, bt)
+                h, blocks = self.m.layer(i, h, blocks, m_layer, {}, None, 36 + j)
+                mx.eval(h)
+                self.m.last.clear()
+                del m_layer
+            h41 = h
+            fin = self._coda(emb, h5, h35, h41)
+            return (fin, np.array(h35, dtype=np.float32)) if return_h35 else fin
+
+        raise ValueError(f"unknown half: {half!r}")
 
     def swap_partners(self, m3, B: int, T: int):
         mx = self.mx
@@ -309,6 +388,7 @@ class MlxInklingBackend:
                 try:
                     h, blocks = self.m.layer(i, h, blocks, m3_own[:, i - 6], {}, None, v)
                     mx.eval(h)
+                    self.m.last.clear()
                 finally:
                     del self.m.gate
             return h, blocks
@@ -341,6 +421,7 @@ class MlxInklingBackend:
                     m_layer = None if default_msgs is None else default_msgs[:, i - 6]
                 h, blocks = self.m.layer(i, h, blocks, m_layer, {}, None, v)
                 self.mx.eval(h)
+                self.m.last.clear()
             return h, blocks
 
         h11, _ = run_half_visit_gated(range(6, 12), 6, h5, [emb], None)
@@ -368,18 +449,74 @@ class MlxInklingBackend:
     def to_numpy(self, arr) -> np.ndarray:
         return np.array(arr, dtype=np.float32)
 
-    def score_q2(self, fin, q2_pos: np.ndarray, orig_ans: np.ndarray, flip_ans: np.ndarray, T: int):
+    def extract_q2_hidden(self, fin, q2_pos: np.ndarray, T: int):
+        """Slice ONLY the [B, D] Q2 prediction-site hidden states (~0.58 MB for B=64) and detach fin."""
         mx = self.mx
         B = len(q2_pos)
-        at = np.array([r * T + int(q2_pos[r]) for r in range(B)], dtype=np.int32)
-        lp = self.binkle.logp(self.m, fin[mx.array(at)])
-        top1_mx = mx.argmax(lp, axis=-1)
-        oa = mx.array(orig_ans.astype(np.int32))
-        fa = mx.array(flip_ans.astype(np.int32))
-        idx = mx.stack([oa, fa], axis=-1)
-        pair_lp_mx = mx.take_along_axis(lp, idx, axis=-1)
-        mx.eval(pair_lp_mx, top1_mx)
-        return np.array(pair_lp_mx, dtype=np.float32), np.array(top1_mx, dtype=np.int32)
+        at = mx.array(np.array([r * T + int(q2_pos[r]) for r in range(B)], dtype=np.int32))
+        y = fin[at]
+        mx.eval(y)
+        return y
+
+    def score_q2_hidden(
+        self,
+        hiddens: list,
+        orig_ans: np.ndarray,
+        flip_ans: np.ndarray,
+        chunk: int = 512,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Score K blocks of [B, D] Q2 hidden states with ONE unembed FP32 cast via unmodified binkle.logp."""
+        mx = self.mx
+        K = len(hiddens)
+        assert K >= 1
+        B = int(hiddens[0].shape[0])
+        assert len(orig_ans) == B and len(flip_ans) == B
+
+        y_all = hiddens[0] if K == 1 else mx.concatenate(hiddens, axis=0)
+        mx.eval(y_all)
+        n_total = K * B
+        oa_all = np.tile(np.asarray(orig_ans, dtype=np.int32), K)
+        fa_all = np.tile(np.asarray(flip_ans, dtype=np.int32), K)
+
+        # Cast unembed (200,058 x 2,304 -> 1.844 GB) to FP32 ONCE per batched call;
+        # binkle.logp()'s .astype(F32) is a zero-copy no-op when unembed is already F32.
+        u_f32 = self.m.unembed.astype(mx.float32)
+        mx.eval(u_f32)
+        u_proxy = SimpleNamespace(unembed=u_f32)
+
+        pair_chunks: list[np.ndarray] = []
+        top1_chunks: list[np.ndarray] = []
+        n_chunks = (n_total + chunk - 1) // chunk
+        for a in range(0, n_total, chunk):
+            b = min(a + chunk, n_total)
+            n_valid = b - a
+            y_c = y_all[a:b]
+            if n_chunks > 1 and n_valid < chunk:
+                # Pad tail chunk to `chunk` so every chunk dispatches the identical GEMM shape.
+                pad = chunk - n_valid
+                y_c = mx.concatenate([y_c, mx.zeros((pad, self.D), dtype=y_c.dtype)], axis=0)
+                lp = self.binkle.logp(u_proxy, y_c)[:n_valid]
+            else:
+                lp = self.binkle.logp(u_proxy, y_c)
+            top1_mx = mx.argmax(lp, axis=-1)
+            oa_mx = mx.array(oa_all[a:b])
+            fa_mx = mx.array(fa_all[a:b])
+            idx = mx.stack([oa_mx, fa_mx], axis=-1)
+            pair_lp_mx = mx.take_along_axis(lp, idx, axis=-1)
+            mx.eval(pair_lp_mx, top1_mx)
+            pair_chunks.append(np.array(pair_lp_mx, dtype=np.float32))
+            top1_chunks.append(np.array(top1_mx, dtype=np.int32))
+            del lp, top1_mx, pair_lp_mx
+
+        del u_proxy, u_f32, y_all
+        pair_lp = np.concatenate(pair_chunks, axis=0).reshape(K, B, 2)
+        top1 = np.concatenate(top1_chunks, axis=0).reshape(K, B)
+        return pair_lp, top1
+
+    def score_q2(self, fin, q2_pos: np.ndarray, orig_ans: np.ndarray, flip_ans: np.ndarray, T: int):
+        y = self.extract_q2_hidden(fin, q2_pos, T)
+        lps, top1s = self.score_q2_hidden([y], orig_ans, flip_ans)
+        return lps[0], top1s[0]
 
     def check_inkrun_parity(self, seq0: list[int]) -> float:
         mx = self.mx
@@ -562,9 +699,32 @@ class ToyLoopedBackend:
             m3=m3, h35_nat=h35_nat, fin_p1=fin_p1, fin_p2=fin_p2, fin_p3=fin_p3,
         )
 
+    def make_partner_index(self, B: int):
+        assert B % 2 == 0, f"paired batch size B={B} must be even"
+        return np.array([r ^ 1 for r in range(B)], dtype=np.int32)
+
     def swap_partners(self, m3, B: int, T: int):
-        partner = np.array([r ^ 1 for r in range(B)], dtype=np.int32)
+        partner = self.make_partner_index(B)
         return m3.reshape(B, T, 12, 4, self.D)[partner].reshape(B * T, 12, 4, self.D)
+
+    def run_pass3_half_masked(
+        self,
+        cache: dict,
+        half: str,
+        partner_idx,
+        mask: int,
+        self_patch: bool = False,
+        return_h35: bool = False,
+    ):
+        B, T = cache["B"], cache["T"]
+        v0, v1 = (30, 35) if half == "3A" else (36, 41)
+        m3_own = cache["m3"]
+        if self_patch:
+            m3_src = m3_own
+        else:
+            m3_src = m3_own.reshape(B, T, 12, 4, self.D)[partner_idx].reshape(B * T, 12, 4, self.D)
+        m3_p = self.patch_messages(m3_own, m3_src, v0, v1, mask, B, T)
+        return self.run_pass3_half(cache, half, m3_p, return_h35=return_h35)
 
     def patch_messages(self, m3_own, m3_src, visit_start: int, visit_end: int, mask: int, B: int, T: int):
         if self.bug_mode == "hidden_recompute":
@@ -640,22 +800,40 @@ class ToyLoopedBackend:
     def to_numpy(self, arr) -> np.ndarray:
         return np.asarray(arr, dtype=np.float32)
 
-    def score_q2(self, fin, q2_pos: np.ndarray, orig_ans: np.ndarray, flip_ans: np.ndarray, T: int):
+    def extract_q2_hidden(self, fin, q2_pos: np.ndarray, T: int) -> np.ndarray:
         B = len(q2_pos)
         offset = 1 if self.bug_mode == "wrong_pred_site_slice" else 0
         at = np.array([r * T + min(T - 1, int(q2_pos[r]) + offset) for r in range(B)], dtype=np.int32)
-        y = fin[at]
-        logits = self.base_gain * (y @ self.E.T)
+        return fin[at]
+
+    def score_q2_hidden(
+        self,
+        hiddens: list[np.ndarray],
+        orig_ans: np.ndarray,
+        flip_ans: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        K = len(hiddens)
+        assert K >= 1
+        B = int(hiddens[0].shape[0])
+        assert len(orig_ans) == B and len(flip_ans) == B
+        y_all = hiddens[0] if K == 1 else np.concatenate(hiddens, axis=0)
+        logits = self.base_gain * (y_all @ self.E.T)
         logits = 30.0 * np.tanh(logits / 30.0)
         m = logits.max(axis=-1, keepdims=True)
         lp = logits - (m + np.log(np.exp(logits - m).sum(axis=-1, keepdims=True)))
         top1_slots = np.argmax(lp, axis=-1)
-        top1 = self.slot_to_id[top1_slots].astype(np.int32)
-        pair_lp = np.zeros((B, 2), dtype=np.float32)
-        for r in range(B):
-            pair_lp[r, 0] = lp[r, self.id_to_slot[int(orig_ans[r])]]
-            pair_lp[r, 1] = lp[r, self.id_to_slot[int(flip_ans[r])]]
+        top1 = self.slot_to_id[top1_slots].astype(np.int32).reshape(K, B)
+        oa_slots = np.array([self.id_to_slot[int(x)] for x in orig_ans], dtype=np.int32)
+        fa_slots = np.array([self.id_to_slot[int(x)] for x in flip_ans], dtype=np.int32)
+        lp_kb = lp.reshape(K, B, self.n_slots)
+        rows = np.arange(B, dtype=np.int32)
+        pair_lp = np.stack([lp_kb[:, rows, oa_slots], lp_kb[:, rows, fa_slots]], axis=-1).astype(np.float32)
         return pair_lp, top1
+
+    def score_q2(self, fin, q2_pos: np.ndarray, orig_ans: np.ndarray, flip_ans: np.ndarray, T: int):
+        y = self.extract_q2_hidden(fin, q2_pos, T)
+        lps, top1s = self.score_q2_hidden([y], orig_ans, flip_ans)
+        return lps[0], top1s[0]
 
     def check_inkrun_parity(self, seq0: list[int]) -> float:
         return 0.0
@@ -722,39 +900,61 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
                 fa_b[r] = packed["flip_ans"][pi]
 
         cache = backend.prefix_through_pass3(seqs)
-        m3_own = cache["m3"]
-        m3_other = backend.swap_partners(m3_own, B, T)
+        # Drop states unused in the main loop and keep only tiny [B, D] Q2 hidden vectors (~0.58 MB each).
+        cache.pop("h17", None)
+        cache.pop("h29", None)
+        q2_hiddens = [
+            backend.extract_q2_hidden(cache.pop("fin_p1"), q2_b, T),
+            backend.extract_q2_hidden(cache.pop("fin_p2"), q2_b, T),
+            backend.extract_q2_hidden(cache.pop("fin_p3"), q2_b, T),
+        ]
+        partner_idx = backend.make_partner_index(B)
 
-        pass_lps = []
-        pass_t1s = []
-        for fin in (cache["fin_p1"], cache["fin_p2"], cache["fin_p3"]):
-            plp, pt1 = backend.score_q2(fin, q2_b, oa_b, fa_b, T)
-            pass_lps.append(plp)
-            pass_t1s.append(pt1)
-
+        half_slots: dict[str, tuple[int, list[int]]] = {}
         for hname, hcfg in halves.items():
             v0, v1 = int(hcfg["start"]), int(hcfg["end"])
+            want_v = (30, 35) if hname == "3A" else (36, 41)
+            assert (v0, v1) == want_v, f"unexpected visit range for {hname}: {(v0, v1)} != {want_v}"
+
+            fin_self = backend.run_pass3_half_masked(cache, hname, partner_idx, 15, self_patch=True)
+            self_slot = len(q2_hiddens)
+            q2_hiddens.append(backend.extract_q2_hidden(fin_self, q2_b, T))
+            del fin_self
+
+            mask_slots: list[int] = []
+            for mask in range(16):
+                fin_m = backend.run_pass3_half_masked(cache, hname, partner_idx, mask, self_patch=False)
+                mask_slots.append(len(q2_hiddens))
+                q2_hiddens.append(backend.extract_q2_hidden(fin_m, q2_b, T))
+                del fin_m
+            half_slots[hname] = (self_slot, mask_slots)
+
+        # Free m3 (1.78 GB) and intermediate activations before scoring all 37 * B Q2 rows in ONE call.
+        del cache, partner_idx
+        all_lp, all_top1 = backend.score_q2_hidden(q2_hiddens, oa_b, fa_b)
+        del q2_hiddens
+
+        for hname in halves:
             rec = out[hname]
             for p_idx in range(3):
+                plp = all_lp[p_idx]
+                pt1 = all_top1[p_idx]
                 for j, pi in enumerate(batch_idxs):
-                    rec["pass_lp"][pi, 0, p_idx] = pass_lps[p_idx][2 * j]
-                    rec["pass_lp"][pi, 1, p_idx] = pass_lps[p_idx][2 * j + 1]
-                    rec["pass_top1"][pi, 0, p_idx] = pass_t1s[p_idx][2 * j]
-                    rec["pass_top1"][pi, 1, p_idx] = pass_t1s[p_idx][2 * j + 1]
+                    rec["pass_lp"][pi, 0, p_idx] = plp[2 * j]
+                    rec["pass_lp"][pi, 1, p_idx] = plp[2 * j + 1]
+                    rec["pass_top1"][pi, 0, p_idx] = pt1[2 * j]
+                    rec["pass_top1"][pi, 1, p_idx] = pt1[2 * j + 1]
 
-            m3_self = backend.patch_messages(m3_own, m3_own, v0, v1, 15, B, T)
-            fin_self = backend.run_pass3_half(cache, hname, m3_self)
-            slp, st1 = backend.score_q2(fin_self, q2_b, oa_b, fa_b, T)
+            self_slot, mask_slots = half_slots[hname]
+            slp, st1 = all_lp[self_slot], all_top1[self_slot]
             for j, pi in enumerate(batch_idxs):
                 rec["self_patch_lp"][pi, 0] = slp[2 * j]
                 rec["self_patch_lp"][pi, 1] = slp[2 * j + 1]
                 rec["self_patch_top1"][pi, 0] = st1[2 * j]
                 rec["self_patch_top1"][pi, 1] = st1[2 * j + 1]
 
-            for mask in range(16):
-                m3_p = backend.patch_messages(m3_own, m3_other, v0, v1, mask, B, T)
-                fin_m = backend.run_pass3_half(cache, hname, m3_p)
-                mlp, mt1 = backend.score_q2(fin_m, q2_b, oa_b, fa_b, T)
+            for mask, m_slot in enumerate(mask_slots):
+                mlp, mt1 = all_lp[m_slot], all_top1[m_slot]
                 for j, pi in enumerate(batch_idxs):
                     rec["arm_lp"][pi, 0, mask] = mlp[2 * j]
                     rec["arm_lp"][pi, 1, mask] = mlp[2 * j + 1]
@@ -769,7 +969,7 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
     #   1. Untouched reference (probe_nat_p1/p2/p3_lp) + h17/h29/h35 digests
     #   2. Same-batch self-patch (probe_self_lp) and cached mask-15 (probe_cached_m15_lp + h35)
     #   3. From-scratch 0..47 mask-15 forward (probe_p1/p2/p3_lp + h17/h29/h35)
-    #   4. All 4 single-channel masks (1, 2, 4, 8): cached patch_messages vs independent controller-name probes
+    #   4. All 4 single-channel masks (1, 2, 4, 8): cached run_pass3_half_masked vs independent controller-name probes
     probe_seqs = [packed["orig_ids"][0, :L0].tolist(), packed["flip_ids"][0, :L0].tolist()]
     probe_q2 = np.array([packed["q2_pred_pos"][0], packed["q2_pred_pos"][0]], dtype=np.int32)
     probe_oa = np.array([packed["orig_ans"][0], packed["orig_ans"][0]], dtype=np.int32)
@@ -779,42 +979,66 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
     h17_nat = backend.to_numpy(nat0["h17"])
     h29_nat = backend.to_numpy(nat0["h29"])
     h35_nat = backend.to_numpy(nat0["h35_nat"])
-    nat0_p1_lp, _ = backend.score_q2(nat0["fin_p1"], probe_q2, probe_oa, probe_fa, L0)
-    nat0_p2_lp, _ = backend.score_q2(nat0["fin_p2"], probe_q2, probe_oa, probe_fa, L0)
-    nat0_p3_lp, _ = backend.score_q2(nat0["fin_p3"], probe_q2, probe_oa, probe_fa, L0)
     m3_0_other = backend.swap_partners(nat0["m3"], 2, L0)
+    probe_partner_idx = backend.make_partner_index(2)
+
+    probe_hiddens = [
+        backend.extract_q2_hidden(nat0["fin_p1"], probe_q2, L0),
+        backend.extract_q2_hidden(nat0["fin_p2"], probe_q2, L0),
+        backend.extract_q2_hidden(nat0["fin_p3"], probe_q2, L0),
+    ]
+    probe_slots: dict[str, dict] = {}
 
     for hname, hcfg in halves.items():
         v0, v1 = int(hcfg["start"]), int(hcfg["end"])
         rec = out[hname]
-        rec["probe_nat_p1_lp"] = nat0_p1_lp
-        rec["probe_nat_p2_lp"] = nat0_p2_lp
-        rec["probe_nat_p3_lp"] = nat0_p3_lp
 
-        m3_0_self = backend.patch_messages(nat0["m3"], nat0["m3"], v0, v1, 15, 2, L0)
-        fin_0_self = backend.run_pass3_half(nat0, hname, m3_0_self)
-        rec["probe_self_lp"], _ = backend.score_q2(fin_0_self, probe_q2, probe_oa, probe_fa, L0)
+        fin_0_self = backend.run_pass3_half_masked(nat0, hname, probe_partner_idx, 15, self_patch=True)
+        self_idx = len(probe_hiddens)
+        probe_hiddens.append(backend.extract_q2_hidden(fin_0_self, probe_q2, L0))
+        del fin_0_self
+
+        fin_0_cached, h35_cached = backend.run_pass3_half_masked(
+            nat0, hname, probe_partner_idx, 15, self_patch=False, return_h35=True
+        )
+        cached_m15_idx = len(probe_hiddens)
+        probe_hiddens.append(backend.extract_q2_hidden(fin_0_cached, probe_q2, L0))
+        del fin_0_cached
 
         m3_0_p = backend.patch_messages(nat0["m3"], m3_0_other, v0, v1, 15, 2, L0)
-        fin_0_cached, h35_cached = backend.run_pass3_half(nat0, hname, m3_0_p, return_h35=True)
-        rec["probe_cached_m15_lp"], _ = backend.score_q2(fin_0_cached, probe_q2, probe_oa, probe_fa, L0)
-
         fp1, fp2, fp3, h17_p, h29_p, h35_p = backend.run_full_probe(probe_seqs, v0, v1, m3_0_p)
-        rec["probe_p1_lp"], _ = backend.score_q2(fp1, probe_q2, probe_oa, probe_fa, L0)
-        rec["probe_p2_lp"], _ = backend.score_q2(fp2, probe_q2, probe_oa, probe_fa, L0)
-        rec["probe_p3_lp"], _ = backend.score_q2(fp3, probe_q2, probe_oa, probe_fa, L0)
+        del m3_0_p
+        p1_idx = len(probe_hiddens)
+        probe_hiddens.append(backend.extract_q2_hidden(fp1, probe_q2, L0))
+        p2_idx = len(probe_hiddens)
+        probe_hiddens.append(backend.extract_q2_hidden(fp2, probe_q2, L0))
+        p3_idx = len(probe_hiddens)
+        probe_hiddens.append(backend.extract_q2_hidden(fp3, probe_q2, L0))
+        del fp1, fp2, fp3
 
+        cached_single_idxs: list[int] = []
+        ctrl_single_idxs: list[int] = []
         for c_idx, ctrl_kind in enumerate(ctrl_order):
             mask = 1 << c_idx
-            m3_0_single = backend.patch_messages(nat0["m3"], m3_0_other, v0, v1, mask, 2, L0)
-            fin_s_cached = backend.run_pass3_half(nat0, hname, m3_0_single)
-            rec["probe_cached_single_lp"][c_idx], _ = backend.score_q2(
-                fin_s_cached, probe_q2, probe_oa, probe_fa, L0
-            )
+            fin_s_cached = backend.run_pass3_half_masked(nat0, hname, probe_partner_idx, mask, self_patch=False)
+            cached_single_idxs.append(len(probe_hiddens))
+            probe_hiddens.append(backend.extract_q2_hidden(fin_s_cached, probe_q2, L0))
+            del fin_s_cached
+
             fin_s_ctrl = backend.run_controller_channel_probe(nat0, hname, ctrl_kind, m3_0_other)
-            rec["probe_ctrl_single_lp"][c_idx], _ = backend.score_q2(
-                fin_s_ctrl, probe_q2, probe_oa, probe_fa, L0
-            )
+            ctrl_single_idxs.append(len(probe_hiddens))
+            probe_hiddens.append(backend.extract_q2_hidden(fin_s_ctrl, probe_q2, L0))
+            del fin_s_ctrl
+
+        probe_slots[hname] = dict(
+            self_idx=self_idx,
+            cached_m15_idx=cached_m15_idx,
+            p1_idx=p1_idx,
+            p2_idx=p2_idx,
+            p3_idx=p3_idx,
+            cached_single_idxs=cached_single_idxs,
+            ctrl_single_idxs=ctrl_single_idxs,
+        )
 
         rec["probe_meta"] = dict(
             untouched_p1_state_sha256=sha256_array(h17_nat),
@@ -832,6 +1056,25 @@ def measure_checkpoint(backend, pair_rows: list[dict], packed: dict[str, np.ndar
             controller_probe_order=ctrl_order,
             single_channel_masks=[1 << c for c in range(len(channels))],
         )
+
+    del nat0, m3_0_other, probe_partner_idx
+    probe_all_lp, _ = backend.score_q2_hidden(probe_hiddens, probe_oa, probe_fa)
+    del probe_hiddens
+
+    for hname in halves:
+        rec = out[hname]
+        ps = probe_slots[hname]
+        rec["probe_nat_p1_lp"] = probe_all_lp[0].copy()
+        rec["probe_nat_p2_lp"] = probe_all_lp[1].copy()
+        rec["probe_nat_p3_lp"] = probe_all_lp[2].copy()
+        rec["probe_self_lp"] = probe_all_lp[ps["self_idx"]].copy()
+        rec["probe_cached_m15_lp"] = probe_all_lp[ps["cached_m15_idx"]].copy()
+        rec["probe_p1_lp"] = probe_all_lp[ps["p1_idx"]].copy()
+        rec["probe_p2_lp"] = probe_all_lp[ps["p2_idx"]].copy()
+        rec["probe_p3_lp"] = probe_all_lp[ps["p3_idx"]].copy()
+        for c_idx in range(len(ctrl_order)):
+            rec["probe_cached_single_lp"][c_idx] = probe_all_lp[ps["cached_single_idxs"][c_idx]]
+            rec["probe_ctrl_single_lp"][c_idx] = probe_all_lp[ps["ctrl_single_idxs"][c_idx]]
 
         # Synthetic batch-rounding-noise injection (used solely by check.py --selftest)
         bug_mode = getattr(backend, "bug_mode", None)
