@@ -1891,11 +1891,14 @@ fn all_mutants_killed() {
         RUNNER_MUTANTS,
     ]
     .concat();
-    let testable = |m: &&Mutant| cfg!(target_os = "macos") || !m.test_filter.contains("::machine_tests::");
+    let on_a_mac_only = |m: &&Mutant| {
+        ["::machine_tests::", "::crash_tests::"].iter().any(|t| m.test_filter.contains(t))
+    };
+    let testable = |m: &&Mutant| cfg!(target_os = "macos") || !on_a_mac_only(m);
     let mutants: Vec<Mutant> = every.iter().filter(chosen).filter(testable).copied().collect();
     let left_out = every.iter().filter(chosen).count() - mutants.len();
     if left_out > 0 {
-        println!("{left_out} mutants left out: their tests run whole plans, which only a Mac can");
+        println!("{left_out} mutants left out: their tests run on a Mac only");
     }
     assert!(!mutants.is_empty(), "LAB_MUTANTS_ONLY={only} names no mutant");
     let ids: BTreeSet<&str> = mutants.iter().map(|m| m.id).collect();

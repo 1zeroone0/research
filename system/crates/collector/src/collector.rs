@@ -2472,7 +2472,9 @@ pub fn run_collector_loop(config_path: &str, once: bool) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
+// The collector works on a Mac only. Elsewhere it is built for the VM checks, and some of those plant
+// bugs in it which these tests would find before the VM could.
+#[cfg(all(test, target_os = "macos"))]
 #[path = "crash_tests.rs"]
 mod crash_tests;
 

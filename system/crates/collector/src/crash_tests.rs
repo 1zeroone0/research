@@ -106,7 +106,6 @@ impl Bench {
         Some(read_frame_bounded(put, MAX_JOB_RESULT_BYTES).unwrap())
     }
 
-    #[cfg(target_os = "macos")]
     fn runs(&self) -> usize {
         fs::read_to_string(self.dir.join("runs")).map_or(0, |s| s.lines().count())
     }
@@ -196,7 +195,6 @@ fn an_epoch_older_than_the_last_is_refused() {
 }
 
 /// Making the saved reply impossible to write is what shows the order: it must be on disk first.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_reply_that_was_not_saved_is_not_recorded_as_given() {
     let bench = Bench::new("unsaved");
@@ -213,7 +211,6 @@ fn a_reply_that_was_not_saved_is_not_recorded_as_given() {
 }
 
 /// Runs one job, then starts a new collector from every state its disk went through on the way.
-#[cfg(target_os = "macos")]
 #[test]
 fn a_job_runs_once_wherever_the_collector_dies() {
     let bench = Bench::new("every-step");
