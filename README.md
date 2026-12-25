@@ -39,6 +39,19 @@ Two physical machines act as one system: a Linux host runs confined coding agent
 - **eBPF:** compiled CO-RE kernel tracing (`trace.bpf.c` and `libbpf`)
 - **MLX and Python:** Apple Silicon Inkling runs
 
+## Measured
+
+Host telemetry on an AMD x86_64 KVM machine (24 threads, 60 GiB RAM, Btrfs) and an Apple M4 Pro (64 GiB unified memory, APFS), reproducible via `system/hosts/mac/bench.py`:
+
+| Subsystem | Measured | Scope |
+|---|---|---|
+| **VM boot & fan-out** | `0.60 s` boot-to-exec; `4.7 s` (8 VMs) / `8.6 s` (16 VMs) to first ask | Cloud Hypervisor + `lab-guest` PID 1 |
+| **State branching** | `14.2 ms` CoW clone (`19.5 GB` checkpoint); `55 ms` Btrfs evidence seal | APFS `cp -c` / Btrfs `reflink` (`1,638` runs, med `37 KB`) |
+| **Kernel tracing** | `0` drops / `0` read errors on 10k-exec bursts (`260k` events, `0.22–0.36 s` drain) | Compiled CO-RE eBPF (`trace.bpf.c`) |
+| **Inkling 2 Mini (26B MoE)** | `92–96%` GPU util at `11.6–13.7 GB` RAM; `62 ms` collector overhead; `5.4 s/step` LoRA backprop (`21.8 GB`) | MLX on M4 Pro (`0.0` bit-exact patch parity) |
+| **Memory confinement** | `701 MB` med VM RAM (`303 MB` shell VMs); `55 MB` med agent CLI RAM; `0` swap / `0` OOMs | `36 GiB` VM / `12 GiB` agent cgroups (`MemorySwapMax=0`) |
+| **Verification** | `73` Verus proofs; `10k`-seed DST (`1.9 s`); `96` killed mutants; `19` live breakout/eBPF canaries | `crates/rules`, `crates/engine`, `tests/` |
+
 ## Where to Look
 
 | Path | What to inspect |
