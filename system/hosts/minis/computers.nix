@@ -169,7 +169,7 @@ in {
   };
   systemd.slices.make.sliceConfig = { MemoryMax = "6144M"; CPUWeight = 50; };
   systemd.slices.agents.sliceConfig = { MemoryMax = "12G"; };
-  systemd.slices.lab.sliceConfig = { MemoryMax = "40G"; CPUWeight = 50; };
+  systemd.slices.lab.sliceConfig = { MemoryMax = "36G"; CPUWeight = 50; };
   environment.systemPackages = [ labCliWrapper labHostPkg pkgs.iproute2 pkgs.procps pkgs.gnutar pkgs.zstd pkgs.findutils pkgs.gnugrep ];
   # What the Mac may do here without a password: carry out a checked plan, look, stop, copy, and answer Inkling jobs.
   # Signing in, or making and asking a computer outside a plan, takes yours.

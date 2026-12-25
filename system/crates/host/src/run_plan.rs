@@ -639,7 +639,7 @@ impl PlanRun {
         let plans_dir = state_root.join("plans");
         fs::create_dir_all(&plans_dir)?;
 
-        let lab_slice_max_mb = computer::slice_memory_max_mb("lab.slice").unwrap_or(40 * 1024);
+        let lab_slice_max_mb = computer::slice_memory_max_mb("lab.slice").unwrap_or(36 * 1024);
         let agents_slice_max_mb =
             computer::slice_memory_max_mb("agents.slice").unwrap_or(12 * 1024);
         let mut capacity = plan_capacity(&plan, lab_slice_max_mb, agents_slice_max_mb);

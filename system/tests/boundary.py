@@ -135,7 +135,7 @@ with subtest("an agent ends with its computer, and what the computer used is wri
     lab("stop", k); assert state(k)["used"] == used, "stopped twice, counted twice"; lab("start", k); lab("stop", k); assert state(k)["used"]["cpu_seconds"] > used["cpu_seconds"]
 with subtest("memory is never promised twice"):
     box.succeed("systemctl set-property --runtime lab.slice MemoryMax=8G"); on = [r for r in (c["run"] for c in json.loads(lab("status")) if c["active"])]; assert sorted(on) == [a, b, c], on
-    n = create(sample=5); assert lab("start", n) == "no room" and not state(n)["active"]; lab("stop", c); assert lab("start", n) == "on"; lab("stop", n); lab("start", c); box.succeed("systemctl set-property --runtime lab.slice MemoryMax=40G")
+    n = create(sample=5); assert lab("start", n) == "no room" and not state(n)["active"]; lab("stop", c); assert lab("start", n) == "on"; lab("stop", n); lab("start", c); box.succeed("systemctl set-property --runtime lab.slice MemoryMax=36G")
 with subtest("the next computer inherits the state, or one folder of it, and the conversations only if that is declared"):
     def parent(r): return json.loads(box.succeed(f"cat /srv/lab/runs/{r}/manifest.json"))["id"]
     sentinel = "SECRET_SENTINEL_9f3c2a1b_STRICT_FRESH_TEST_ONLY"
