@@ -165,6 +165,9 @@ fn a_saved_input_that_changed_is_not_sent() {
         read_frame_bounded_exact(File::open(bench.saved_input()).unwrap(), MAX_JOB_PAYLOAD_BYTES)
             .unwrap();
     assert_eq!((saved_h["args"].clone(), saved_b), (req_h["args"].clone(), req_b));
+    let results = fs::read_dir(bench.dir.join("state/results")).unwrap();
+    let results: Vec<_> = results.map(|f| f.unwrap().path()).collect();
+    assert_eq!(results, [bench.saved_reply()], "experiments read every file here as a reply");
     fs::remove_file(bench.dir.join("put")).unwrap();
     let mut tampered = fs::read(bench.saved_input()).unwrap();
     let last = tampered.len() - 1;

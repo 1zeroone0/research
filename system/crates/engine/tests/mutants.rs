@@ -924,6 +924,16 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
         wrong: r#"        let _ = kill_leftover_job;"#,
         ..PLAIN
     },
+    Mutant {
+        id: "C12",
+        desc: "saved inputs are kept among the replies",
+        file: COLLECTOR,
+        test_filter: "collector::crash_tests::a_saved_input",
+        expected_reason: "experiments read every file here as a reply",
+        real: r#"    state.join("inputs").join("#,
+        wrong: r#"    state.join("results").join("#,
+        ..PLAIN
+    },
 ];
 
 const RUN_PLAN: &str = "crates/host/src/run_plan.rs";

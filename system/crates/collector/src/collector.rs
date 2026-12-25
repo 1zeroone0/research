@@ -1335,9 +1335,10 @@ pub fn stream_remote_frame(
 // Replay Digest Verification
 // ============================================================================
 
-/// Path where the raw framed Inkling job input (`<head>\n<body>`) is persisted alongside its result.
+/// Path where the raw framed Inkling job input (`<head>\n<body>`) is persisted. Not in `results/`:
+/// experiments read every `results/{run}-*` as a reply.
 pub fn saved_input_path(state: &Path, run: &str, id: &str) -> PathBuf {
-    state.join("results").join(format!("{run}-{id}.input"))
+    state.join("inputs").join(format!("{run}-{id}.input"))
 }
 
 /// Verifies a persisted `.input` frame matches `expected_hash` (`job_content_hash(&head, &body)`).
@@ -1972,6 +1973,7 @@ pub struct InklingCollector {
 impl InklingCollector {
     pub fn new(config: CollectorConfig) -> io::Result<Self> {
         fs::create_dir_all(config.state.join("results"))?;
+        fs::create_dir_all(config.state.join("inputs"))?;
         let slot = acquire_slot_lock(&config.state.join("slot"))?;
         kill_leftover_job(&config.state.canonicalize()?)?;
         Ok(Self {

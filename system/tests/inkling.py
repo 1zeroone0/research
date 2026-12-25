@@ -253,7 +253,7 @@ if len(sys.argv) == 1: # the test
         assert put_head["exit"] == 3 and put_head["kind"] == "turn"
         invoke_ev = json.loads(open(f"{state_loop}/jobs.jsonl").readline())
         assert invoke_ev["event"] == "invoke" and invoke_ev["what"]["args"] == ["turn", "post"], f"bad invoke args: {invoke_ev}"
-        saved_in_path = f"{state_loop}/results/r0001-{jid}.input"
+        saved_in_path = f"{state_loop}/inputs/r0001-{jid}.input"
         assert os.path.isfile(saved_in_path), f"missing persisted job input: {saved_in_path}"
         with open(saved_in_path, "rb") as sf:
             in_head = json.loads(sf.readline().decode())
