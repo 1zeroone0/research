@@ -1,5 +1,6 @@
 //! Shared low-level primitives for all `lab` binaries (`lab-host`, `lab-guest`, `lab-collect`, `lab-engine`).
 
+pub mod board;
 pub mod constants;
 pub mod frame;
 pub mod hash;

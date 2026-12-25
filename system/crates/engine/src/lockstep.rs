@@ -465,3 +465,475 @@ fn the_engine_does_what_the_model_does_in_every_history() {
     println!("{steps} steps, {faults} faults");
     assert!(steps > 1000 && faults > steps, "the search ended early");
 }
+
+// ============================================================================
+// rsc-board/1 Small Exhaustive 602-Schedule Gate + Live BoardCore Lockstep
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PeerPhase {
+    Idle,
+    Running,
+    Sent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PeerAbs {
+    phase: PeerPhase,
+    g: u8,
+    f: u8,
+    p: u8,
+    w: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExploreStats {
+    states: usize,
+    edges: usize,
+    leaves: usize,
+    paths: u64,
+    max_len: usize,
+    swallowed_late_posts: usize,
+}
+
+fn explore_two_peer_board(mutant_finish_to_head: bool) -> ExploreStats {
+    type State = (PeerAbs, PeerAbs);
+    fn walk(
+        s: State,
+        mutant: bool,
+        memo: &mut BTreeMap<State, (u64, usize)>,
+        edges: &mut usize,
+        leaves: &mut usize,
+        swallowed: &mut usize,
+    ) -> (u64, usize) {
+        if let Some(&cached) = memo.get(&s) {
+            return cached;
+        }
+        let mut out: Vec<(u64, usize)> = Vec::new();
+        for i in 0..2 {
+            let (me, other) = if i == 0 { (s.0, s.1) } else { (s.1, s.0) };
+            assert!(me.f <= me.g && me.g <= me.p && me.p <= 2);
+            let pair = |next_me: PeerAbs, next_other: PeerAbs| -> State {
+                if i == 0 {
+                    (next_me, next_other)
+                } else {
+                    (next_other, next_me)
+                }
+            };
+            if me.phase == PeerPhase::Running {
+                // Cross-post once to peer.
+                let mut nm = me;
+                nm.phase = PeerPhase::Sent;
+                let mut no = other;
+                no.p += 1;
+                out.push(walk(pair(nm, no), mutant, memo, edges, leaves, swallowed));
+            }
+            if me.phase != PeerPhase::Idle {
+                // Finish with or without sending.
+                let new_e = if mutant { me.p } else { me.g };
+                // Independently count finish edges that swallow an eligible late post with credit left.
+                if me.p > me.g && me.w > 0 && new_e >= me.p {
+                    *swallowed += 1;
+                }
+                let nm = PeerAbs {
+                    phase: PeerPhase::Idle,
+                    g: new_e,
+                    f: new_e,
+                    p: me.p,
+                    w: me.w,
+                };
+                out.push(walk(pair(nm, other), mutant, memo, edges, leaves, swallowed));
+            } else if me.w > 0 && me.p > me.f {
+                let nm = PeerAbs {
+                    phase: PeerPhase::Running,
+                    g: me.p,
+                    f: me.f,
+                    p: me.p,
+                    w: me.w - 1,
+                };
+                out.push(walk(pair(nm, other), mutant, memo, edges, leaves, swallowed));
+            }
+        }
+        *edges += out.len();
+        if out.is_empty() {
+            *leaves += 1;
+            let res = (1, 0);
+            memo.insert(s, res);
+            res
+        } else {
+            let paths: u64 = out.iter().map(|(n, _)| *n).sum();
+            let max_len = 1 + out.iter().map(|(_, d)| *d).max().unwrap();
+            let res = (paths, max_len);
+            memo.insert(s, res);
+            res
+        }
+    }
+
+    let init = PeerAbs {
+        phase: PeerPhase::Running,
+        g: 0,
+        f: 0,
+        p: 0,
+        w: 1,
+    };
+    let mut memo = BTreeMap::new();
+    let (mut edges, mut leaves, mut swallowed) = (0, 0, 0);
+    let (paths, max_len) = walk(
+        (init, init),
+        mutant_finish_to_head,
+        &mut memo,
+        &mut edges,
+        &mut leaves,
+        &mut swallowed,
+    );
+    ExploreStats {
+        states: memo.len(),
+        edges,
+        leaves,
+        paths,
+        max_len,
+        swallowed_late_posts: swallowed,
+    }
+}
+
+#[test]
+fn board_602_exhaustive_schedule_gate_and_live_core_lockstep() {
+    use rules::board::{
+        BoardCore, BoardMode, ChannelSpec, CloseReason, MemberSpec, PostResult,
+        MAX_BODY_BYTES, MAX_CALLS_PER_MEMBER, MAX_FRESH_POSTS_PER_MEMBER,
+    };
+
+    // 1. Exact abstraction gate from final-v1-spec.md Section 5.
+    let good = explore_two_peer_board(false);
+    assert_eq!(
+        good,
+        ExploreStats {
+            states: 84,
+            edges: 138,
+            leaves: 11,
+            paths: 602,
+            max_len: 10,
+            swallowed_late_posts: 0,
+        },
+        "correct 2-peer schedule space must match 84/138/11/602/10 with 0 swallowed late posts"
+    );
+
+    let bad = explore_two_peer_board(true);
+    assert_eq!(
+        bad,
+        ExploreStats {
+            states: 94,
+            edges: 128,
+            leaves: 18,
+            paths: 86,
+            max_len: 10,
+            swallowed_late_posts: 20,
+        },
+        "mutant F=G=P schedule space must match 94/128/18/86/10 with 20 swallowed late posts"
+    );
+
+    // 2. Drive the REAL production `rules::board::BoardCore` across every reachable state of
+    //    the exact same 2-peer board and verify 1-to-1 equivalence with the 84/138/11/602/10 graph.
+    let channels = vec![
+        ChannelSpec {
+            from: 0,
+            to_mask: 0b10,
+            wake_mask: 0b10,
+            has_allowlist: false,
+            allow_start: 0,
+            allow_len: 0,
+        },
+        ChannelSpec {
+            from: 1,
+            to_mask: 0b01,
+            wake_mask: 0b01,
+            has_allowlist: false,
+            allow_start: 0,
+            allow_len: 0,
+        },
+    ];
+    let members = vec![
+        MemberSpec { max_requests: 2, agents_start: 0, agents_len: 1 },
+        MemberSpec { max_requests: 2, agents_start: 1, agents_len: 1 },
+    ];
+    let mut root_core = BoardCore::new(
+        1,
+        BoardMode::KvmLive,
+        channels,
+        members,
+        vec![2, 2],
+        vec![],
+        MAX_FRESH_POSTS_PER_MEMBER,
+        MAX_CALLS_PER_MEMBER,
+        MAX_BODY_BYTES,
+    )
+    .unwrap();
+    assert!(root_core.grant_opening_batch(1));
+    assert!(root_core.issue(1, 0, 1, 0));
+    assert!(root_core.issue(1, 1, 1, 0));
+
+    let project_abs = |core: &BoardCore, sent: [bool; 2]| -> (PeerAbs, PeerAbs) {
+        let mk = |m: usize| {
+            let st = core.member_state(m);
+            let p = core.visible_count(m, u64::MAX) as u8;
+            let phase = if st.active_turn == 0 {
+                PeerPhase::Idle
+            } else if sent[m] {
+                PeerPhase::Sent
+            } else {
+                PeerPhase::Running
+            };
+            PeerAbs {
+                phase,
+                g: st.granted_p as u8,
+                f: st.finished_p as u8,
+                p,
+                w: (2 - st.completed_turns) as u8,
+            }
+        };
+        (mk(0), mk(1))
+    };
+
+    type State = (PeerAbs, PeerAbs);
+    let mut memo: BTreeMap<State, (u64, usize)> = BTreeMap::new();
+    let (mut edges, mut leaves, mut swallowed) = (0usize, 0usize, 0usize);
+
+    fn walk_real(
+        core: &BoardCore,
+        sent: [bool; 2],
+        next_key: u64,
+        project_abs: &dyn Fn(&BoardCore, [bool; 2]) -> State,
+        memo: &mut BTreeMap<State, (u64, usize)>,
+        edges: &mut usize,
+        leaves: &mut usize,
+        swallowed: &mut usize,
+    ) -> (u64, usize) {
+        let abs = project_abs(core, sent);
+        if let Some(&cached) = memo.get(&abs) {
+            return cached;
+        }
+        let mut out: Vec<(u64, usize)> = Vec::new();
+        for m in 0..2 {
+            let st = core.member_state(m);
+            let p_before = core.visible_count(m, u64::MAX);
+            assert!(
+                st.finished_p <= st.granted_p && st.granted_p <= p_before,
+                "3-watermark invariant violated: F={} G={} P={}",
+                st.finished_p,
+                st.granted_p,
+                p_before
+            );
+            if st.active_turn > 0 && !sent[m] {
+                let mut next_core = core.clone();
+                let res = next_core
+                    .call_post(1, m, st.active_turn, m, next_key, (next_key as u128, m as u128), 8)
+                    .unwrap();
+                assert!(matches!(res, PostResult::Fresh { .. }));
+                let mut next_sent = sent;
+                next_sent[m] = true;
+                out.push(walk_real(
+                    &next_core,
+                    next_sent,
+                    next_key + 1,
+                    project_abs,
+                    memo,
+                    edges,
+                    leaves,
+                    swallowed,
+                ));
+            }
+            if st.active_turn > 0 {
+                let mut next_core = core.clone();
+                let rem_before = 2 - st.completed_turns;
+                assert!(next_core.finish(1, m, st.active_turn, true));
+                let st_after = next_core.member_state(m);
+                assert_eq!(
+                    st_after.finished_p, st.granted_p,
+                    "skipped_cut: BoardCore::finish moved F from {} to {} instead of G={}",
+                    st.finished_p, st_after.finished_p, st.granted_p
+                );
+                if p_before > st.granted_p && rem_before > 0 && !next_core.is_member_ready(m) {
+                    *swallowed += 1;
+                    panic!("skipped_cut: BoardCore::finish swallowed eligible late post for member {m}");
+                }
+                let mut next_sent = sent;
+                next_sent[m] = false;
+                out.push(walk_real(
+                    &next_core,
+                    next_sent,
+                    next_key,
+                    project_abs,
+                    memo,
+                    edges,
+                    leaves,
+                    swallowed,
+                ));
+            } else if core.is_member_ready(m) {
+                let mut next_core = core.clone();
+                let t = next_core.grant_member(1, m).expect("ready member must grant");
+                assert!(next_core.issue(1, m, t, 0));
+                let mut next_sent = sent;
+                next_sent[m] = false;
+                out.push(walk_real(
+                    &next_core,
+                    next_sent,
+                    next_key,
+                    project_abs,
+                    memo,
+                    edges,
+                    leaves,
+                    swallowed,
+                ));
+            }
+        }
+        *edges += out.len();
+        if out.is_empty() {
+            // Every terminal state MUST accept Close(Normal) cleanly!
+            let mut closing = core.clone();
+            assert!(closing.close(1, CloseReason::Normal), "terminal state refused Close(Normal)");
+            *leaves += 1;
+            let res = (1, 0);
+            memo.insert(abs, res);
+            res
+        } else {
+            // Non-terminal states MUST refuse Close(Normal)!
+            let mut closing = core.clone();
+            assert!(!closing.close(1, CloseReason::Normal), "non-terminal state allowed Close(Normal)");
+            let paths: u64 = out.iter().map(|(n, _)| *n).sum();
+            let max_len = 1 + out.iter().map(|(_, d)| *d).max().unwrap();
+            let res = (paths, max_len);
+            memo.insert(abs, res);
+            res
+        }
+    }
+
+    let (paths, max_len) = walk_real(
+        &root_core,
+        [false, false],
+        1,
+        &project_abs,
+        &mut memo,
+        &mut edges,
+        &mut leaves,
+        &mut swallowed,
+    );
+    assert_eq!(
+        ExploreStats {
+            states: memo.len(),
+            edges,
+            leaves,
+            paths,
+            max_len,
+            swallowed_late_posts: swallowed,
+        },
+        good,
+        "real BoardCore reachable schedule graph diverged from 84/138/11/602/10"
+    );
+
+    // 3. Unmemoized concrete history lockstep: walk ALL 602 concrete maximal schedules
+    //    (1,563 concrete history prefixes, 1,562 edges, 602 leaves) comparing the abstract model
+    //    and real `BoardCore` successor sets side-by-side at every single history!
+    fn abs_enabled(abs: (PeerAbs, PeerAbs)) -> Vec<(usize, &'static str)> {
+        let peers = [abs.0, abs.1];
+        let mut acts = Vec::new();
+        for m in 0..2 {
+            let p = peers[m];
+            if p.phase == PeerPhase::Running {
+                acts.push((m, "post"));
+            }
+            if p.phase == PeerPhase::Running || p.phase == PeerPhase::Sent {
+                acts.push((m, "finish"));
+            } else if p.w > 0 && p.p > p.f {
+                acts.push((m, "grant"));
+            }
+        }
+        acts
+    }
+
+    fn walk_concrete(
+        core: &BoardCore,
+        sent: [bool; 2],
+        next_key: u64,
+        project_abs: &dyn Fn(&BoardCore, [bool; 2]) -> State,
+        prefixes: &mut usize,
+        concrete_edges: &mut usize,
+        concrete_leaves: &mut usize,
+    ) {
+        *prefixes += 1;
+        let abs = project_abs(core, sent);
+        let mut real_acts = Vec::new();
+        for m in 0..2 {
+            let st = core.member_state(m);
+            if st.active_turn > 0 && !sent[m] {
+                real_acts.push((m, "post"));
+            }
+            if st.active_turn > 0 {
+                real_acts.push((m, "finish"));
+            } else if core.is_member_ready(m) {
+                real_acts.push((m, "grant"));
+            }
+        }
+        assert_eq!(
+            real_acts,
+            abs_enabled(abs),
+            "enabled transition set mismatch between abstract model and real BoardCore"
+        );
+        if real_acts.is_empty() {
+            let mut closing = core.clone();
+            assert!(closing.close(1, CloseReason::Normal));
+            *concrete_leaves += 1;
+            return;
+        }
+        for (m, kind) in real_acts {
+            *concrete_edges += 1;
+            let mut next_core = core.clone();
+            let mut next_sent = sent;
+            let mut nk = next_key;
+            match kind {
+                "post" => {
+                    let st = core.member_state(m);
+                    let res = next_core
+                        .call_post(1, m, st.active_turn, m, next_key, (next_key as u128, m as u128), 8)
+                        .unwrap();
+                    assert!(matches!(res, PostResult::Fresh { .. }));
+                    next_sent[m] = true;
+                    nk += 1;
+                }
+                "finish" => {
+                    let st = core.member_state(m);
+                    assert!(next_core.finish(1, m, st.active_turn, true));
+                    next_sent[m] = false;
+                }
+                "grant" => {
+                    let t = next_core.grant_member(1, m).unwrap();
+                    assert!(next_core.issue(1, m, t, 0));
+                    next_sent[m] = false;
+                }
+                _ => unreachable!(),
+            }
+            walk_concrete(
+                &next_core,
+                next_sent,
+                nk,
+                project_abs,
+                prefixes,
+                concrete_edges,
+                concrete_leaves,
+            );
+        }
+    }
+
+    let (mut prefixes, mut concrete_edges, mut concrete_leaves) = (0usize, 0usize, 0usize);
+    walk_concrete(
+        &root_core,
+        [false, false],
+        1,
+        &project_abs,
+        &mut prefixes,
+        &mut concrete_edges,
+        &mut concrete_leaves,
+    );
+    assert_eq!(prefixes, 1_563, "concrete history prefixes must equal 1563");
+    assert_eq!(concrete_edges, 1_562, "concrete history edges must equal 1562");
+    assert_eq!(concrete_leaves, 602, "concrete maximal schedules must equal 602");
+}

@@ -2047,6 +2047,321 @@ fn self_checks() -> [(Mutant, &'static str); 3] {
     [(no_op, "ACCEPTED"), (wrong_reason, "WRONG REASON"), (no_build, "COMPILE ERROR")]
 }
 
+const BOARD_RULES: &str = "crates/rules/src/board.rs";
+const BOARD_PRIM: &str = "crates/primitives/src/board.rs";
+const BOARD_ENG: &str = "crates/engine/src/board.rs";
+
+const BOARD_MUTANTS: &[Mutant] = &[
+    Mutant {
+        id: "B1",
+        desc: "rules::board::BoardCore::call_post accepts non-owner channel post",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "wrong_origin",
+        real: "                let ch = self.channels[channel];\n                if ch.from != member {",
+        wrong: "                let ch = self.channels[channel];\n                if false && ch.from != member {",
+        verus_target: true,
+        expected_verus_obligations: &["precondition not satisfied", "postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B2",
+        desc: "rules::board::BoardCore::can_admit_call ignores attempt epoch binding",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "wrong_origin",
+        real: "    pub fn can_admit_call(&self, attempt: u64, member: usize) -> (ok: bool)\n        requires\n            self.wf(),\n        ensures\n            ok == self.can_admit_call_spec(attempt, member),\n    {\n        attempt == self.attempt",
+        wrong: "    pub fn can_admit_call(&self, attempt: u64, member: usize) -> (ok: bool)\n        requires\n            self.wf(),\n        ensures\n            ok == self.can_admit_call_spec(attempt, member),\n    {\n        true",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B3",
+        desc: "rules::board::BoardCore::call_post skips (member, key) deduplication",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "duplicate_publication",
+        real: "        } else if let Some(existing_idx) = self.find_pub_by_key(member, key) {",
+        wrong: "        } else if let Some(existing_idx) = Option::<usize>::None {",
+        verus_target: true,
+        expected_verus_obligations: &["precondition not satisfied", "postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B4",
+        desc: "rules::board::BoardCore::finish(Ok) advances F to moving head P instead of pinned G",
+        file: BOARD_RULES,
+        test_filter: "lockstep::board_602_exhaustive_schedule_gate",
+        expected_reason: "skipped_cut",
+        real: "        let next_state = if all_ok {\n            MemberRuntime {\n                active_turn: 0,\n                issued_mask: 0,\n                finished_p: mr.granted_p,\n                ..mr\n            }",
+        wrong: "        let next_state = if all_ok {\n            let head_p = self.visible_count(member, u64::MAX);\n            MemberRuntime {\n                active_turn: 0,\n                issued_mask: 0,\n                finished_p: head_p,\n                ..mr\n            }",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B5",
+        desc: "rules::board::BoardCore::has_wake_after wakes on passive to_mask instead of wake_mask",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "hidden_wake",
+        real: "                if idx_now >= after_local && has_bit(p.wake_mask, member) {",
+        wrong: "                if idx_now >= after_local && has_bit(p.to_mask, member) {",
+        verus_target: true,
+        expected_verus_obligations: &["invariant not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B6",
+        desc: "rules::board::BoardCore::call_get allows fetching future publication past pinned G",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "future_delivery",
+        real: "            if local_index == 0 || local_index > eff_g {\n                GetResult::Err(BoardError::Invalid)\n            } else {\n                match self.find_visible_nth(member, eff_cut, local_index) {",
+        wrong: "            let eff_cut = u64::MAX;\n            let eff_g = self.visible_count(member, eff_cut);\n            if local_index == 0 || local_index > eff_g {\n                GetResult::Err(BoardError::Invalid)\n            } else {\n                match self.find_visible_nth(member, eff_cut, local_index) {",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B7",
+        desc: "rules::board::BoardCore::finish(Fail) erroneously advances F to G",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "skipped_cut",
+        real: "        } else {\n            MemberRuntime {\n                active_turn: 0,\n                issued_mask: 0,\n                retired: true,\n                finished_p: mr.finished_p,\n                ..mr\n            }\n        };",
+        wrong: "        } else {\n            MemberRuntime {\n                active_turn: 0,\n                issued_mask: 0,\n                retired: true,\n                finished_p: mr.granted_p,\n                ..mr\n            }\n        };",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B8",
+        desc: "rules::board::BoardCore::issue allows issuing the same local agent twice",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "duplicate_issue",
+        real: "        if !has_bit(expected, agent) || has_bit(mr.issued_mask, agent) {",
+        wrong: "        if !has_bit(expected, agent) {",
+        verus_target: true,
+        expected_verus_obligations: &["precondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B9",
+        desc: "rules::board::BoardCore::can_admit_call admits calls after Close",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "post_after_close",
+        real: "        attempt == self.attempt\n            && !self.closed\n            && member < self.members.len()",
+        wrong: "        attempt == self.attempt\n            && true\n            && member < self.members.len()",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B10",
+        desc: "rules::board::BoardCore::call_post retry fails to debit call credit",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "credit_created",
+        real: "        if let Some(outcome) = non_fresh {\n            self.commit_call_no_pub(member);\n            return Some(outcome);\n        }",
+        wrong: "        if let Some(outcome) = non_fresh {\n            self.wal_seq = self.wal_seq + 1;\n            return Some(outcome);\n        }",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B11",
+        desc: "engine::board::BoardWal mutates core before WAL append_and_sync",
+        file: BOARD_ENG,
+        test_filter: "board::tests::board_wal_commit_replay",
+        expected_reason: "ack_not_durable",
+        real: "        // 3. Append & fsync WAL record BEFORE committing prospective core state!\n        let (seq, _) = self.append_encoded_line(&encoded_line, encoded_hash)?;\n        if is_read_or_get {\n            self.member_read_wal_bytes[m_idx] =\n                self.member_read_wal_bytes[m_idx].saturating_add(read_charge);\n        }\n        self.core = prospective;\n        self.pub_labels = next_labels;",
+        wrong: "        // 3. B11: mutated live core before WAL append!\n        self.core = prospective;\n        self.pub_labels = next_labels;\n        let (seq, _) = self.append_encoded_line(&encoded_line, encoded_hash)?;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B12",
+        desc: "engine::board::replay_board_raw skips CAS object verification",
+        file: BOARD_ENG,
+        test_filter: "board::tests::board_wal_commit_replay",
+        expected_reason: "unrooted_evidence",
+        real: "        // Verify every referenced CAS object exists and matches its exact digest & size!\n        for blob in ev.referenced_blobs() {\n            objects.verify(&blob.sha256, blob.bytes).map_err(|e| {",
+        wrong: "        // B12: skipped CAS verification\n        for blob in Vec::<BlobRef>::new() {\n            objects.verify(&blob.sha256, blob.bytes).map_err(|e| {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B13",
+        desc: "primitives::board::parse_strict_json accepts duplicate object keys",
+        file: BOARD_PRIM,
+        test_filter: "board::tests::strict_json_rejects_duplicate_keys",
+        expected_reason: "duplicate key",
+        real: "            if !seen.insert(key.clone()) {\n                return Err(invalid_data_error(format!(\n                    \"duplicate key '{key}' in JSON object\"\n                )));\n            }",
+        wrong: "            let _ = seen.insert(key.clone());",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B14",
+        desc: "engine::board::eval_call_on_core exposes global wal_pos instead of dense local index",
+        file: BOARD_ENG,
+        test_filter: "board::tests::board_wal_commit_replay",
+        expected_reason: "projection_leak",
+        real: "                        json_entries.push(ReadEntryJson {\n                            i: e.local_index,\n                            from: from_name,",
+        wrong: "                        json_entries.push(ReadEntryJson {\n                            i: core.get_pub((e.local_index - 1) as usize).wal_pos,\n                            from: from_name,",
+        ..PLAIN
+    },
+    // Opus 2.2 Verus contract mutants (B15..B20) + post-reserve (B21):
+    Mutant {
+        id: "B15",
+        desc: "rules::board::BoardCore::call_post bypasses channel allowlist check",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "allowlist_bypass",
+        real: "                } else if !self.allowlist_contains(ch, body_hash) {",
+        wrong: "                } else if false && !self.allowlist_contains(ch, body_hash) {",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B16",
+        desc: "rules::board::BoardCore::commit_fresh_post broadcasts to all members instead of ch.to_mask",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "authority_widened",
+        real: "            to_mask: ch.to_mask,\n            wake_mask: ch.wake_mask,",
+        wrong: "            to_mask: u32::MAX,\n            wake_mask: ch.wake_mask,",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B17",
+        desc: "rules::board::BoardCore::commit_fresh_post zeroes wake_mask so posts never wake anyone",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "missing_wake",
+        real: "            to_mask: ch.to_mask,\n            wake_mask: ch.wake_mask,",
+        wrong: "            to_mask: ch.to_mask,\n            wake_mask: 0u32,",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B18",
+        desc: "rules::board::BoardCore::call_read drops all entries and always returns empty Vec",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "incomplete_view",
+        real: "                ReadResult::Ok {\n                    turn: mr.active_turn,\n                    visible_total,\n                    entries,\n                }",
+        wrong: "                ReadResult::Ok {\n                    turn: mr.active_turn,\n                    visible_total,\n                    entries: Vec::new(),\n                }",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B19",
+        desc: "rules::board::BoardCore::call_post turns an exact retry into Conflict",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "false_conflict",
+        real: "            if same {\n                Some(PostResult::Retry { key, pub_index: existing_idx })\n            } else {\n                Some(PostResult::Err(BoardError::Conflict))\n            }",
+        wrong: "            if false && same {\n                Some(PostResult::Retry { key, pub_index: existing_idx })\n            } else {\n                Some(PostResult::Err(BoardError::Conflict))\n            }",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B20",
+        desc: "rules::board::BoardCore::call_post accepts stale turn number in KvmLive",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "stale_turn",
+        real: "                BoardMode::KvmLive => turn == mr.active_turn,",
+        wrong: "                BoardMode::KvmLive => true,",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B21",
+        desc: "rules::board::BoardCore::can_admit_read_or_get ignores post-reserve floor",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "post_reserve",
+        real: "        self.can_admit_call(attempt, member) && !self.is_read_reserved_for_posts(member)",
+        wrong: "        self.can_admit_call(attempt, member)",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    // Astra P0/P1 engine & watch durability/trust mutants (B22..B25):
+    Mutant {
+        id: "B22",
+        desc: "engine::board::check_board_watch_with_stores checks ready before closed",
+        file: BOARD_ENG,
+        test_filter: "board::tests::board_wal_quarantine_failure",
+        expected_reason: "closed_ready",
+        real: "    // Terminal closure ALWAYS takes priority over unread items!\n    if out.core.is_closed() {\n        return Ok(WatchState::Closed { visible_total });\n    }",
+        wrong: "    if out.core.has_wake_after(m_idx, after_local, u64::MAX) {\n        return Ok(WatchState::Ready { visible_total });\n    }\n    if out.core.is_closed() {\n        return Ok(WatchState::Closed { visible_total });\n    }",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B23",
+        desc: "engine::board::check_board_watch_with_stores ignores quarantine failure and truncates WAL",
+        file: BOARD_ENG,
+        test_filter: "board::tests::board_wal_quarantine_failure",
+        expected_reason: "tail_lost",
+        real: "        if let Some(dir) = quarantine_dir {\n            persist_quarantine_tail(dir, out.good_offset, &out.truncated_tail)?;\n        }\n        store.truncate_and_sync(out.good_offset)?;",
+        wrong: "        if let Some(dir) = quarantine_dir {\n            let _ = persist_quarantine_tail(dir, out.good_offset, &out.truncated_tail);\n        }\n        store.truncate_and_sync(out.good_offset)?;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B24",
+        desc: "engine::board::check_board_watch_with_stores skips clean-prefix sync before reporting ready",
+        file: BOARD_ENG,
+        test_filter: "board::tests::board_wal_quarantine_failure",
+        expected_reason: "dirty_ready",
+        real: "    } else {\n        store.sync_only()?;\n    }\n\n    let &m_idx = out",
+        wrong: "    } else {\n        // skipped sync_only\n    }\n\n    let &m_idx = out",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B25",
+        desc: "engine::board::check_board_watch_with_stores omits local-trust gate before repair",
+        file: BOARD_ENG,
+        test_filter: "board::tests::board_wal_quarantine_failure",
+        expected_reason: "trust_mismatch",
+        real: "    if out.config.mode != BoardMode::LocalCooperative {\n        return Err(invalid_data_error(format!(\n            \"trust_mismatch: watch requires LocalCooperative mode, got {:?}\",\n            out.config.mode\n        )));\n    }",
+        wrong: "    if false && out.config.mode != BoardMode::LocalCooperative {\n        return Err(invalid_data_error(\"trust_mismatch\"));\n    }",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B26",
+        desc: "rules::board::BoardCore::call_post returns Unavailable instead of Conflict on mismatched key",
+        file: BOARD_RULES,
+        test_filter: "sim::board_sim::board_mutant_guard_invariants",
+        expected_reason: "conflict_code",
+        real: "            if same {\n                Some(PostResult::Retry { key, pub_index: existing_idx })\n            } else {\n                Some(PostResult::Err(BoardError::Conflict))\n            }",
+        wrong: "            if same {\n                Some(PostResult::Retry { key, pub_index: existing_idx })\n            } else {\n                Some(PostResult::Err(BoardError::Unavailable))\n            }",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+    Mutant {
+        id: "B27",
+        desc: "engine::board::BoardWal omits per-member read WAL budget allowing >128 MiB unrecoverable WAL",
+        file: BOARD_ENG,
+        test_filter: "board::tests::board_wal_size_envelope",
+        expected_reason: "wal_envelope",
+        real: "        let read_charge = if is_read_or_get {\n            let charge = normalized_read_wal_charge(self.next_seq, encoded_line.len());\n            let per_member_read_budget = READ_WAL_POOL_BYTES / (self.spec.members.len() as u64);\n            if self.member_read_wal_bytes[m_idx].saturating_add(charge) > per_member_read_budget {\n                return Self::non_wal_error_dispatch(BoardErrorCode::Exhausted);\n            }\n            charge\n        } else {\n            0\n        };",
+        wrong: "        let read_charge = if false && is_read_or_get {\n            let _ = READ_WAL_POOL_BYTES;\n            0\n        } else {\n            0\n        };",
+        ..PLAIN
+    },
+];
+
 #[test]
 fn all_mutants_killed() {
     let t_suite = Instant::now();
@@ -2060,6 +2375,7 @@ fn all_mutants_killed() {
         COLLECTOR_MUTANTS,
         HOST_MUTANTS,
         RUNNER_MUTANTS,
+        BOARD_MUTANTS,
     ]
     .concat();
     let on_a_mac_only = |m: &&Mutant| {
