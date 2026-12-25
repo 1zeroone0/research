@@ -1192,6 +1192,16 @@ const HOST_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "M56",
+        desc: "a lock lasts until every copy of its descriptor is closed",
+        file: COMPUTER,
+        test_filter: "computer::tests::a_lock_ends_though",
+        expected_reason: "the lock outlived its holder",
+        real: "        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };",
+        wrong: "        let _ = self.0.as_raw_fd();",
+        ..PLAIN
+    },
+    Mutant {
         id: "M50",
         desc: "evidence is sealed while its computer is on",
         file: RUN_PLAN,

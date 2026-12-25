@@ -101,19 +101,31 @@ fn chmod_tree_group_rw_reject_symlinks(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn lock_file(path: &Path, flags: libc::c_int) -> io::Result<Option<File>> {
+/// A file on which this process holds the exclusive flock.
+struct Flock(File);
+
+impl Drop for Flock {
+    /// Closing the file isn't enough: a command that another thread is just starting has a copy of its
+    /// descriptor until it runs, and the lock would last as long.
+    fn drop(&mut self) {
+        // SAFETY: `flock` on a valid descriptor owned exclusively by `self.0`.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+fn lock_file(path: &Path, flags: libc::c_int) -> io::Result<Option<Flock>> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(false);
     lock(opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?, flags)
 }
 
-/// Takes the exclusive flock of `file` (retrying on `EINTR`), which ends with the file or us.
+/// Takes the exclusive flock of `file` (retrying on `EINTR`), which ends with the `Flock` or us.
 /// With `LOCK_NB`, returns `None` when another holds it.
-fn lock(file: File, flags: libc::c_int) -> io::Result<Option<File>> {
+fn lock(file: File, flags: libc::c_int) -> io::Result<Option<Flock>> {
     loop {
         // SAFETY: `flock` on a valid descriptor owned exclusively by `file`.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | flags) } == 0 {
-            return Ok(Some(file));
+            return Ok(Some(Flock(file)));
         }
         let err = io::Error::last_os_error();
         match err.raw_os_error() {
@@ -126,14 +138,14 @@ fn lock(file: File, flags: libc::c_int) -> io::Result<Option<File>> {
 
 /// Acquires the global `/srv/lab/.lock` exclusive flock. Every launch needs it, so hold it briefly;
 /// `lab snapshot` and `lab archive` can't, and hold it for as long as they copy.
-pub fn acquire_lab_lock() -> io::Result<File> {
+pub fn acquire_lab_lock() -> io::Result<impl Drop> {
     lock_file(&state_path(".lock"), 0)?.ok_or_else(|| io_error("a blocking lock was refused"))
 }
 
 /// Lets one process at a time stop a computer, seal its evidence or turn it on. A second stop, which may
 /// be late, then sees what the first left, and doesn't hit a computer that someone turned on in between.
 /// Take it after the lab lock, if both are needed.
-pub fn acquire_run_lock(run_name: &str) -> io::Result<File> {
+pub fn acquire_run_lock(run_name: &str) -> io::Result<impl Drop> {
     let run_dir = File::open(state_path("runs").join(run_name))?;
     lock(run_dir, 0)?.ok_or_else(|| io_error("a blocking lock was refused"))
 }
@@ -143,7 +155,7 @@ pub fn acquire_run_lock(run_name: &str) -> io::Result<File> {
 struct BuildSlot {
     dir: PathBuf,
     make_unit: String,
-    _lock: File,
+    _lock: Flock,
 }
 
 impl BuildSlot {
@@ -172,7 +184,7 @@ impl BuildSlot {
     }
 
     /// Prefers one that a killed holder left something in, so that nothing stays there for long.
-    fn lock_free_slot(building: &Path) -> io::Result<Option<(usize, File)>> {
+    fn lock_free_slot(building: &Path) -> io::Result<Option<(usize, Flock)>> {
         let has_dir = |n: &usize| building.join(n.to_string()).symlink_metadata().is_ok();
         let (used, empty): (Vec<usize>, Vec<usize>) = (0..BUILD_SLOTS).partition(has_dir);
         for n in used.into_iter().chain(empty) {
@@ -1618,9 +1630,21 @@ mod tests {
     }
 
     #[test]
+    fn a_lock_ends_though_a_command_being_started_has_a_copy_of_its_file() {
+        let dir = TempDir::new("flock");
+        let path = dir.0.join("lock");
+        let held = lock_file(&path, libc::LOCK_NB).unwrap().expect("nobody has it");
+        let copy = held.0.try_clone().unwrap(); // as a process has between its fork and its exec
+        assert!(lock_file(&path, libc::LOCK_NB).unwrap().is_none(), "it is exclusive");
+        drop(held);
+        assert!(lock_file(&path, libc::LOCK_NB).unwrap().is_some(), "the lock outlived its holder");
+        drop(copy);
+    }
+
+    #[test]
     fn build_slots_are_exclusive_and_come_back_when_their_holder_goes() {
         let dir = TempDir::new("slots");
-        let mut held: Vec<(usize, File)> = (0..BUILD_SLOTS)
+        let mut held: Vec<(usize, Flock)> = (0..BUILD_SLOTS)
             .map(|_| BuildSlot::lock_free_slot(&dir.0).unwrap().expect("a free slot"))
             .collect();
         let numbers: BTreeSet<usize> = held.iter().map(|(n, _)| *n).collect();
