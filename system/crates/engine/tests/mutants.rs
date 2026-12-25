@@ -1,32 +1,37 @@
-//! Pure-Rust mutation test suite for `crates/rules` and `crates/engine`.
+//! Plants deliberate bugs and requires each to be rejected for its exact intended reason: an assertion
+//! or proof obligation that names what broke, never a compile error, a timeout, an empty test filter, a
+//! stale binary or an unrelated failure.
 //!
-//! Verifies that our checkers kill EVERY deliberate bug in `crates/engine/src/runner.rs`
-//! (12 mutants), `crates/rules/src/lib.rs` (9 mutants), and `crates/engine/src/engine.rs`
-//! (10 mutants) for its exact intended reason — never due to a compile error, empty test filter,
-//! stale binary, or unrelated failure.
+//! The report keeps three kinds apart. Most bugs are planted in code that production runs. Some are in
+//! parts of `Engine` that `lab-host` never puts to use (`UNUSED_BY_HOST`). `R1`-`R12` are planted in
+//! `runner.rs`, a reference model that production does not call: they show that the check of the model
+//! is sound, and `lockstep.rs` then holds the live `Engine` to that model.
 //!
-//! Speed & hygiene:
-//! - Only compiles `rules` + `lab-engine` (never `lab-host`, `lab-guest`, or `lab-collect`!).
-//! - Pre-seeds a shared scratch `CARGO_TARGET_DIR` once (CoW-cloning existing compiled
-//!   dependencies when available) and runs a clean unmutated baseline gate first.
-//! - Runs mutants in parallel across a bounded worker pool (`LAB_MUTANTS_JOBS`, default 8).
-//! - Purges `lab-engine-*` / `rules-*` fingerprints before every mutant AND asserts Cargo
-//!   printed `Compiling lab-engine ` (plus `Compiling rules ` for rules mutants).
-//! - Set `LAB_MUTANTS_VERUS=1` to also verify `cargo verus verify -p rules` rejects all 9
-//!   `crates/rules/src/lib.rs` mutants with formal verification errors matching the expected
-//!   proof obligation (0 errors on baseline).
+//! Every run also checks itself: a change that breaks nothing must be `ACCEPTED`, a wrong expected
+//! reason `WRONG REASON`, and code that doesn't build `COMPILE ERROR`.
+//!
+//! - Only the crate with the bug, and the one whose tests must catch it, are rebuilt for each mutant,
+//!   and cargo's output must say that they were. Mutants whose tests are in the same file share one
+//!   build, each as its own copy of that module.
+//! - Mutants run in parallel, each worker (`LAB_MUTANTS_JOBS`, default 8) with its own copy of the
+//!   sources and of the compiled dependencies. The unmutated code must pass first.
+//! - `LAB_MUTANTS_VERUS=1` also requires Verus to refuse each mutant of `crates/rules/src/lib.rs` with
+//!   the expected proof obligation.
+//! - `LAB_MUTANTS_ONLY=E1,J2` runs only those.
 
+use lab_primitives::io::wait_process_group_timeout;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     ffi::{OsStr, OsString},
     fs,
     io,
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::Mutex,
     thread,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,12 +54,68 @@ struct Mutant {
     expected_verus_obligations: &'static [&'static str],
 }
 
+/// The file that production does not call.
+const REFERENCE_MODEL: &str = "crates/engine/src/runner.rs";
+
+/// Mutants that change nothing `lab-host` does today, as run_plan.rs never lets happen what they need:
+/// - `M9`, `M14`: a new epoch of the Mac worker. Nothing calls `on_worker_reconnect`.
+/// - `M17`: giving up an attempt that is silent or has an old epoch. The one is off, the other as above.
+/// - `M1`: a reply for an attempt that has ended. Only active attempts are settled.
+/// - `M10b`, `M12`, `M13`: going on after a failed WAL append. `lab-host` exits, and what was in
+///   memory is lost.
+const UNUSED_BY_HOST: &[&str] = &["M1", "M9", "M10b", "M12", "M13", "M14", "M17"];
+
+/// The parts of the report.
+const PARTS: [&str; 3] = [
+    "code that production runs",
+    "Engine code that lab-host never puts to use",
+    "the reference model runner.rs, which production does not call",
+];
+
+impl Mutant {
+    fn planted_in(&self, original: &str) -> String {
+        let mutated = original.replacen(self.real, self.wrong, 1);
+        assert_ne!(mutated, original, "mutant {} changes nothing", self.id);
+        mutated
+    }
+
+    /// Its part of the report, in `PARTS`.
+    fn part(&self) -> usize {
+        match self.id {
+            _ if self.file == REFERENCE_MODEL => 2,
+            id if UNUSED_BY_HOST.contains(&id) => 1,
+            _ => 0,
+        }
+    }
+
+    /// The package the bug is in.
+    fn package(&self) -> &'static str {
+        let package = |dir: &str| self.file.strip_prefix(dir).is_some();
+        match () {
+            _ if package("crates/rules/") => "rules",
+            _ if package("crates/primitives/") => "lab-primitives",
+            _ if package("crates/engine/") => "lab-engine",
+            _ if package("crates/collector/") => "lab-collect",
+            _ => panic!("{}: no package for {}", self.id, self.file),
+        }
+    }
+
+    /// The package whose tests must catch it. `rules` has none of its own: Verus proves it.
+    fn tested_by(&self) -> &'static str {
+        match self.package() {
+            "rules" if self.test_filter.starts_with("journal::") => "lab-primitives",
+            "rules" => "lab-engine",
+            package => package,
+        }
+    }
+}
+
 const RUNNER_MUTANTS: &[Mutant] = &[
     Mutant {
         id: "R1",
         desc: "repeats a request whose outcome is unknown",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "asked out of order",
         real: "if asked(a).len() < *n && asked(a).iter().all(|r| *r == RequestState::Finished) {\n                    return Next::Ask(s.run.clone(), a.clone(), asked(a).len() + 1);\n                }",
         wrong: "if asked(a).len() < *n && asked(a).iter().all(|r| *r == RequestState::Finished || *r == RequestState::Unknown) {\n                    return Next::Ask(s.run.clone(), a.clone(), asked(a).len() + 1);\n                }",
@@ -66,7 +127,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R2",
         desc: "asks more of an agent that failed",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "asked out of order",
         real: "asked(a).iter().all(|r| *r == RequestState::Finished) {\n                    return Next::Ask",
         wrong: "asked(a).iter().all(|r| *r != RequestState::Running && *r != RequestState::Unknown) {\n                    return Next::Ask",
@@ -78,7 +139,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R3",
         desc: "asks the next request before the last has finished",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "asked out of order",
         real: "asked(a).iter().all(|r| *r == RequestState::Finished) {\n                    return Next::Ask",
         wrong: "!asked(a).iter().any(|r| matches!(r, RequestState::Failed(_) | RequestState::Unknown)) {\n                    return Next::Ask",
@@ -90,7 +151,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R4",
         desc: "stops a computer while another of its agents works",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "stopped while an agent works",
         real: "if !running {\n                return Next::Stop",
         wrong: "if !running || p.agents.keys().any(|a| asked(a).iter().any(|r| matches!(r, RequestState::Failed(_)))) {\n                return Next::Stop",
@@ -102,7 +163,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R5",
         desc: "never stops a finished computer",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "done with one still on",
         real: "if !running {\n                return Next::Stop(s.run.clone());\n            }\n            waiting = true;",
         wrong: "waiting |= running;",
@@ -114,7 +175,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R6",
         desc: "restarts a computer that died",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "started again",
         real: "else if p.agents.keys().all(|a| asked(a).is_empty())",
         wrong: "else if p.agents.keys().any(|a| asked(a).is_empty())",
@@ -126,7 +187,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R7",
         desc: "starts again what it could not start",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "started again",
         real: "} else if failed.contains(&p.id) {\n        ",
         wrong: "",
@@ -138,7 +199,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R8",
         desc: "creates a computer before the one it inherits from has ended",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "hasn't ended",
         real: "p.parent.as_ref().is_none_or(|q| ended.contains(q))",
         wrong: "true",
@@ -150,7 +211,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R9",
         desc: "lets one failure end the whole plan",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "it says it is done without",
         real: "        } else {\n            failed.insert(p.id.clone());\n        }",
         wrong: "        } else {\n            return Next::Done;\n        }",
@@ -162,7 +223,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R10",
         desc: "says it is done too early",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "done with one still on",
         real: "None if !waiting => Next::Done,",
         wrong: "None => Next::Done,",
@@ -174,7 +235,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R11",
         desc: "waits for what can never be made",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "waits for nothing",
         real: "None if !waiting => Next::Done,",
         wrong: "None if !waiting && failed.is_empty() => Next::Done,",
@@ -186,7 +247,7 @@ const RUNNER_MUTANTS: &[Mutant] = &[
         id: "R12",
         desc: "runs one computer at a time",
         file: "crates/engine/src/runner.rs",
-        test_filter: "every_history",
+        test_filter: "runner::",
         expected_reason: "never two at once",
         real: "Some(step) if !full => step,",
         wrong: "Some(step) if !full && !waiting => step,",
@@ -594,9 +655,7 @@ fn copy_workspace_sources(workspace_root: &Path, dst: &Path) -> io::Result<()> {
     copy_dir_recursive(&workspace_root.join("crates"), &dst.join("crates"))
 }
 
-/// Fingerprints removed before every build, so cargo must recompile (or re-verify) these crates.
-const MUTATED_CRATES: &[&str] = &["lab-engine-", "rules-"];
-
+/// Removes the fingerprints of these packages, so that cargo must recompile (or verify) them.
 fn purge_pkg_fingerprints(target_dir: &Path, profile: &str, prefixes: &[&str]) {
     let fp_dir = target_dir.join(profile).join(".fingerprint");
     let Ok(entries) = fs::read_dir(&fp_dir) else {
@@ -835,69 +894,231 @@ fn sim_seeds() -> String {
 /// Mutants are built once and run briefly, so optimizing them costs more than it saves. This leaves
 /// the release profile's overflow and debug assertion settings alone, and its compiled dependencies
 /// reusable. `cargo test --release` itself covers the optimized build.
-const UNOPTIMIZED_WORKSPACE_CRATES: [&str; 6] = [
+const UNOPTIMIZED_WORKSPACE_CRATES: [&str; 8] = [
     "--config",
     "profile.release.package.lab-engine.opt-level=0",
     "--config",
     "profile.release.package.lab-primitives.opt-level=0",
     "--config",
     "profile.release.package.rules.opt-level=0",
+    "--config",
+    "profile.release.package.lab-collect.opt-level=0",
 ];
 
+/// A mutant whose tests take longer than this is stuck in a loop. Building and testing one takes seconds.
+const MUTANT_TIME_LIMIT: Duration = Duration::from_secs(120);
+
+/// Runs `cmd` and returns whether it succeeded, or `None` if it was killed at the limit, with its output.
+fn run_logged(cmd: &mut Command, log: &Path, limit: Duration) -> io::Result<(Option<bool>, String)> {
+    let file = fs::File::create(log)?;
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .process_group(0)
+        .spawn()?;
+    let (status, _) = wait_process_group_timeout(child, limit)?;
+    let out = String::from_utf8_lossy(&fs::read(log)?).into_owned();
+    Ok((status.map(|s| s.success()), out))
+}
+
+/// Builds the tests of `package` and runs those that match one of `filters`, or none if it is empty.
 fn run_cargo_test(
     work_dir: &Path,
     target_dir: &Path,
-    filter: &str,
+    package: &str,
+    filters: &[&str],
     seeds: &str,
-) -> io::Result<(bool, String)> {
-    let out = Command::new("cargo")
-        .args(["test", "--offline", "--release", "-p", "lab-engine", "--lib", filter])
+    limit: Duration,
+) -> io::Result<(Option<bool>, String)> {
+    let target = if package == "lab-collect" { "--bins" } else { "--lib" };
+    let tmp = target_dir.join("tmp"); // a test that fails may leave files, which go with the suite's own
+    fs::create_dir_all(&tmp)?;
+    let mut cmd = Command::new("cargo");
+    cmd.args(["test", "--offline", "--release", "-p", package, target])
         .args(UNOPTIMIZED_WORKSPACE_CRATES)
+        .args(if filters.is_empty() { &["--no-run"][..] } else { &["--"] })
+        .args(filters)
         .current_dir(work_dir)
         .env_remove("RUSTFLAGS")
         .env("CARGO_TARGET_DIR", target_dir)
-        .env("LAB_SIM_SEEDS", seeds)
-        .output()?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok((out.status.success(), combined))
+        .env("TMPDIR", tmp)
+        .env("LAB_SIM_SEEDS", seeds);
+    // Tests of one build run side by side, each with a filter of its own.
+    let log = format!("test-{}.log", filters.last().unwrap_or(&"none"));
+    run_logged(&mut cmd, &target_dir.join(log), limit)
 }
 
 fn run_verus_verify(
     work_dir: &Path,
     verus_target: &Path,
     verus_path: &OsString,
-) -> io::Result<(bool, String)> {
-    let out = Command::new("cargo")
-        .args(["verus", "verify", "--offline", "-p", "rules"])
+    limit: Duration,
+) -> io::Result<(Option<bool>, String)> {
+    let mut cmd = Command::new("cargo");
+    cmd.args(["verus", "verify", "--offline", "-p", "rules"])
         .current_dir(work_dir)
         .env_remove("RUSTFLAGS")
         .env("CARGO_TARGET_DIR", verus_target)
-        .env("PATH", verus_path)
-        .output()?;
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok((out.status.success(), combined))
+        .env("PATH", verus_path);
+    run_logged(&mut cmd, &verus_target.join("verus.log"), limit)
 }
 
-struct MutantOutcome {
-    id: &'static str,
-    desc: &'static str,
-    status: String,
+struct Outcome {
+    /// `rejected` for a mutant caught for its intended reason, else what went wrong.
+    status: &'static str,
     detail: String,
     elapsed_secs: f64,
-    killed: bool,
 }
 
-/// Runs every mutant on one worker pool. Each `baselines` filter must first pass on unmutated code.
-fn run_suite(baselines: &[&str], mutants: &[Mutant], check_verus: bool) {
-    let t_suite = Instant::now();
+const REJECTED: &str = "rejected";
+const REJECTED_BY_VERUS_TOO: &str = "rejected + verus";
+
+/// Where one worker builds: its own sources, and its own directories for compiled code.
+struct Workspace<'a> {
+    sources: PathBuf,
+    target: PathBuf,
+    verus_target: PathBuf,
+    seeds: &'a str,
+    /// Set when mutants of `rules` are to be verified too.
+    verus_path: Option<&'a OsString>,
+}
+
+type Ran = io::Result<(Option<bool>, String)>;
+
+/// The name of the module `m` is in, if its tests are in the same file. Then it can be built as a copy
+/// of that module, next to the original.
+fn own_module(m: &Mutant) -> Option<&'static str> {
+    let module = Path::new(m.file).file_stem()?.to_str()?;
+    let own_tests = m.package() == m.tested_by() && m.test_filter.strip_prefix(module)?.starts_with("::");
+    own_tests.then_some(module)
+}
+
+/// What is wrong with a build of `m`, if anything.
+fn build_problem(m: &Mutant, ran: &Ran) -> Option<(&'static str, String)> {
+    let out = match ran {
+        Err(e) => return Some(("EXEC ERROR", e.to_string())),
+        Ok((None, out)) => return Some(("TIMEOUT", tail_snippet(out, 400))),
+        Ok((_, out)) => out,
+    };
+    if has_compile_error(out) {
+        return Some(("COMPILE ERROR", tail_snippet(out, 400)));
+    }
+    let rebuilt = |package: &str| out.contains(&format!("Compiling {package} "));
+    if !rebuilt(m.package()) || !rebuilt(m.tested_by()) {
+        return Some(("STALE BINARY", "cargo did not recompile the target crates".to_owned()));
+    }
+    None
+}
+
+/// Whether the tests caught `m`, and for its intended reason.
+fn judge(m: &Mutant, ran: &Ran) -> (&'static str, String) {
+    let (passed, out) = match ran {
+        Err(e) => return ("EXEC ERROR", e.to_string()),
+        Ok((None, out)) => return ("TIMEOUT", tail_snippet(out, 400)),
+        Ok((Some(passed), out)) => (*passed, out),
+    };
+    if out.contains("running 0 tests") {
+        return ("EMPTY FILTER", format!("filter '{}' matched 0 tests", m.test_filter));
+    }
+    if passed {
+        return ("ACCEPTED", format!("test '{}' unexpectedly passed!", m.test_filter));
+    }
+    let reasons = match m.match_mode {
+        MatchMode::PanicLine => extract_panic_messages(out),
+        MatchMode::ReasonLine => extract_reason_lines(out),
+    };
+    if let Some(reason) = reasons.iter().find(|r| r.contains(m.expected_reason)) {
+        return (REJECTED, (*reason).to_owned());
+    }
+    let got = reasons.first().map_or_else(|| tail_snippet(out, 350), |r| (*r).to_owned());
+    let detail = format!("expected '{}' in {}, got: {got}", m.expected_reason, m.test_filter);
+    ("WRONG REASON", detail)
+}
+
+/// Plants `m` in the sources, builds them and runs its test, and has Verus verify them if it should.
+fn try_alone(m: &Mutant, w: &Workspace, original: &str) -> (&'static str, String) {
+    let file = w.sources.join(m.file);
+    let _restore = RestoreFileGuard::new(file.clone(), original.as_bytes().to_vec());
+    fs::write(&file, m.planted_in(original)).expect("worker failed to write mutated file");
+    let filter = [m.test_filter];
+    let ran = run_cargo_test(&w.sources, &w.target, m.tested_by(), &filter, w.seeds, MUTANT_TIME_LIMIT);
+    let (status, detail) = build_problem(m, &ran).unwrap_or_else(|| judge(m, &ran));
+    match w.verus_path.filter(|_| m.verus_target && status == REJECTED) {
+        None => (status, detail),
+        Some(verus_path) => match judge_by_verus(m, w, verus_path) {
+            Ok(()) => (REJECTED_BY_VERUS_TOO, detail),
+            Err(wrong) => wrong,
+        },
+    }
+}
+
+/// Builds all of `mutants` into one test binary, each in its own copy of their `module`, and then runs
+/// each one's test. macOS takes a quarter of a second to scan a new binary, one at a time.
+fn try_together(
+    mutants: &[&Mutant],
+    module: &str,
+    w: &Workspace,
+    original: &str,
+) -> Vec<(&'static str, String)> {
+    let first = mutants[0];
+    let dir = w.sources.join(first.file).parent().unwrap().to_path_buf();
+    let root = ["lib.rs", "main.rs"].map(|f| dir.join(f)).into_iter().find(|f| f.exists()).unwrap();
+    let mut root_text = fs::read_to_string(&root).unwrap();
+    let _restore = RestoreFileGuard::new(root.clone(), root_text.clone().into_bytes());
+    let copy_name = |m: &Mutant| format!("{module}_{}", m.id.to_lowercase());
+    for m in mutants {
+        let copy = copy_name(m);
+        root_text += &format!("#[cfg(test)]\nmod {copy};\n");
+        fs::write(dir.join(format!("{copy}.rs")), m.planted_in(original)).unwrap();
+    }
+    fs::write(&root, root_text).unwrap();
+
+    let test = |filters: &[&str]| {
+        run_cargo_test(&w.sources, &w.target, first.tested_by(), filters, w.seeds, MUTANT_TIME_LIMIT)
+    };
+    if let Some(problem) = build_problem(first, &test(&[])) {
+        return vec![problem; mutants.len()];
+    }
+    let run = |m: &Mutant| {
+        judge(m, &test(&[m.test_filter.replacen(module, &copy_name(m), 1).as_str()]))
+    };
+    thread::scope(|s| {
+        let runs: Vec<_> = mutants.iter().map(|&m| s.spawn(move || run(m))).collect();
+        runs.into_iter().map(|r| r.join().unwrap()).collect()
+    })
+}
+
+/// `Ok` if Verus refuses `m` with one of its expected proof obligations.
+fn judge_by_verus(m: &Mutant, w: &Workspace, path: &OsString) -> Result<(), (&'static str, String)> {
+    purge_pkg_fingerprints(&w.verus_target, "debug", &["rules-"]);
+    let (verified, out) = run_verus_verify(&w.sources, &w.verus_target, path, MUTANT_TIME_LIMIT)
+        .map_err(|e| ("VERUS EXEC ERROR", e.to_string()))?;
+    let verified = verified.ok_or_else(|| ("VERUS TIMEOUT", tail_snippet(&out, 350)))?;
+    if !out.contains("Checking rules ") {
+        return Err(("VERUS STALE", "cargo verus did not re-verify rules".to_owned()));
+    }
+    if verified {
+        return Err(("VERUS ACCEPTED", "Verus unexpectedly verified mutated rules!".to_owned()));
+    }
+    if has_rust_error_code(&out) || out.contains("expected `") {
+        return Err(("VERUS SYNTAX/TYPE ERROR", tail_snippet(&out, 350)));
+    }
+    if !parse_verus_errors(&out).is_some_and(|n| n >= 1) {
+        return Err(("VERUS WRONG REASON", tail_snippet(&out, 350)));
+    }
+    let expected = m.expected_verus_obligations;
+    if !out.contains("src/lib.rs") || !expected.iter().any(|ob| out.contains(ob)) {
+        let got = tail_snippet(&out, 350);
+        let detail = format!("expected one of {expected:?} in src/lib.rs, got:\n{got}");
+        return Err(("VERUS OBLIGATION MISMATCH", detail));
+    }
+    Ok(())
+}
+
+/// Judges every mutant on one worker pool, after the tests they name have passed on the unmutated code.
+/// Returns the outcomes in the order given.
+fn run_suite(mutants: &[Mutant], check_verus: bool) -> Vec<Outcome> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
@@ -939,16 +1160,22 @@ fn run_suite(baselines: &[&str], mutants: &[Mutant], check_verus: bool) {
         seed_deps_from_parent(&workspace_root, &seed_verus_target, "debug");
     }
 
-    // 1. Clean unmutated baseline gate. Tests and Verus use separate target directories.
+    let mut tests: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for m in mutants {
+        tests.entry(m.tested_by()).or_default().push(m.test_filter);
+    }
+
+    // 1. Build the unmutated code, and with it the dependencies that the workers share, and verify it.
     let t_base = Instant::now();
     thread::scope(|scope| {
         if let Some(ref vp) = verus_path {
             let (seed_sys, seed_verus_target) = (&seed_sys, &seed_verus_target);
             scope.spawn(move || {
-                let (v_ok, v_out) = run_verus_verify(seed_sys, seed_verus_target, vp)
+                fs::create_dir_all(seed_verus_target).unwrap();
+                let (v_ok, v_out) = run_verus_verify(seed_sys, seed_verus_target, vp, Duration::MAX)
                     .expect("failed to run baseline cargo verus verify");
                 assert!(
-                    v_ok
+                    v_ok == Some(true)
                         && v_out.contains("Checking rules ")
                         && parse_verus_errors(&v_out) == Some(0),
                     "baseline Verus verification did not pass with 0 errors:\n{}",
@@ -956,254 +1183,102 @@ fn run_suite(baselines: &[&str], mutants: &[Mutant], check_verus: bool) {
                 );
             });
         }
-        for (i, filter) in baselines.iter().enumerate() {
-            let (base_ok, base_out) = run_cargo_test(&seed_sys, &seed_target, filter, &seeds)
-                .expect("failed to run baseline cargo test");
+        fs::create_dir_all(&seed_target).unwrap();
+        for package in tests.keys() {
+            let (built, out) =
+                run_cargo_test(&seed_sys, &seed_target, package, &[], &seeds, Duration::MAX)
+                    .expect("failed to run cargo test");
             assert!(
-                base_ok,
-                "baseline unmutated test '{filter}' failed:\n{}",
-                tail_snippet(&base_out, 1200)
-            );
-            assert!(
-                !base_out.contains("running 0 tests"),
-                "baseline filter '{filter}' matched 0 tests"
-            );
-            assert!(
-                i > 0 || base_out.contains("Compiling lab-engine "),
-                "baseline did not compile lab-engine cleanly"
+                built == Some(true) && out.contains(&format!("Compiling {package} ")),
+                "{package} does not build without any mutant:\n{}",
+                tail_snippet(&out, 1200)
             );
         }
     });
-    eprintln!(
-        "baseline ok{} ({:.1}s)",
-        if verus_path.is_some() {
-            " + verus(0 errors)"
-        } else {
-            ""
-        },
-        t_base.elapsed().as_secs_f64()
-    );
+    let verified = if verus_path.is_some() { " and verified (0 errors)" } else { "" };
+    eprintln!("unmutated code built{verified} ({:.1}s)", t_base.elapsed().as_secs_f64());
 
-    // 2. Parallel mutant execution over a bounded worker pool.
-    let workers = mutant_jobs(mutants.len());
-    // Mutants of `rules` rebuild more and are also verified, so they go first.
-    let mut order: Vec<(usize, &Mutant)> = mutants.iter().enumerate().collect();
-    order.sort_by_key(|(_, m)| !m.file.starts_with("crates/rules/"));
-    let queue: Mutex<VecDeque<(usize, &Mutant)>> = Mutex::new(order.into());
-    let outcomes: Mutex<Vec<(usize, MutantOutcome)>> =
-        Mutex::new(Vec::with_capacity(mutants.len()));
+    // 2. Mutants, on a bounded pool of workers. Those whose tests are in their own file go together.
+    let mut together: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    for (idx, m) in mutants.iter().enumerate() {
+        match own_module(m) {
+            Some(_) => together.entry(m.file).or_default().push(idx),
+            None => batches.push(vec![idx]),
+        }
+    }
+    batches.extend(together.into_values());
+    // What takes longest goes first: large batches, and mutants of `rules`, which are verified too.
+    batches.sort_by_key(|b| (b.len() == 1, mutants[b[0]].package() != "rules"));
+    let workers = mutant_jobs(batches.len());
+    let queue: Mutex<VecDeque<Vec<usize>>> = Mutex::new(batches.into());
+    let outcomes: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::with_capacity(mutants.len()));
 
     let clone_turn = Mutex::new(());
     thread::scope(|scope| {
+        // Without this, a test that fails anyway would look like it had caught something.
+        scope.spawn(|| {
+            for (package, filters) in &tests {
+                let (passed, out) =
+                    run_cargo_test(&seed_sys, &seed_target, package, filters, &seeds, Duration::MAX)
+                        .expect("failed to run cargo test");
+                assert!(
+                    passed == Some(true),
+                    "tests of {package} fail without any mutant:\n{}",
+                    tail_snippet(&out, 1200)
+                );
+            }
+            eprintln!("unmutated code passes its tests ({:.1}s)", t_base.elapsed().as_secs_f64());
+        });
         for worker_id in 0..workers {
-            let queue = &queue;
-            let clone_turn = &clone_turn;
-            let outcomes = &outcomes;
-            let originals = &originals;
-            let seed_sys = &seed_sys;
-            let seed_target = &seed_target;
-            let seed_verus_target = &seed_verus_target;
-            let workers_root = root.path().join("workers");
-            let seeds = &seeds;
-            let verus_path = &verus_path;
+            let (queue, clone_turn, outcomes, originals) =
+                (&queue, &clone_turn, &outcomes, &originals);
+            let (seed_sys, seed_target, seed_verus_target) =
+                (&seed_sys, &seed_target, &seed_verus_target);
+            let dir = root.path().join(format!("workers/w{worker_id}"));
+            let w = Workspace {
+                sources: dir.join("system"),
+                target: dir.join("target"),
+                verus_target: dir.join("verus-target"),
+                seeds: &seeds,
+                verus_path: verus_path.as_ref(),
+            };
 
             scope.spawn(move || {
-                let w_dir = workers_root.join(format!("w{worker_id}"));
-                let w_sys = w_dir.join("system");
-                let w_target = w_dir.join("target");
-                let w_verus_target = w_dir.join("verus-target");
-
                 // One at a time: APFS clones of the same files contend badly in the kernel.
                 let cloning = clone_turn.lock().unwrap();
-                copy_dir_recursive(seed_sys, &w_sys)
+                copy_dir_recursive(seed_sys, &w.sources)
                     .expect("worker failed to copy seed sources");
-                link_target_from_seed(seed_target, &w_target, "release")
+                link_target_from_seed(seed_target, &w.target, "release")
                     .expect("worker failed to link seed target");
-                remove_cargo_locks(&w_target);
-                if verus_path.is_some() {
-                    link_target_from_seed(seed_verus_target, &w_verus_target, "debug")
+                remove_cargo_locks(&w.target);
+                if w.verus_path.is_some() {
+                    link_target_from_seed(seed_verus_target, &w.verus_target, "debug")
                         .expect("worker failed to link seed verus target");
-                    remove_cargo_locks(&w_verus_target);
+                    remove_cargo_locks(&w.verus_target);
                 }
                 drop(cloning);
 
+                // Rebuilt from the original source before the next mutant is tried.
+                let mut last_mutated = "rules";
                 loop {
                     let next = queue.lock().unwrap().pop_front();
-                    let Some((idx, m)) = next else { break };
+                    let Some(batch) = next else { break };
                     let t0 = Instant::now();
-                    let target_file = w_sys.join(m.file);
-                    let orig = &originals[m.file];
-                    let _restore =
-                        RestoreFileGuard::new(target_file.clone(), orig.as_bytes().to_vec());
+                    let planted: Vec<&Mutant> = batch.iter().map(|&idx| &mutants[idx]).collect();
+                    let m = planted[0];
+                    let rebuild = [last_mutated, m.package(), m.tested_by()].map(|p| format!("{p}-"));
+                    let rebuild = rebuild.each_ref().map(String::as_str);
+                    purge_pkg_fingerprints(&w.target, "release", &rebuild);
+                    last_mutated = m.package();
 
-                    let mutated = orig.replacen(m.real, m.wrong, 1);
-                    assert_ne!(mutated, *orig, "mutant {} produced unchanged source", m.id);
-                    fs::write(&target_file, mutated.as_bytes())
-                        .expect("worker failed to write mutated file");
-
-                    purge_pkg_fingerprints(&w_target, "release", MUTATED_CRATES);
-
-                    let outcome = match run_cargo_test(&w_sys, &w_target, m.test_filter, seeds) {
-                        Err(e) => MutantOutcome {
-                            id: m.id,
-                            desc: m.desc,
-                            status: "EXEC ERROR".to_owned(),
-                            detail: e.to_string(),
-                            elapsed_secs: t0.elapsed().as_secs_f64(),
-                            killed: false,
-                        },
-                        Ok((passed, out)) => {
-                            let recompiled_rules = !m.file.starts_with("crates/rules/")
-                                || out.contains("Compiling rules ");
-                            if has_compile_error(&out) {
-                                MutantOutcome {
-                                    id: m.id,
-                                    desc: m.desc,
-                                    status: "COMPILE ERROR".to_owned(),
-                                    detail: tail_snippet(&out, 400),
-                                    elapsed_secs: t0.elapsed().as_secs_f64(),
-                                    killed: false,
-                                }
-                            } else if !out.contains("Compiling lab-engine ") || !recompiled_rules {
-                                MutantOutcome {
-                                    id: m.id,
-                                    desc: m.desc,
-                                    status: "STALE BINARY".to_owned(),
-                                    detail: "cargo did not recompile target crate(s)".to_owned(),
-                                    elapsed_secs: t0.elapsed().as_secs_f64(),
-                                    killed: false,
-                                }
-                            } else if out.contains("running 0 tests") {
-                                MutantOutcome {
-                                    id: m.id,
-                                    desc: m.desc,
-                                    status: "EMPTY FILTER".to_owned(),
-                                    detail: format!("filter '{}' matched 0 tests", m.test_filter),
-                                    elapsed_secs: t0.elapsed().as_secs_f64(),
-                                    killed: false,
-                                }
-                            } else if passed {
-                                MutantOutcome {
-                                    id: m.id,
-                                    desc: m.desc,
-                                    status: "ACCEPTED".to_owned(),
-                                    detail: format!("test '{}' unexpectedly passed!", m.test_filter),
-                                    elapsed_secs: t0.elapsed().as_secs_f64(),
-                                    killed: false,
-                                }
-                            } else {
-                                let msgs = match m.match_mode {
-                                    MatchMode::PanicLine => extract_panic_messages(&out),
-                                    MatchMode::ReasonLine => extract_reason_lines(&out),
-                                };
-                                let matched = msgs
-                                    .iter()
-                                    .copied()
-                                    .find(|msg| msg.contains(m.expected_reason));
-                                match matched {
-                                    None => {
-                                        let got = msgs
-                                            .first()
-                                            .map(|s| (*s).to_owned())
-                                            .unwrap_or_else(|| tail_snippet(&out, 350));
-                                        MutantOutcome {
-                                            id: m.id,
-                                            desc: m.desc,
-                                            status: "WRONG REASON".to_owned(),
-                                            detail: format!(
-                                                "expected '{}' in {}, got: {}",
-                                                m.expected_reason, m.test_filter, got
-                                            ),
-                                            elapsed_secs: t0.elapsed().as_secs_f64(),
-                                            killed: false,
-                                        }
-                                    }
-                                    Some(matched_msg) => {
-                                        let mut verus_note = "";
-                                        let mut verus_fail: Option<(String, String)> = None;
-                                        if m.verus_target {
-                                            if let Some(ref vp) = verus_path {
-                                                purge_pkg_fingerprints(&w_verus_target, "debug", MUTATED_CRATES);
-                                                match run_verus_verify(&w_sys, &w_verus_target, vp)
-                                                {
-                                                    Err(e) => {
-                                                        verus_fail = Some((
-                                                            "VERUS EXEC ERROR".to_owned(),
-                                                            e.to_string(),
-                                                        ));
-                                                    }
-                                                    Ok((v_ok, v_out)) => {
-                                                        if !v_out.contains("Checking rules ") {
-                                                            verus_fail = Some((
-                                                                "VERUS STALE".to_owned(),
-                                                                "cargo verus did not re-verify rules".to_owned(),
-                                                            ));
-                                                        } else if v_ok {
-                                                            verus_fail = Some((
-                                                                "VERUS ACCEPTED".to_owned(),
-                                                                "Verus unexpectedly verified mutated rules!".to_owned(),
-                                                            ));
-                                                        } else if has_rust_error_code(&v_out)
-                                                            || v_out.contains("expected `")
-                                                        {
-                                                            verus_fail = Some((
-                                                                "VERUS SYNTAX/TYPE ERROR".to_owned(),
-                                                                tail_snippet(&v_out, 350),
-                                                            ));
-                                                        } else if !parse_verus_errors(&v_out)
-                                                            .is_some_and(|n| n >= 1)
-                                                        {
-                                                            verus_fail = Some((
-                                                                "VERUS WRONG REASON".to_owned(),
-                                                                tail_snippet(&v_out, 350),
-                                                            ));
-                                                        } else if !v_out.contains("src/lib.rs")
-                                                            || (!m.expected_verus_obligations.is_empty()
-                                                                && !m
-                                                                    .expected_verus_obligations
-                                                                    .iter()
-                                                                    .any(|ob| v_out.contains(ob)))
-                                                        {
-                                                            verus_fail = Some((
-                                                                "VERUS OBLIGATION MISMATCH".to_owned(),
-                                                                format!(
-                                                                    "expected one of {:?} in src/lib.rs, got:\n{}",
-                                                                    m.expected_verus_obligations,
-                                                                    tail_snippet(&v_out, 350)
-                                                                ),
-                                                            ));
-                                                        } else {
-                                                            verus_note = " + verus";
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if let Some((status, detail)) = verus_fail {
-                                            MutantOutcome {
-                                                id: m.id,
-                                                desc: m.desc,
-                                                status,
-                                                detail,
-                                                elapsed_secs: t0.elapsed().as_secs_f64(),
-                                                killed: false,
-                                            }
-                                        } else {
-                                            MutantOutcome {
-                                                id: m.id,
-                                                desc: m.desc,
-                                                status: format!("rejected{verus_note}"),
-                                                detail: matched_msg.to_owned(),
-                                                elapsed_secs: t0.elapsed().as_secs_f64(),
-                                                killed: true,
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    let judged = match own_module(m) {
+                        Some(module) => try_together(&planted, module, &w, &originals[m.file]),
+                        None => vec![try_alone(m, &w, &originals[m.file])],
                     };
-                    outcomes.lock().unwrap().push((idx, outcome));
+                    let elapsed_secs = t0.elapsed().as_secs_f64() / batch.len() as f64;
+                    let judged = judged.into_iter().map(|(status, detail)| Outcome { status, detail, elapsed_secs });
+                    outcomes.lock().unwrap().extend(batch.iter().copied().zip(judged));
                 }
             });
         }
@@ -1211,24 +1286,76 @@ fn run_suite(baselines: &[&str], mutants: &[Mutant], check_verus: bool) {
 
     let mut results = outcomes.into_inner().unwrap();
     results.sort_by_key(|(idx, _)| *idx);
+    assert_eq!(results.len(), mutants.len(), "a mutant was not judged");
+    results.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Mutants the suite must not call rejected, with what it must say instead.
+fn self_checks() -> [(Mutant, &'static str); 3] {
+    let done = "None if !waiting => Next::Done,";
+    let r10 = *RUNNER_MUTANTS.iter().find(|m| m.id == "R10").unwrap();
+    assert_eq!(r10.real, done);
+    let no_op = Mutant { id: "S1", desc: "changes nothing", wrong: "None if !(waiting) => Next::Done,", ..r10 };
+    let wrong_reason = Mutant { id: "S2", desc: "expects another reason", expected_reason: "created twice", ..r10 };
+    // This filter doesn't name the module, so it is built alone and doesn't take the others with it.
+    let no_build = Mutant {
+        id: "S3",
+        desc: "does not compile",
+        test_filter: "every_history_of_a_small_plan",
+        wrong: "None if !waiting => Next::Finished,",
+        ..r10
+    };
+    [(no_op, "ACCEPTED"), (wrong_reason, "WRONG REASON"), (no_build, "COMPILE ERROR")]
+}
+
+#[test]
+fn all_mutants_killed() {
+    let t_suite = Instant::now();
+    let check_verus = env::var("LAB_MUTANTS_VERUS").as_deref() == Ok("1");
+    let only = env::var("LAB_MUTANTS_ONLY").unwrap_or_default();
+    let chosen = |m: &&Mutant| only.is_empty() || only.split(',').any(|id| id == m.id);
+    let every = [
+        CORE_AND_ENGINE_MUTANTS,
+        RUNNER_MUTANTS,
+    ]
+    .concat();
+    let mutants: Vec<Mutant> = every.iter().filter(chosen).copied().collect();
+    assert!(!mutants.is_empty(), "LAB_MUTANTS_ONLY={only} names no mutant");
+    let ids: BTreeSet<&str> = mutants.iter().map(|m| m.id).collect();
+    assert_eq!(ids.len(), mutants.len(), "two mutants share an id");
+
+    let checks = self_checks();
+    let all: Vec<Mutant> = mutants.iter().copied().chain(checks.map(|(m, _)| m)).collect();
+    let outcomes = run_suite(&all, check_verus);
+    let (outcomes, check_outcomes) = outcomes.split_at(mutants.len());
 
     let mut failures = Vec::new();
-    for (_, r) in &results {
-        eprintln!(
-            "{:<18} {:<4} ({:4.1}s)  {}",
-            r.status, r.id, r.elapsed_secs, r.desc
-        );
-        if !r.killed {
-            eprintln!("    detail: {}", r.detail);
-            failures.push(format!("{} [{}]: {} ({})", r.id, r.status, r.desc, r.detail));
+    let mut rejected = [0usize; PARTS.len()];
+    for (part, title) in PARTS.iter().enumerate() {
+        eprintln!("-- {title} --");
+        for (m, r) in mutants.iter().zip(outcomes).filter(|(m, _)| m.part() == part) {
+            eprintln!("{:<18} {:<4} ({:4.1}s)  {}", r.status, m.id, r.elapsed_secs, m.desc);
+            if [REJECTED, REJECTED_BY_VERUS_TOO].contains(&r.status) {
+                rejected[part] += 1;
+            } else {
+                eprintln!("    detail: {}", r.detail);
+                failures.push(format!("{} [{}]: {} ({})", m.id, r.status, m.desc, r.detail));
+            }
         }
     }
-    eprintln!(
-        "{}/{} mutants rejected for intended reason in {:.1}s",
-        results.len() - failures.len(),
-        mutants.len(),
-        t_suite.elapsed().as_secs_f64()
-    );
+    eprintln!("-- the suite itself --");
+    for ((m, wanted), r) in checks.iter().zip(check_outcomes) {
+        eprintln!("{:<18} {:<4} ({:4.1}s)  {}", r.status, m.id, r.elapsed_secs, m.desc);
+        if r.status != *wanted {
+            let detail = &r.detail;
+            failures.push(format!("{} [{}, not {wanted}]: {} ({detail})", m.id, r.status, m.desc));
+        }
+    }
+    eprintln!("rejected for the intended reason, in {:.1}s:", t_suite.elapsed().as_secs_f64());
+    for (part, title) in PARTS.iter().enumerate() {
+        let planted = mutants.iter().filter(|m| m.part() == part).count();
+        eprintln!("  {}/{planted} in {title}", rejected[part]);
+    }
 
     assert!(
         failures.is_empty(),
@@ -1236,11 +1363,4 @@ fn run_suite(baselines: &[&str], mutants: &[Mutant], check_verus: bool) {
         failures.len(),
         failures.join("\n")
     );
-}
-
-#[test]
-fn all_mutants_killed() {
-    let check_verus = env::var("LAB_MUTANTS_VERUS").as_deref() == Ok("1");
-    let mutants = [RUNNER_MUTANTS, CORE_AND_ENGINE_MUTANTS].concat();
-    run_suite(&["every_history", "sim::"], &mutants, check_verus);
 }
