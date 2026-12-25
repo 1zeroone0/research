@@ -17,6 +17,17 @@ LAYER = inkrun.VISIT_LAYERS
 pass_of = lambda v: 0 if v < 6 or v >= 42 else (v - 6) // 12 + 1
 
 
+class Mapped(inkrun.Checkpoint):
+    """Tensors the GPU reads straight from the read-only mapping of the weights file. MLX copies one only if it can't share it."""
+    def mapped(self, name): return mx.asarray(self.raw(name))
+
+    def f32(self, name):
+        kind = self.header[name]['dtype']
+        if kind == 'BF16': return self.mapped(name).view(mx.bfloat16).astype(F32)
+        if kind == 'F32': return self.mapped(name)
+        raise TypeError(name)
+
+
 class Batched(inkrun.Inkling):
     B = 1; plan = None; tap = None; chunk = 4096; sort = True; live_evals = 0
 
@@ -62,15 +73,9 @@ class Batched(inkrun.Inkling):
 
     # ---- MoE
     def packed(self, i):
-        self.store = getattr(self, 'store', {})
-        if i in self.store: return self.store[i]
-        a = []
-        for which in ('w13', 'w2'):
-            e = f'model.llm.layers.{i}.mlp.experts.{which}_weight'
-            a += [mx.array(np.ascontiguousarray(self.ck.raw(e)).view('<u4')), mx.array(np.ascontiguousarray(self.ck.raw(e + '_scale')))]
-        mx.eval(a)
-        if 6 <= i < 18: self.store[i] = a           # keep looped layers (~7 GB); others stream
-        return a
+        names = [f'model.llm.layers.{i}.mlp.experts.{which}_weight{part}' for which in ('w13', 'w2') for part in ('', '_scale')]
+        w13, s13, w2, s2 = map(self.ck.mapped, names)
+        return [w13.view(mx.uint32), s13, w2.view(mx.uint32), s2]
 
     def route(self, w, x):
         s = mx.sigmoid(x @ w['mlp.gate.weight'].T)
@@ -190,4 +195,4 @@ def load(name):
     pin = json.loads((Path(__file__).resolve().parent / 'pinned.json').read_bytes())
     w, ck = checkpoint_provenance(Path(os.environ['WEIGHTS'])); assert {k: ck[k] for k in pin[name]} == pin[name]
     runner = sha(Path(inkrun.__file__).read_bytes()); assert runner == pin['runner_sha256']
-    return Batched(inkrun.Checkpoint(w)), dict(checkpoint=ck, runner_sha256=runner, lib_sha256=sha(Path(__file__).read_bytes()))
+    return Batched(Mapped(w)), dict(checkpoint=ck, runner_sha256=runner, lib_sha256=sha(Path(__file__).read_bytes()))
