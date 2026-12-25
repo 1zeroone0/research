@@ -798,6 +798,10 @@ fn drain_ebpf_ringbuf_loop(mut tracer: BpfTracer) {
             drop(done_guard);
             unmount_and_power_off();
         }
+        // What came is sent. Let what follows gather for 1 ms: in a burst, sending every few events apart costs ten times the CPU.
+        if rc > 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     // Ordered shutdown barrier: drain residual events from killed commands, detach probes, drain once more.
