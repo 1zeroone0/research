@@ -113,7 +113,8 @@ with subtest("an agent's CLI: outside the computer, symlink-safe, isolated trace
     box.fail("runuser -u agent-claude -- ls /var/lib/agent-codex")
     box.fail("runuser -u agent-claude -- ls /var/lib/agent-agy")
     box.succeed(f"grep -rq 'native turn' {talk}/native/claude"); box.fail(f"lab ask {a} a 1"); box.fail(f"lab ask {a} a 2")
-    assert int(box.succeed(f"{mac} archive {a} | tar --zstd -tf - | grep -cE 'manifest.json|trace/a/a.jsonl|a/1.jsonl'")) == 3 and box.succeed("ls -A /srv/lab/snapshots") == ""
+    archive_list = box.succeed(f"{mac} archive {a} | tar --zstd -tf -").splitlines()
+    assert all(p in archive_list for p in ("./manifest.json", "./trace/a/a.jsonl", "./conversations/a/1.jsonl", f"./jobs/{job}.request")) and box.succeed("ls -A /srv/lab/snapshots") == "", archive_list
     ch = box.succeed(f"{mac} changes").split(); assert ch[0] == a and int(ch[1]) > 1000000000 and ch[2] == "on", ch
 with subtest("several agents in one computer work at the same time, share its state, and read what the others said"):
     m = create(sample=4, agents={"x": shell("until [ -e y ]; do sleep 0.1; done; echo from x > x"), "y": shell("echo from y > y; until [ -e x ]; do sleep 0.1; done; cat x", "until grep -q 'from x' /conversations/y/1.jsonl; do sleep 0.1; done; cat /conversations/x/1-prompt.txt; ls /conversations; echo forged >> /conversations/x/1.jsonl"),

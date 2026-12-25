@@ -1224,6 +1224,12 @@ fn cmd_archive(run: &str) -> io::Result<()> {
     {
         let _lock = computer::acquire_lab_lock()?;
         copy_run(run, to)?;
+        if !tmp.join(evidence::SEAL).exists() {
+            evidence::preserve_job_requests(
+                &Path::new(LAB_STATE_ROOT).join("jobs").join(run),
+                &tmp,
+            )?;
+        }
     }
     evidence::is_as_sealed(&tmp)?;
     let status = Command::new("tar")

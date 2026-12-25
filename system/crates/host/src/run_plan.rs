@@ -542,7 +542,11 @@ impl HostAdapter for SystemdHost {
 
 /// The hash of a computer's evidence, or `None` if it isn't what it was when it was sealed.
 fn seal(state_root: &Path, run_name: &str) -> io::Result<Option<String>> {
-    match evidence::seal(&state_root.join("runs").join(run_name)) {
+    let run_dir = state_root.join("runs").join(run_name);
+    if !run_dir.join(evidence::SEAL).exists() {
+        evidence::preserve_job_requests(&state_root.join("jobs").join(run_name), &run_dir)?;
+    }
+    match evidence::seal(&run_dir) {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             eprintln!("{run_name} evidence: {e}");
             Ok(None)

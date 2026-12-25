@@ -85,6 +85,10 @@ impl Bench {
         self.dir.join("state/results").join(format!("{RUN}-{}", self.id))
     }
 
+    fn saved_input(&self) -> PathBuf {
+        saved_input_path(&self.dir.join("state"), RUN, &self.id)
+    }
+
     fn save_reply(&self, epoch: u64, body: &[u8]) {
         fs::create_dir_all(self.dir.join("state/results")).unwrap();
         let head = json!({"status": "done", "exit": 0, "bytes": body.len()});
@@ -144,6 +148,31 @@ fn a_saved_reply_that_changed_is_not_sent() {
     assert!(
         sent.is_err() && bench.sent().is_none(),
         "a saved reply that is not what the journal recorded was sent"
+    );
+}
+
+#[test]
+fn a_saved_input_that_changed_is_not_sent() {
+    let bench = Bench::new("replay-input-changed");
+    bench.collector().process_job(&mut bench.journal(), RUN, &bench.id, 1).unwrap();
+    assert_eq!(bench.runs(), 1);
+    verify_saved_input_frame(&bench.saved_input(), &bench.hash).unwrap();
+    let (req_h, req_b) =
+        read_frame_bounded_exact(File::open(bench.dir.join("request")).unwrap(), MAX_JOB_PAYLOAD_BYTES)
+            .unwrap();
+    let (saved_h, saved_b) =
+        read_frame_bounded_exact(File::open(bench.saved_input()).unwrap(), MAX_JOB_PAYLOAD_BYTES)
+            .unwrap();
+    assert_eq!((saved_h["args"].clone(), saved_b), (req_h["args"].clone(), req_b));
+    fs::remove_file(bench.dir.join("put")).unwrap();
+    let mut tampered = fs::read(bench.saved_input()).unwrap();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    fs::write(bench.saved_input(), tampered).unwrap();
+    let sent = bench.collector().process_job(&mut bench.journal(), RUN, &bench.id, 2);
+    assert!(
+        sent.is_err() && bench.sent().is_none(),
+        "a saved input that changed on disk was accepted"
     );
 }
 
@@ -217,6 +246,7 @@ fn a_job_runs_once_wherever_the_collector_dies() {
     bench.collector().process_job(&mut bench.journal(), RUN, &bench.id, 1).unwrap();
     let (first, answer) = bench.sent().unwrap();
     assert_eq!((&first["status"], bench.runs()), (&json!("done"), 1), "{first}");
+    verify_saved_input_frame(&bench.saved_input(), &bench.hash).unwrap();
     let journal_path = bench.dir.join("state/jobs.jsonl");
     let (log, reply) = (fs::read(&journal_path).unwrap(), fs::read(bench.saved_reply()).unwrap());
     let during = fs::read(bench.dir.join("journal-during-job")).unwrap();
@@ -233,6 +263,7 @@ fn a_job_runs_once_wherever_the_collector_dies() {
             fs::write(bench.saved_reply(), &reply).unwrap();
         }
         bench.collector().process_job(&mut bench.journal(), RUN, &bench.id, 2).unwrap();
+        verify_saved_input_frame(&bench.saved_input(), &bench.hash).unwrap();
         let (head, body) = bench.sent().unwrap();
         assert_eq!(bench.runs(), 1, "the job ran again after a crash {step}");
         assert!(head["status"].as_str().unwrap().starts_with(status), "{step}: {head}");

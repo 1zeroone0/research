@@ -1,14 +1,18 @@
 //! What a computer leaves as evidence, and the list that pins it.
 //!
-//! `evidence.sha256` names every file of `manifest.json`, `trace/` and `conversations/` with its SHA-256,
-//! as `shasum -a 256 -c` / `sha256sum -c` reads it. It is written once the computer is off, and a plan
-//! records its hash as what the computer came to. Turning the computer on again removes it, for then its
-//! files may change. Disks aren't listed: Btrfs checks them, and what a child inherits is in its own
-//! manifest.
+//! `evidence.sha256` names every file of `manifest.json`, `trace/`, `conversations/`, and (when
+//! present) `jobs/` with its SHA-256, as `shasum -a 256 -c` / `sha256sum -c` reads it. It is
+//! written once the computer is off, and a plan records its hash as what the computer came to.
+//! Turning the computer on again removes it, for then its files may change. Disks aren't listed:
+//! Btrfs checks them, and what a child inherits is in its own manifest.
 
 use lab_primitives::{
     hash::{encode_hex, sha256_reader},
-    io::{invalid_data_error, open_regular_nofollow, write_file_atomic},
+    io::{
+        fsync_dir, invalid_data_error, open_regular_nofollow, write_file_atomic,
+        write_file_atomic_with,
+    },
+    validate::is_valid_hex16,
 };
 use std::{
     fmt::Write as _,
@@ -17,6 +21,85 @@ use std::{
 };
 
 pub const SEAL: &str = "evidence.sha256";
+
+/// Atomically copies any validated `{job_id}.request` files from `jobs_dir` (`/srv/lab/jobs/{run}`)
+/// into `run_dir/jobs/`. Idempotent and safe when `jobs_dir` does not exist or has no requests.
+pub fn preserve_job_requests(jobs_dir: &Path, run_dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(jobs_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(invalid_data_error(format!(
+                "jobs path is not a directory: {}",
+                jobs_dir.display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+
+    let mut requests = Vec::new();
+    for entry in fs::read_dir(jobs_dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        let Some(stem) = name_str.strip_suffix(".request") else {
+            continue;
+        };
+        if !is_valid_hex16(stem) {
+            continue;
+        }
+        if !entry.file_type()?.is_file() {
+            return Err(invalid_data_error(format!(
+                "not a plain file: {}",
+                entry.path().display()
+            )));
+        }
+        requests.push(name_str.to_owned());
+    }
+    if requests.is_empty() {
+        return Ok(());
+    }
+    requests.sort();
+
+    let dst_dir = run_dir.join("jobs");
+    match fs::symlink_metadata(&dst_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(invalid_data_error(format!(
+                "run jobs path is not a directory: {}",
+                dst_dir.display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(&dst_dir)?;
+            fsync_dir(run_dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+
+    for name in requests {
+        let dst = dst_dir.join(&name);
+        match fs::symlink_metadata(&dst) {
+            Ok(meta) if meta.file_type().is_file() => continue,
+            Ok(_) => {
+                return Err(invalid_data_error(format!(
+                    "not a plain file: {}",
+                    dst.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut src = open_regular_nofollow(&jobs_dir.join(&name))?;
+        write_file_atomic_with(&dst, |out| {
+            io::copy(&mut src, out)?;
+            Ok(())
+        })?;
+    }
+    fsync_dir(&dst_dir)
+}
 
 /// Lists the evidence of a computer that is off, and returns the hash of that list.
 pub fn seal(run_dir: &Path) -> io::Result<String> {
@@ -47,6 +130,16 @@ fn list(run_dir: &Path) -> io::Result<String> {
     let mut files = vec![PathBuf::from("manifest.json")];
     for dir in ["conversations", "trace"] {
         find_files(run_dir, Path::new(dir), &mut files)?;
+    }
+    match fs::symlink_metadata(run_dir.join("jobs")) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            find_files(run_dir, Path::new("jobs"), &mut files)?;
+        }
+        Ok(_) => {
+            return Err(invalid_data_error("not a plain file: \"jobs\""));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     files.sort();
     let mut lines = String::new();
@@ -151,5 +244,94 @@ mod tests {
         assert!(check());
         fs::write(dir.0.join("trace/kernel.txt"), "TRACE_STATUS OK\n").unwrap();
         assert!(!check());
+    }
+
+    #[test]
+    fn sealing_includes_jobs_dir_and_catches_tamper_delete_and_add() {
+        let dir = run_dir("seal-jobs");
+        fs::create_dir_all(dir.0.join("jobs")).unwrap();
+        let job_req = dir.0.join("jobs/0001.request");
+        fs::write(&job_req, b"{\"args\":[\"base\",\"probe.py\"],\"bytes\":4}\ndata").unwrap();
+
+        let hash = seal(&dir.0).unwrap();
+        let sealed_text = fs::read_to_string(dir.0.join(SEAL)).unwrap();
+        assert!(sealed_text.contains("  jobs/0001.request\n"), "{sealed_text}");
+        assert_eq!(seal(&dir.0).unwrap(), hash);
+
+        #[cfg(target_os = "macos")]
+        let (bin, args): (&str, &[&str]) = ("shasum", &["-a", "256", "-c", "--status", SEAL]);
+        #[cfg(not(target_os = "macos"))]
+        let (bin, args): (&str, &[&str]) = ("sha256sum", &["-c", "--status", SEAL]);
+        assert!(Command::new(bin).args(args).current_dir(&dir.0).status().unwrap().success());
+
+        // Mutate jobs/0001.request -> is_as_sealed fails.
+        let orig = fs::read(&job_req).unwrap();
+        let mut mutated = orig.clone();
+        mutated[0] ^= 1;
+        fs::write(&job_req, &mutated).unwrap();
+        let err = is_as_sealed(&dir.0).unwrap_err().to_string();
+        assert!(err.contains("jobs/0001.request"), "{err}");
+
+        // Delete jobs/0001.request -> is_as_sealed fails.
+        fs::remove_file(&job_req).unwrap();
+        assert!(is_as_sealed(&dir.0).is_err());
+
+        // Restore -> passes.
+        fs::write(&job_req, &orig).unwrap();
+        assert!(is_as_sealed(&dir.0).unwrap());
+
+        // Add another file in jobs/ -> is_as_sealed fails.
+        let extra = dir.0.join("jobs/0002.request");
+        fs::write(&extra, b"extra").unwrap();
+        assert!(is_as_sealed(&dir.0).unwrap_err().to_string().contains("added"));
+        fs::remove_file(&extra).unwrap();
+
+        // Symlink inside jobs/ -> fails closed.
+        std::os::unix::fs::symlink("0001.request", dir.0.join("jobs/link.request")).unwrap();
+        assert!(is_as_sealed(&dir.0).unwrap_err().to_string().contains("not a plain file"));
+    }
+
+    #[test]
+    fn preserve_job_requests_copies_atomically_is_idempotent_and_handles_missing_dir() {
+        let dir = run_dir("preserve-jobs");
+        let missing_jobs = dir.0.join("no-such-jobs");
+        preserve_job_requests(&missing_jobs, &dir.0).unwrap();
+        assert!(!dir.0.join("jobs").exists());
+
+        // Jobs dir with only limit / non-request markers creates no empty jobs/ dir.
+        let src_jobs = dir.0.join("src-jobs");
+        fs::create_dir_all(&src_jobs).unwrap();
+        fs::write(src_jobs.join("limit"), b"5\n").unwrap();
+        fs::write(src_jobs.join("0123456789abcdef.guest"), b"1\n").unwrap();
+        preserve_job_requests(&src_jobs, &dir.0).unwrap();
+        assert!(!dir.0.join("jobs").exists());
+
+        // Valid hex16 .request files are copied with exact bytes; non-.request files skipped.
+        let req1 = b"{\"args\":[\"base\",\"p1.py\"],\"bytes\":2}\nv1";
+        let req2 = b"{\"args\":[\"base\",\"p2.py\"],\"bytes\":2}\nv2";
+        fs::write(src_jobs.join("0123456789abcdef.request"), req1).unwrap();
+        fs::write(src_jobs.join("fedcba9876543210.request"), req2).unwrap();
+        fs::write(src_jobs.join("0123456789abcdef.reply"), b"reply").unwrap();
+
+        preserve_job_requests(&src_jobs, &dir.0).unwrap();
+        assert_eq!(fs::read(dir.0.join("jobs/0123456789abcdef.request")).unwrap(), req1);
+        assert_eq!(fs::read(dir.0.join("jobs/fedcba9876543210.request")).unwrap(), req2);
+        assert!(!dir.0.join("jobs/limit").exists());
+        assert!(!dir.0.join("jobs/0123456789abcdef.reply").exists());
+        assert!(!dir.0.join("jobs/0123456789abcdef.guest").exists());
+
+        // Idempotent second call succeeds cleanly.
+        preserve_job_requests(&src_jobs, &dir.0).unwrap();
+
+        // Symlinked .request in source dir fails closed.
+        std::os::unix::fs::symlink(
+            src_jobs.join("0123456789abcdef.request"),
+            src_jobs.join("aaaaaaaaaaaaaaaa.request"),
+        )
+        .unwrap();
+        assert_eq!(
+            preserve_job_requests(&src_jobs, &dir.0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 }

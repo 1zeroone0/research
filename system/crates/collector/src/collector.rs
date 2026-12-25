@@ -6,9 +6,9 @@ use lab_primitives::{
     decode_hex_32, encode_hex, invalid_data_error, io_error, is_valid_checkpoint_name,
     is_valid_hex16, is_valid_relative_subpath, is_valid_run_name, is_valid_worker_id,
     job_content_hash, open_regular_nofollow, parse_run_number, read_frame_bounded,
-    read_truncated_excerpt, sha256_length_prefixed, wait_process_group_timeout,
-    write_file_atomic_with, write_frame, Journal, JournalAdmission, MAX_JOB_PAYLOAD_BYTES,
-    MAX_JOB_RESULT_BYTES, MAX_TURN_REQUEST_BYTES,
+    read_frame_bounded_exact, read_truncated_excerpt, sha256_length_prefixed,
+    wait_process_group_timeout, write_file_atomic_with, write_frame, Journal, JournalAdmission,
+    MAX_JOB_PAYLOAD_BYTES, MAX_JOB_RESULT_BYTES, MAX_TURN_REQUEST_BYTES,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -1304,6 +1304,44 @@ pub fn stream_remote_frame(
 // Replay Digest Verification
 // ============================================================================
 
+/// Path where the raw framed Inkling job input (`<head>\n<body>`) is persisted alongside its result.
+pub fn saved_input_path(state: &Path, run: &str, id: &str) -> PathBuf {
+    state.join("results").join(format!("{run}-{id}.input"))
+}
+
+/// Verifies a persisted `.input` frame matches `expected_hash` (`job_content_hash(&head, &body)`).
+pub fn verify_saved_input_frame(path: &Path, expected_hash: &[u8; 32]) -> io::Result<()> {
+    let (saved_head, saved_body) =
+        read_frame_bounded_exact(open_regular_nofollow(path)?, MAX_JOB_PAYLOAD_BYTES)?;
+    let actual = job_content_hash(&saved_head, &saved_body);
+    if actual != *expected_hash {
+        return Err(invalid_data_error(format!(
+            "saved input digest mismatch at {}: expected {}, got {}",
+            path.display(),
+            encode_hex(expected_hash),
+            encode_hex(&actual),
+        )));
+    }
+    Ok(())
+}
+
+/// Atomically persists the raw framed job input if absent, or verifies it matches `expected_hash`
+/// if already present (failing closed on tamper or symlinks).
+fn persist_or_verify_saved_input(
+    path: &Path,
+    head: &Value,
+    body: &[u8],
+    expected_hash: &[u8; 32],
+) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => verify_saved_input_frame(path, expected_hash),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            write_file_atomic_with(path, |f| write_frame(f, head, body))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Looks up the recorded `"output"` SHA-256 digest for a settled `(caller, key)` `"reply"` record
 /// in `journal_path`. Returns `Ok(None)` if the reply record omitted `"output"`, or fails closed
 /// with `InvalidData` if `"output"` is present but malformed.
@@ -2238,6 +2276,9 @@ impl InklingCollector {
         // Verify safetensors weights BEFORE admitting a fresh request into the WAL or running Python.
         let verified = self.verify_weights()?;
         let used_weights = Self::job_weights_map(&mode, &verified);
+
+        let saved_input = saved_input_path(&self.config.state, run, id);
+        persist_or_verify_saved_input(&saved_input, &head, &body, &input)?;
 
         let mut exec_error: Option<io::Error> = None;
         let reply_bytes = match journal.admit(caller, key, &input, invoke_what)? {
@@ -3222,7 +3263,7 @@ mod tests {
             )
             .unwrap();
 
-        // Untampered saved reply replays cleanly and stamps new worker_epoch.
+        // Untampered saved reply replays cleanly, stamps new worker_epoch, and persists exact .input.
         collector
             .process_job(&mut journal, "r0001", &req_id, 7)
             .unwrap();
@@ -3230,6 +3271,28 @@ mod tests {
             read_frame_bounded(File::open(&put_out).unwrap(), MAX_JOB_RESULT_BYTES).unwrap();
         assert_eq!(replayed_head["worker_epoch"], json!(7));
         assert_eq!(replayed_body, saved_body);
+        let input_path = saved_input_path(&state, "r0001", &req_id);
+        verify_saved_input_frame(&input_path, &req_hash).unwrap();
+        let (saved_in_head, saved_in_body) =
+            read_frame_bounded_exact(File::open(&input_path).unwrap(), MAX_JOB_PAYLOAD_BYTES)
+                .unwrap();
+        assert_eq!(saved_in_head["args"], req_head["args"]);
+        assert_eq!(saved_in_body, req_body);
+
+        // Tamper 1 byte in saved .input -> replay MUST fail closed with InvalidData!
+        let mut bad_in_body = req_body.clone();
+        bad_in_body[0] ^= 0x01;
+        write_file_atomic_with(&input_path, |f| write_frame(f, &req_head, &bad_in_body)).unwrap();
+        let err_in = collector
+            .process_job(&mut journal, "r0001", &req_id, 8)
+            .expect_err("tampered saved input must fail closed on replay");
+        assert_eq!(err_in.kind(), io::ErrorKind::InvalidData);
+        // Deleting .input and retrying re-persists exact verified input bytes.
+        fs::remove_file(&input_path).unwrap();
+        collector
+            .process_job(&mut journal, "r0001", &req_id, 8)
+            .unwrap();
+        verify_saved_input_frame(&input_path, &req_hash).unwrap();
 
         // Tamper 1 byte in saved reply archive -> replay MUST fail closed with InvalidData!
         let mut bad_body = saved_body.to_vec();

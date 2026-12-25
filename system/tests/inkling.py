@@ -236,6 +236,16 @@ if len(sys.argv) == 1: # the test
         assert put_head["exit"] == 3 and put_head["kind"] == "turn"
         invoke_ev = json.loads(open(f"{state_loop}/jobs.jsonl").readline())
         assert invoke_ev["event"] == "invoke" and invoke_ev["what"]["args"] == ["turn", "post"], f"bad invoke args: {invoke_ev}"
+        saved_in_path = f"{state_loop}/results/r0001-{jid}.input"
+        assert os.path.isfile(saved_in_path), f"missing persisted job input: {saved_in_path}"
+        with open(saved_in_path, "rb") as sf:
+            in_head = json.loads(sf.readline().decode())
+            in_body = sf.read()
+        assert in_body == req_body, "persisted .input body differs from request body"
+        in_h = hashlib.sha256()
+        for part in (json.dumps(in_head["args"], separators=(",", ":")).encode(), str(in_head["again"]).encode(), in_body):
+            in_h.update(struct.pack("<Q", len(part))); in_h.update(part)
+        assert in_h.hexdigest() == invoke_ev["input"], f"saved .input hash {in_h.hexdigest()} != journal {invoke_ev['input']}"
 
     # Regression 4: work.py parses 4+ digit run names (r9999 -> r10000 -> r16384).
     def test_work_py_run_number_regex():
