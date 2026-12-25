@@ -1202,6 +1202,16 @@ const HOST_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "M57",
+        desc: "a plan guesses the size of a slice that it can't read",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::a_plan_does_not_guess",
+        expected_reason: "a plan guessed the size of agents.slice",
+        real: "computer::slice_memory_max_mb(\"agents.slice\")?;",
+        wrong: "computer::slice_memory_max_mb(\"agents.slice\").unwrap_or(12 * 1024);",
+        ..PLAIN
+    },
+    Mutant {
         id: "M50",
         desc: "evidence is sealed while its computer is on",
         file: RUN_PLAN,

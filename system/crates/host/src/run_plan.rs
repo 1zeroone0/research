@@ -649,9 +649,9 @@ impl PlanRun {
         let plans_dir = state_root.join("plans");
         fs::create_dir_all(&plans_dir)?;
 
-        let lab_slice_max_mb = computer::slice_memory_max_mb("lab.slice").unwrap_or(36 * 1024);
-        let agents_slice_max_mb =
-            computer::slice_memory_max_mb("agents.slice").unwrap_or(12 * 1024);
+        // The WAL keeps these for good, so they are never guessed.
+        let lab_slice_max_mb = computer::slice_memory_max_mb("lab.slice")?;
+        let agents_slice_max_mb = computer::slice_memory_max_mb("agents.slice")?;
         let mut capacity = plan_capacity(&plan, lab_slice_max_mb, agents_slice_max_mb);
         let mut budget_cap = plan_budget_cap(&plan, &plan_val);
 

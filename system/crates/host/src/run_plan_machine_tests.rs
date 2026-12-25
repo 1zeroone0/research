@@ -350,6 +350,18 @@ fn a_plan_that_no_longer_fits_leaves_nothing_on() {
     is_at_rest(&m);
 }
 
+#[test]
+fn a_plan_does_not_guess_how_much_memory_there_is() {
+    for slice in ["lab.slice", "agents.slice"] {
+        let m = machine();
+        m.write("rules", &format!(r#"before() {{ case "$line" in *"MemoryMax {slice}") exit 1;; esac; }}"#));
+        assert!(!m.lab_host(&format!("run {PLAN}")).ok, "a plan guessed the size of {slice}");
+        assert!(!m.path(&format!("srv/lab/plans/{PLAN}.wal")).exists());
+        m.write("rules", "");
+        does(&m, &format!("run {PLAN}"));
+    }
+}
+
 /// More than 1,500 finished computers have the trace of every agent in one folder.
 #[test]
 fn a_computer_that_finished_in_the_old_layout_is_reused() {
