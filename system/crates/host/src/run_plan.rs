@@ -4,12 +4,20 @@
 //! - Acquires `FileWalStore::try_open_nonblocking` flock FIRST, then calls
 //!   `PlanWal::inspect_existing_locked` under the lock (zero pre-lock WAL reads).
 //! - Rejects permanently unschedulable nodes (slice RAM / pool capacity / budget cap) upfront.
-//! - Binds each owned run directory via `runs/{run}/plan.owner` (`O_CREAT|O_EXCL|O_NOFOLLOW`),
+//! - Binds each owned run directory via `runs/{run}/plan.owner`, which appears whole or not at all,
 //!   refusing to adopt, mutate, or stop an active/incomplete run owned by another plan.
-//! - Ensures `share@{run}` is active on recovery and before any `ask`.
+//! - After a restart, first finishes the starts and stops the last process left half done.
+//! - Ensures the guest answers and `share@{run}` is active on recovery and before any `ask`.
+//! - Launches computers side by side, one thread each, which only report back; the engine, its WAL
+//!   and every decision stay on one thread.
 //! - Never destroys healthy Linux VMs when Mac `.epoch-mac` bumps (fencing happens at `job-put`).
 //! - Always cleans up auxiliary systemd units on `start_run` failure and terminal settlement.
 //! - Charges real conservative measured/reserved cost on completion & failure.
+//!
+//! Names: a `computer_id` is the hash of a definition and is what a plan lists; a `run_name`
+//! (`r0001`) is the one place on this machine where that computer was made. State is looked up by the
+//! first and acted on by the second. A `node` is a computer's index in the sorted plan. An `attempt`
+//! counts the plan's launches, so several attempts at a node can have one `run_name`.
 
 use crate::{
     computer::{self, ComputerRun, RunIndex},
@@ -17,14 +25,14 @@ use crate::{
 };
 use lab_engine::engine::{
     CostModel, Engine, EngineConfig, ExitManifestDigest, FileMetricsSink, FileWalStore,
-    HostAdapter, HostSnapshot, LiveUnit, PlanIndex, PlanWal,
+    HostAdapter, HostSnapshot, Launch, Launched, LiveUnit, PlanIndex, PlanWal, TerminalFailure,
 };
 use lab_primitives::{
     constants::LAB_STATE_ROOT,
     hash::{encode_hex, sha256_length_prefixed},
     io::{
-        create_new_nofollow, exec_checked, fsync_dir, invalid_data_error, io_error,
-        open_regular_nofollow, unix_timestamp_ms, write_file_atomic,
+        exec_checked, fsync_dir, invalid_data_error, io_error, open_regular_nofollow,
+        unix_timestamp_ms, write_file_atomic,
     },
     schema::{agent_cli_memory_budget_mb, computer_id, vm_memory_budget_mb, RequestState},
 };
@@ -34,14 +42,20 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::CString,
     fs::{self, File},
-    io::{self, Cursor, Read, Write},
+    io::{self, Cursor, Read},
+    panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{mpsc, Arc, Mutex, PoisonError},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const PLAN_OWNER_FILE: &str = "plan.owner";
+/// Computers one plan launches side by side, so that its launches never wait for each other's build
+/// slots. The machine's memory is not promised here but in `computer::start_run`, for all plans.
+const LAUNCH_WIDTH: usize = computer::BUILD_SLOTS;
+const POLL: Duration = Duration::from_millis(200);
+const STOP_RETRY: Duration = Duration::from_secs(1);
 
 /// POSIX `EX_CONFIG` (`<sysexits.h>`): permanent configuration/plan error that systemd must
 /// never restart-loop (`RestartPreventExitStatus = 78` in `plan@.service`).
@@ -97,6 +111,9 @@ pub fn is_owned_by_other_plan(state_root: &Path, run_name: &str, plan_id: &str) 
 
 /// Atomically claims exclusive ownership of `runs/{run_name}/plan.owner` for `plan_id`.
 /// Fails closed if another `plan_id` already owns this run directory.
+///
+/// Needs no lock: the claim appears whole or not at all, one claimant wins, and only the owner, of
+/// which the plan's WAL lock allows one, ever replaces it.
 fn claim_or_verify_plan_owner(
     state_root: &Path,
     run_name: &str,
@@ -116,34 +133,37 @@ fn claim_or_verify_plan_owner(
             "computer_id": cid,
         })
     );
-
-    match create_new_nofollow(&path, 0o644) {
-        Ok(mut f) => {
-            f.write_all(payload.as_bytes())?;
-            f.sync_all()?;
-            fsync_dir(&run_dir)
+    if read_plan_owner(state_root, run_name)?.is_none() {
+        // Written beside it first, then linked: a link never replaces what is there.
+        let claim = run_dir.join(format!(".{PLAN_OWNER_FILE}.{plan_id}"));
+        write_file_atomic(&claim, payload.as_bytes())?;
+        let linked = fs::hard_link(&claim, &path);
+        fs::remove_file(&claim)?;
+        match linked {
+            Ok(()) => return fsync_dir(&run_dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let existing = read_plan_owner(state_root, run_name)?
-                .ok_or_else(|| io_error(format!("{} disappeared during claim", path.display())))?;
-            if existing["plan_id"].as_str() != Some(plan_id) {
-                return Err(io_error(format!(
-                    "run {run_name} is owned by plan {:?}, refusing claim by plan {plan_id}",
-                    existing["plan_id"]
-                )));
-            }
-            if existing["computer_id"].as_str().is_some_and(|c| c != cid) {
-                return Err(invalid_data_error(format!(
-                    "run {run_name} plan.owner computer_id mismatch"
-                )));
-            }
-            write_file_atomic(&path, payload.as_bytes())
-        }
-        Err(e) => Err(e),
     }
+    let existing = read_plan_owner(state_root, run_name)?
+        .ok_or_else(|| io_error(format!("{} disappeared during claim", path.display())))?;
+    if existing["plan_id"].as_str() != Some(plan_id) {
+        return Err(io_error(format!(
+            "run {run_name} is owned by plan {:?}, refusing claim by plan {plan_id}",
+            existing["plan_id"]
+        )));
+    }
+    if existing["computer_id"].as_str().is_some_and(|c| c != cid) {
+        return Err(invalid_data_error(format!(
+            "run {run_name} plan.owner computer_id mismatch"
+        )));
+    }
+    write_file_atomic(&path, payload.as_bytes())
 }
 
-/// Ensures `share@{run_name}` is running idempotently before any agent ask or recovery step.
+/// Ensures that `run_name` can be used and `share@{run_name}` is running, before any agent ask or
+/// recovery step. A guest whose kernel restarted has a new socket, which agents must be let into again.
+/// If we died while the computer was booting, this is also what finishes its start.
 fn ensure_share_active(run_name: &str) -> io::Result<()> {
     let unit = format!("share@{run_name}");
     computer::wait_until_ready(run_name)?;
@@ -151,6 +171,17 @@ fn ensure_share_active(run_name: &str) -> io::Result<()> {
         exec_checked("systemctl", ["start", &unit])?;
     }
     Ok(())
+}
+
+/// Runs `f` on each item at the same time and returns the results in the same order.
+fn side_by_side<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    thread::scope(|s| {
+        let threads: Vec<_> = items.iter().map(|item| s.spawn(|| f(item))).collect();
+        threads
+            .into_iter()
+            .map(|t| t.join().unwrap_or_else(|p| panic::resume_unwind(p)))
+            .collect()
+    })
 }
 
 /// Computes a deterministic SHA-256 artifact hash over `manifest.json` and sorted
@@ -361,10 +392,111 @@ pub struct SystemdHost {
     state_root: PathBuf,
     cost_model: CostModel,
     known_attempts: BTreeMap<usize, (u64, u64)>,
-    last_terminal_failures: BTreeMap<(usize, u64), String>,
+    last_terminal_failures: BTreeMap<(usize, u64), TerminalFailure>,
     failed_asks: BTreeSet<(usize, String)>,
-    saw_no_room: bool,
-    index: Mutex<RunIndex>,
+    index: Arc<Mutex<RunIndex>>,
+    reports: (mpsc::Sender<LaunchReport>, mpsc::Receiver<LaunchReport>),
+    /// Received, but not yet taken by the engine.
+    reported: Vec<LaunchReport>,
+}
+
+/// One launch, with all its thread needs.
+struct LaunchJob {
+    plan_id: String,
+    node: usize,
+    attempt: u64,
+    definition: Value,
+    state_root: PathBuf,
+    index: Arc<Mutex<RunIndex>>,
+}
+
+/// What a launch thread says when it ends.
+struct LaunchReport {
+    node: usize,
+    attempt: u64,
+    run: io::Result<String>,
+    /// The agents that couldn't be asked.
+    failed_asks: Vec<String>,
+}
+
+impl LaunchJob {
+    /// Makes, starts and first asks the computer. A panic counts as a failed launch, so that it
+    /// uses up retries: in the plan's thread it would come back each time the plan is started.
+    fn carry_out(&self) -> LaunchReport {
+        let mut failed_asks = Vec::new();
+        let run = panic::catch_unwind(AssertUnwindSafe(|| self.launch(&mut failed_asks)))
+            .unwrap_or_else(|_| Err(io_error("the launch panicked")));
+        LaunchReport { node: self.node, attempt: self.attempt, run, failed_asks }
+    }
+
+    fn launch(&self, failed_asks: &mut Vec<String>) -> io::Result<String> {
+        let cid = computer_id(&self.definition);
+        let run_name = computer::create_run_indexed(
+            Cursor::new(self.definition.to_string().into_bytes()),
+            &self.index,
+        )?;
+        let c = computer::inspect_run(&run_name)?;
+
+        // Read-only reuse of an already-completed immutable content-addressed run (even if
+        // originally created by an earlier finished plan, e.g. `tests/equivalence.py`).
+        if !c.active && c.is_complete() {
+            return Ok(run_name);
+        }
+
+        // For any active or incomplete run that this plan will start, ask, or stop, enforce
+        // exclusive ownership via `runs/{run}/plan.owner`.
+        claim_or_verify_plan_owner(
+            &self.state_root,
+            &run_name,
+            &self.plan_id,
+            self.node,
+            self.attempt,
+            &cid,
+        )?;
+
+        if !c.active && c.agents.values().any(|r| !r.is_empty()) {
+            return Ok(run_name);
+        }
+        if !c.active && lab::has_runtime_dir(&run_name) {
+            lab::stop_run(&run_name)?; // what an earlier start left
+        }
+        match computer::start_run(&run_name) {
+            Ok(true) => {}
+            Ok(false) => return Err(io::Error::new(io::ErrorKind::WouldBlock, "no room")),
+            Err(e) => {
+                stop_until_off(&run_name);
+                return Err(e);
+            }
+        }
+        if let Err(e) = ensure_share_active(&run_name) {
+            stop_until_off(&run_name);
+            return Err(e);
+        }
+        for (agent, agent_def) in self.definition["agents"].as_object().into_iter().flatten() {
+            let has_requests = agent_def["requests"].as_array().is_some_and(|r| !r.is_empty());
+            let asked_none = c.agents.get(agent).is_none_or(Vec::is_empty);
+            if has_requests && asked_none {
+                if let Err(e) = lab::launch_agent_request(&run_name, agent, 1) {
+                    eprintln!("{run_name} ask {agent} 1: {e}");
+                    failed_asks.push(agent.clone());
+                }
+            }
+        }
+        Ok(run_name)
+    }
+}
+
+/// Stops a computer whose launch failed. Only then may the launch end: once the WAL says that an
+/// attempt failed, nothing looks at its computer again.
+fn stop_until_off(run_name: &str) {
+    while let Err(e) = lab::stop_run(run_name) {
+        eprintln!("{run_name} stop: {e}");
+        // If systemd doesn't say, it may be on.
+        if !lab::is_systemd_unit_active(&format!("computer@{run_name}")).unwrap_or(true) {
+            return;
+        }
+        thread::sleep(STOP_RETRY);
+    }
 }
 
 impl SystemdHost {
@@ -380,25 +512,63 @@ impl SystemdHost {
             known_attempts,
             last_terminal_failures: BTreeMap::new(),
             failed_asks: BTreeSet::new(),
-            saw_no_room: false,
-            index: Mutex::new(RunIndex::default()),
+            index: Arc::default(),
+            reports: mpsc::channel(),
+            reported: Vec::new(),
         }
     }
 
     /// Scans every run, reparsing only manifests that changed since this plan's last scan.
-    pub fn list_runs(&mut self) -> io::Result<BTreeMap<String, ComputerRun>> {
+    pub fn list_runs(&self) -> io::Result<BTreeMap<String, ComputerRun>> {
         self.index
-            .get_mut()
+            .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .scan()
     }
 
-    pub fn take_saw_no_room(&mut self) -> bool {
-        std::mem::take(&mut self.saw_no_room)
+    /// Finishes what an earlier process of this plan was doing with its computers when it died:
+    /// starts still under way, and stops that left something on. Called before anything else.
+    pub fn take_up_computers(&self, plan_id: &str) -> io::Result<()> {
+        let runs = self.list_runs()?;
+        let mut ours = Vec::new();
+        for node in self.known_attempts.keys() {
+            if let Some(c) = runs.get(&self.plan.computer_ids[*node]) {
+                // Someone else may be starting one that has no owner.
+                let owner = read_plan_owner(&self.state_root, &c.run)?;
+                if owner.is_some_and(|o| o["plan_id"].as_str() == Some(plan_id)) {
+                    ours.push(c);
+                }
+            }
+        }
+        side_by_side(&ours, |c| {
+            let done = if c.active {
+                ensure_share_active(&c.run).or_else(|e| {
+                    if c.agents.values().any(|reqs| !reqs.is_empty()) {
+                        return Err(e); // its agents may still be at work
+                    }
+                    eprintln!("{}: {e}", c.run);
+                    lab::stop_run(&c.run)
+                })
+            } else if lab::has_runtime_dir(&c.run) {
+                lab::stop_run(&c.run)
+            } else {
+                Ok(())
+            };
+            if let Err(e) = done {
+                eprintln!("{}: {e}", c.run);
+            }
+        });
+        Ok(())
     }
 
     pub fn take_failed_asks(&mut self) -> BTreeSet<(usize, String)> {
         std::mem::take(&mut self.failed_asks)
+    }
+
+    /// Sleeps for `at_most`, or until a launch ends.
+    fn wait_for_launch(&mut self, at_most: Duration) {
+        // It can't be disconnected: this host holds a sender.
+        self.reported.extend(self.reports.1.recv_timeout(at_most));
     }
 }
 
@@ -425,24 +595,26 @@ impl HostAdapter for SystemdHost {
                 .flatten()
                 .any(|r| *r == RequestState::Running);
             if c.active || any_running {
-                if c.active {
-                    ensure_share_active(&c.run)?;
-                }
                 snap.live_units.push(LiveUnit {
                     node,
                     attempt,
                     worker_epoch,
                     run_name: c.run.clone(),
                 });
-            } else if c.is_complete() {
+                continue;
+            }
+            if c.agents.values().all(Vec::is_empty) {
+                continue;
+            }
+            let cost_micros = estimate_attempt_cost_micros(
+                &self.state_root,
+                &c.run,
+                c,
+                &self.plan.specs[node],
+                &self.cost_model,
+            );
+            if c.is_complete() {
                 let artifact_hash = compute_run_artifact_hash(&self.state_root, &c.run)?;
-                let cost_micros = estimate_attempt_cost_micros(
-                    &self.state_root,
-                    &c.run,
-                    c,
-                    &self.plan.specs[node],
-                    &self.cost_model,
-                );
                 snap.completed_artifacts.insert(
                     (node, attempt),
                     ExitManifestDigest {
@@ -450,9 +622,10 @@ impl HostAdapter for SystemdHost {
                         artifact_hash,
                     },
                 );
-            } else if c.agents.values().any(|reqs| !reqs.is_empty()) {
+            } else {
+                let reason = "agent_failed_or_unknown".to_owned();
                 self.last_terminal_failures
-                    .insert((node, attempt), "agent_failed_or_unknown".to_owned());
+                    .insert((node, attempt), TerminalFailure { reason, cost_micros });
             }
         }
         Ok(snap)
@@ -461,73 +634,36 @@ impl HostAdapter for SystemdHost {
     fn probe_terminal_failures(
         &mut self,
         _plan_id: &str,
-    ) -> io::Result<BTreeMap<(usize, u64), String>> {
+    ) -> io::Result<BTreeMap<(usize, u64), TerminalFailure>> {
         Ok(self.last_terminal_failures.clone())
     }
 
-    fn spawn_attempt(
-        &mut self,
-        plan_id: &str,
-        node: usize,
-        attempt: u64,
-        worker_epoch: u64,
-        def: &Value,
-    ) -> io::Result<String> {
-        self.known_attempts.insert(node, (attempt, worker_epoch));
-        let cid = computer_id(def);
-        let run_name = computer::create_run_indexed(
-            Cursor::new(def.to_string().into_bytes()),
-            &self.index,
-        )?;
-        let c = computer::inspect_run(&run_name)?;
+    fn begin_launch(&mut self, launch: Launch<'_>) {
+        let (node, attempt) = (launch.node, launch.attempt);
+        self.known_attempts.insert(node, (attempt, launch.worker_epoch));
+        let job = LaunchJob {
+            plan_id: launch.plan_id.to_owned(),
+            node,
+            attempt,
+            definition: launch.definition.clone(),
+            state_root: self.state_root.clone(),
+            index: Arc::clone(&self.index),
+        };
+        let report = self.reports.0.clone();
+        thread::spawn(move || {
+            // Nobody listens once the plan has ended with an error.
+            let _ = report.send(job.carry_out());
+        });
+    }
 
-        // Read-only reuse of an already-completed immutable content-addressed run (even if
-        // originally created by an earlier finished plan, e.g. `tests/equivalence.py`).
-        if !c.active && c.is_complete() {
-            return Ok(run_name);
+    fn take_launched(&mut self) -> Vec<Launched> {
+        self.reported.extend(self.reports.1.try_iter());
+        let mut launched = Vec::new();
+        for LaunchReport { node, attempt, run, failed_asks } in self.reported.drain(..) {
+            self.failed_asks.extend(failed_asks.into_iter().map(|agent| (node, agent)));
+            launched.push(Launched { node, attempt, run });
         }
-
-        // For any active or incomplete run that this plan will start, ask, or stop, enforce
-        // exclusive ownership via `runs/{run}/plan.owner` under `/srv/lab/.lock`.
-        {
-            let _lock = computer::acquire_lab_lock()?;
-            claim_or_verify_plan_owner(&self.state_root, &run_name, plan_id, node, attempt, &cid)?;
-        }
-
-        if !c.active && c.agents.values().any(|r| !r.is_empty()) {
-            return Ok(run_name);
-        }
-        if !c.active {
-            lab::stop_run(&run_name)?;
-        }
-        match computer::start_run(&run_name) {
-            Ok(true) => {}
-            Ok(false) => {
-                self.saw_no_room = true;
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, "no room"));
-            }
-            Err(e) => {
-                let _ = lab::stop_run(&run_name);
-                return Err(e);
-            }
-        }
-        if let Err(e) = ensure_share_active(&run_name) {
-            let _ = lab::stop_run(&run_name);
-            return Err(e);
-        }
-        if let Some(agent_defs) = def["agents"].as_object() {
-            for (agent, adef) in agent_defs {
-                let has_requests = adef["requests"].as_array().is_some_and(|r| !r.is_empty());
-                let asked_none = c.agents.get(agent).is_none_or(Vec::is_empty);
-                if has_requests && asked_none {
-                    if let Err(e) = lab::launch_agent_request(&run_name, agent, 1) {
-                        eprintln!("{run_name} ask {agent} 1: {e}");
-                        self.failed_asks.insert((node, agent.clone()));
-                    }
-                }
-            }
-        }
-        Ok(run_name)
+        launched
     }
 
     fn stop_attempt(
@@ -566,268 +702,372 @@ fn disk_thresholds_for(dir: &Path) -> (u64, u64) {
     (floor, resume)
 }
 
+type HostEngine = Engine<FileWalStore, SystemdHost, FileMetricsSink>;
+
 /// Executes a plan using `Engine<FileWalStore, SystemdHost, FileMetricsSink>`.
 pub fn run_plan(plan_path: &str) -> io::Result<()> {
-    let raw_plan = fs::read(plan_path)?;
-    let plan_val: Value = serde_json::from_slice(&raw_plan)
-        .map_err(|e| config_error(format!("invalid plan JSON {plan_path}: {e}")))?;
-    let cost_model = CostModel::default();
-    let plan = PlanIndex::from_plan_value(&plan_val, &cost_model)
-        .map_err(|e| config_error(format!("invalid plan {plan_path}: {e}")))?;
+    let mut run = PlanRun::open(plan_path, Path::new(LAB_STATE_ROOT))?;
+    run.carry_out()?;
+    mark_plan_ended(plan_path)?;
+    let (computers, finished) = run.count_finished();
+    println!("{}", json!({"computers": computers, "finished": finished}));
+    Ok(())
+}
 
-    let state_root = PathBuf::from(LAB_STATE_ROOT);
-    let plans_dir = state_root.join("plans");
-    fs::create_dir_all(&plans_dir)?;
-    let wal_path = plans_dir.join(format!("{}.wal", plan.plan_id));
-    let metrics_path = plans_dir.join(format!("{}.metrics.jsonl", plan.plan_id));
+/// A plan being carried out: the engine that decides, and what this process learned on the way.
+struct PlanRun {
+    engine: HostEngine,
+    plan_id: String,
+    state_root: PathBuf,
+    cost_model: CostModel,
+    /// Agents of a node that could not be asked. They are not asked again.
+    unaskable: BTreeSet<(usize, String)>,
+}
 
-    let lab_slice_max_mb = computer::slice_memory_max_mb("lab.slice").unwrap_or(40 * 1024);
-    let agents_slice_max_mb = computer::slice_memory_max_mb("agents.slice").unwrap_or(12 * 1024);
+/// An active attempt whose launch has ended.
+struct ActiveAttempt {
+    node: usize,
+    attempt: u64,
+    worker_epoch: u64,
+    computer_id: String,
+    run_name: String,
+}
+
+/// An active attempt that has nothing running and nothing left to ask.
+struct EndedAttempt<'a> {
+    at: &'a ActiveAttempt,
+    run: &'a ComputerRun,
+    owned_by_other_plan: bool,
+}
+
+/// What asking the next requests of a computer came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    /// At least one agent was given its next request.
+    More,
+    /// No agent is waiting for a request, or none could be given one.
+    Nothing,
+    /// Agents wait, but they couldn't read each other's conversations yet. Look again later.
+    WaitForShare,
+}
+
+impl PlanRun {
+    /// Reads and checks the plan, then opens its WAL and reconciles it with this machine.
+    fn open(plan_path: &str, state_root: &Path) -> io::Result<Self> {
+        let raw_plan = fs::read(plan_path)?;
+        let plan_val: Value = serde_json::from_slice(&raw_plan)
+            .map_err(|e| config_error(format!("invalid plan JSON {plan_path}: {e}")))?;
+        let cost_model = CostModel::default();
+        let plan = PlanIndex::from_plan_value(&plan_val, &cost_model)
+            .map_err(|e| config_error(format!("invalid plan {plan_path}: {e}")))?;
+        let plan_id = plan.plan_id.clone();
+
+        let plans_dir = state_root.join("plans");
+        fs::create_dir_all(&plans_dir)?;
+
+        let lab_slice_max_mb = computer::slice_memory_max_mb("lab.slice").unwrap_or(40 * 1024);
+        let agents_slice_max_mb =
+            computer::slice_memory_max_mb("agents.slice").unwrap_or(12 * 1024);
+        let mut capacity = plan_capacity(&plan, lab_slice_max_mb, agents_slice_max_mb);
+        let mut budget_cap = plan_budget_cap(&plan, &plan_val);
+
+        // Lock WAL FIRST (non-blocking exclusive flock), then inspect existing header/active state
+        // strictly under the acquired lock.
+        let store = FileWalStore::try_open_nonblocking(&plans_dir.join(format!("{plan_id}.wal")))?;
+        let mut known_attempts: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+        if let Some(existing) = PlanWal::inspect_existing_locked(&store, &plan)? {
+            capacity = existing.capacity;
+            budget_cap = existing.budget_cap;
+            for (node, meta) in existing.active_meta {
+                known_attempts.insert(node, (meta.attempt, meta.worker_epoch));
+            }
+        }
+        validate_plan_schedulable(
+            &plan,
+            lab_slice_max_mb,
+            agents_slice_max_mb,
+            capacity,
+            budget_cap,
+        )?;
+
+        let (disk_floor_bytes, disk_resume_bytes) = disk_thresholds_for(&plans_dir);
+        let cfg = EngineConfig {
+            capacity,
+            budget_cap,
+            max_retries: 1,
+            stall_timeout_ms: u64::MAX / 4, // never: research work has no time limit
+            disk_floor_bytes,
+            disk_resume_bytes,
+            backoff_base_ms: 5_000,
+            backoff_max_ms: 300_000,
+            mac_worker_id: "mac".to_owned(),
+            launch_width: LAUNCH_WIDTH,
+            no_room_retry_ms: 1_000,
+        };
+        let metrics = FileMetricsSink::open(&plans_dir.join(format!("{plan_id}.metrics.jsonl")))?;
+        let host = SystemdHost::for_plan(plan.clone(), state_root, known_attempts);
+        host.take_up_computers(&plan_id)?;
+        Ok(Self {
+            engine: Engine::open(plan, store, host, metrics, cfg, unix_timestamp_ms())?,
+            plan_id,
+            state_root: state_root.to_path_buf(),
+            cost_model,
+            unaskable: BTreeSet::new(),
+        })
+    }
+
+    /// Launches what is ready, asks and settles what is active, until nothing more can happen.
+    fn carry_out(&mut self) -> io::Result<()> {
+        loop {
+            self.engine.tick(unix_timestamp_ms())?;
+            self.unaskable
+                .extend(self.engine.host_mut().take_failed_asks());
+            if self.engine.is_done() || (!self.engine.has_active() && self.engine.is_quiescent()) {
+                return Ok(());
+            }
+            // What ended may have made room, or be what another computer inherits from.
+            if !self.poll_active()? {
+                self.engine.host_mut().wait_for_launch(POLL);
+            }
+        }
+    }
+
+    /// The attempts that have a run, on or off. One still being launched has none yet, and is left alone.
+    fn active_attempts(&self) -> Vec<ActiveAttempt> {
+        self.engine
+            .active_meta()
+            .iter()
+            .filter_map(|(&node, meta)| {
+                Some(ActiveAttempt {
+                    node,
+                    attempt: meta.attempt,
+                    worker_epoch: meta.worker_epoch,
+                    computer_id: self.engine.plan().computer_ids[node].clone(),
+                    run_name: meta.run_name.clone()?,
+                })
+            })
+            .collect()
+    }
+
+    /// Looks once at every active attempt. Returns whether any of them was settled.
+    fn poll_active(&mut self) -> io::Result<bool> {
+        let active = self.active_attempts();
+        if active.is_empty() {
+            return Ok(false);
+        }
+        let runs = self.engine.host().list_runs()?;
+        let mut any_settled = false;
+        let mut ended = Vec::new();
+        for at in &active {
+            // The computer may since have been discarded, and even made again under another name.
+            let run = runs
+                .get(&at.computer_id)
+                .filter(|c| c.run == at.run_name);
+            let Some(run) = run else {
+                let recorded = self.engine.on_attempt_failed(
+                    at.node,
+                    at.attempt,
+                    at.worker_epoch,
+                    0,
+                    false,
+                    "run_missing_or_discarded",
+                    unix_timestamp_ms(),
+                )?;
+                assert!(recorded, "attempt {} at {} was active", at.attempt, at.run_name);
+                any_settled = true;
+                continue;
+            };
+            let asked = self.ask_next_requests(at.node, run);
+            if asked == Asked::WaitForShare {
+                continue;
+            }
+            if asked == Asked::More || is_any_request_running(run) {
+                self.engine
+                    .on_heartbeat(at.node, at.attempt, unix_timestamp_ms());
+                continue;
+            }
+            ended.push(EndedAttempt {
+                at,
+                run,
+                owned_by_other_plan: is_owned_by_other_plan(
+                    &self.state_root,
+                    &run.run,
+                    &self.plan_id,
+                )?,
+            });
+        }
+        Ok(self.settle(&ended)? || any_settled)
+    }
+
+    /// Gives every agent that has finished what it was asked its next request.
+    fn ask_next_requests(&mut self, node: usize, c: &ComputerRun) -> Asked {
+        if !c.active {
+            return Asked::Nothing;
+        }
+        let run_name = &c.run;
+        let next: Vec<(String, usize)> = next_requests(c)
+            .into_iter()
+            .filter(|(agent, _)| !self.unaskable.contains(&(node, agent.clone())))
+            .collect();
+        // The scan that opened this round is recent enough to leave a working share alone. Before
+        // an ask, systemd is asked again.
+        if !next.is_empty() || !c.share_active {
+            if let Err(e) = ensure_share_active(run_name) {
+                eprintln!("{run_name} share@{run_name} not active: {e}");
+                return if next.is_empty() {
+                    Asked::Nothing
+                } else {
+                    Asked::WaitForShare
+                };
+            }
+        }
+        let mut asked = Asked::Nothing;
+        for (agent, n) in next {
+            match lab::launch_agent_request(run_name, &agent, n) {
+                Ok(()) => asked = Asked::More,
+                Err(e) => {
+                    eprintln!("{run_name} ask {agent} {n}: {e}");
+                    self.unaskable.insert((node, agent));
+                }
+            }
+        }
+        asked
+    }
+
+    /// Stops the computers of ended attempts side by side, then records each outcome in the WAL.
+    /// Returns whether any was recorded. While a computer is on, its attempt stays active: once the
+    /// WAL says it ended, nothing would stop it after a crash. One that won't stop is tried again.
+    fn settle(&mut self, ended: &[EndedAttempt<'_>]) -> io::Result<bool> {
+        // One that is off may still have its auxiliary units (`net@`, `queue@`, `trace@`).
+        let stops = side_by_side(ended, |e| {
+            if e.owned_by_other_plan {
+                Ok(())
+            } else {
+                lab::stop_run(&e.run.run)
+            }
+        });
+        let mut any_settled = false;
+        for (e, stopped) in ended.iter().zip(stops) {
+            if let Err(err) = stopped {
+                eprintln!("{} stop: {err}", e.run.run);
+                if e.run.active {
+                    continue;
+                }
+            }
+            self.record_outcome(e)?;
+            any_settled = true;
+        }
+        Ok(any_settled)
+    }
+
+    fn record_outcome(&mut self, e: &EndedAttempt<'_>) -> io::Result<()> {
+        let (at, c, run_name) = (e.at, e.run, e.run.run.as_str());
+        let now_ms = unix_timestamp_ms();
+        for pool in detect_rate_limited_pools(&self.state_root, run_name, c) {
+            self.engine.on_provider_rate_limit(pool, 0, now_ms);
+        }
+        let cost_micros = estimate_attempt_cost_micros(
+            &self.state_root,
+            run_name,
+            c,
+            &self.engine.plan().specs[at.node],
+            &self.cost_model,
+        );
+        let recorded = if c.is_complete() {
+            for pool in agent_pools_for(&c.definition) {
+                self.engine.on_provider_success(pool);
+            }
+            let artifact_hash = compute_run_artifact_hash(&self.state_root, run_name)?;
+            self.engine.on_completion(
+                at.node,
+                at.attempt,
+                at.worker_epoch,
+                cost_micros,
+                artifact_hash,
+                now_ms,
+            )?
+        } else {
+            self.engine.on_attempt_failed(
+                at.node,
+                at.attempt,
+                at.worker_epoch,
+                cost_micros,
+                false,
+                "agent_failed_or_unknown",
+                now_ms,
+            )?
+        };
+        assert!(recorded, "attempt {} at {run_name} was active", at.attempt);
+        Ok(())
+    }
+
+    /// How many computers the plan has, and how many of them finished.
+    fn count_finished(&self) -> (usize, usize) {
+        let core = self.engine.core();
+        let finished = (0..core.len())
+            .filter(|&i| matches!(core.state(i), NodeState::Published { .. }))
+            .count();
+        (core.len(), finished)
+    }
+}
+
+fn is_any_request_running(c: &ComputerRun) -> bool {
+    c.agents
+        .values()
+        .flatten()
+        .any(|r| *r == RequestState::Running)
+}
+
+/// The next request, counted from 1, of every agent that has one and has finished all before it.
+fn next_requests(c: &ComputerRun) -> Vec<(String, usize)> {
+    c.agents
+        .iter()
+        .filter(|(agent, asked)| {
+            let total = c.definition["agents"][agent.as_str()]["requests"]
+                .as_array()
+                .map_or(0, Vec::len);
+            asked.len() < total && asked.iter().all(|r| *r == RequestState::Finished)
+        })
+        .map(|(agent, asked)| (agent.clone(), asked.len() + 1))
+        .collect()
+}
+
+/// What a new plan may use at once. A plan that was started keeps the capacity its WAL records.
+fn plan_capacity(plan: &PlanIndex, lab_slice_max_mb: u64, agents_slice_max_mb: u64) -> PoolCounts {
     let max_agents = (agents_slice_max_mb / 512).max(1);
-    let inkling_slots = (plan.specs.len() as u64).max(1024);
-    let mut capacity = PoolCounts {
+    PoolCounts {
         vm_ram: lab_slice_max_mb,
         claude: max_agents,
         codex: max_agents,
         agy: max_agents,
-        inkling: inkling_slots,
-    };
-    let mut budget_cap = plan_val["budget_cap_micros"].as_u64().unwrap_or_else(|| {
+        inkling: (plan.specs.len() as u64).max(1024),
+    }
+}
+
+/// The plan's own cap, or four times what every computer could cost once.
+fn plan_budget_cap(plan: &PlanIndex, plan_val: &Value) -> u64 {
+    plan_val["budget_cap_micros"].as_u64().unwrap_or_else(|| {
         plan.specs
             .iter()
             .fold(0u64, |acc, s| acc.saturating_add(s.max_cost_micros))
             .saturating_mul(4)
             .max(1_000_000_000)
-    });
+    })
+}
 
-    // Lock WAL FIRST (non-blocking exclusive flock), then inspect existing header/active state
-    // strictly under the acquired lock.
-    let store = FileWalStore::try_open_nonblocking(&wal_path)?;
-    let mut known_attempts: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
-    if let Some(existing) = PlanWal::inspect_existing_locked(&store, &plan)? {
-        capacity = existing.capacity;
-        budget_cap = existing.budget_cap;
-        for (node, meta) in existing.active_meta {
-            known_attempts.insert(node, (meta.attempt, meta.worker_epoch));
-        }
-    }
-
-    validate_plan_schedulable(&plan, lab_slice_max_mb, agents_slice_max_mb, capacity, budget_cap)?;
-
-    let (disk_floor_bytes, disk_resume_bytes) = disk_thresholds_for(&plans_dir);
-    let cfg = EngineConfig {
-        capacity,
-        budget_cap,
-        max_retries: 1,
-        stall_timeout_ms: u64::MAX / 4,
-        disk_floor_bytes,
-        disk_resume_bytes,
-        backoff_base_ms: 5_000,
-        backoff_max_ms: 300_000,
-        mac_worker_id: "mac".to_owned(),
-    };
-
-    let metrics = FileMetricsSink::open(&metrics_path)?;
-    let host = SystemdHost::for_plan(plan.clone(), &state_root, known_attempts);
-    let mut engine = Engine::open(plan, store, host, metrics, cfg, unix_timestamp_ms())?;
-
-    let mut next_admit_at = Instant::now();
-    let mut ask_failed_agents: BTreeSet<(usize, String)> = BTreeSet::new();
-
-    loop {
-        let now_ms = unix_timestamp_ms();
-
-        if Instant::now() >= next_admit_at {
-            engine.tick(now_ms)?;
-            for pair in engine.host_mut().take_failed_asks() {
-                ask_failed_agents.insert(pair);
-            }
-            if engine.host_mut().take_saw_no_room() {
-                next_admit_at = Instant::now() + Duration::from_secs(1);
-            }
-        }
-
-        if engine.is_done() || (!engine.has_active() && engine.is_quiescent()) {
-            break;
-        }
-
-        let active_nodes: Vec<(usize, u64, u64, Option<String>)> = (0..engine.core().len())
-            .filter_map(|node| match engine.core().state(node) {
-                NodeState::Active { attempt } => {
-                    let meta = engine.active_meta().get(&node)?;
-                    Some((node, attempt, meta.worker_epoch, meta.run_name.clone()))
-                }
-                _ => None,
-            })
-            .collect();
-
-        if !active_nodes.is_empty() {
-            let all_runs = engine.host_mut().list_runs()?;
-            let plan_id = engine.plan().plan_id.clone();
-            let mut any_settled = false;
-
-            for (node, attempt, worker_epoch, run_name_opt) in active_nodes {
-                let cid = &engine.plan().computer_ids[node];
-                let Some(c) = all_runs.get(cid) else {
-                    let _ = engine.on_attempt_failed(
-                        node,
-                        attempt,
-                        worker_epoch,
-                        0,
-                        false,
-                        "run_missing_or_discarded",
-                        unix_timestamp_ms(),
-                    )?;
-                    any_settled = true;
-                    continue;
-                };
-                let run_name = run_name_opt.as_deref().unwrap_or(&c.run);
-
-                let mut asked_new = false;
-                let mut defer_for_share = false;
-                if c.active {
-                    let has_askable = c.definition["agents"].as_object().is_some_and(|agent_defs| {
-                        agent_defs.iter().any(|(agent, def)| {
-                            if ask_failed_agents.contains(&(node, agent.clone())) {
-                                return false;
-                            }
-                            let total = def["requests"].as_array().map_or(0, Vec::len);
-                            let asked = c.agents.get(agent).map_or(&[][..], Vec::as_slice);
-                            asked.len() < total
-                                && asked.iter().all(|r| *r == RequestState::Finished)
-                        })
-                    });
-                    // The scan that opened this iteration is recent enough to leave a working share
-                    // alone. Before an ask, systemd is asked again.
-                    let share_seen = !has_askable && c.share_active && c.run == run_name;
-                    let share = if share_seen { Ok(()) } else { ensure_share_active(run_name) };
-                    if let Err(e) = share {
-                        eprintln!("{run_name} share@{run_name} not active: {e}");
-                        if has_askable {
-                            defer_for_share = true;
-                        }
-                    } else if let Some(agent_defs) = c.definition["agents"].as_object() {
-                        for (agent, def) in agent_defs {
-                            if ask_failed_agents.contains(&(node, agent.clone())) {
-                                continue;
-                            }
-                            let total = def["requests"].as_array().map_or(0, Vec::len);
-                            let asked = c.agents.get(agent).map_or(&[][..], Vec::as_slice);
-                            if asked.len() < total
-                                && asked.iter().all(|r| *r == RequestState::Finished)
-                            {
-                                let next_n = asked.len() + 1;
-                                match lab::launch_agent_request(run_name, agent, next_n) {
-                                    Ok(()) => {
-                                        asked_new = true;
-                                    }
-                                    Err(e) => {
-                                        eprintln!("{run_name} ask {agent} {next_n}: {e}");
-                                        ask_failed_agents.insert((node, agent.clone()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if defer_for_share {
-                    continue;
-                }
-
-                let any_running = asked_new
-                    || c.agents
-                        .values()
-                        .flatten()
-                        .any(|r| *r == RequestState::Running);
-
-                if any_running {
-                    engine.on_heartbeat(node, attempt, unix_timestamp_ms());
-                    continue;
-                }
-
-                let settle_ms = unix_timestamp_ms();
-                for pool in detect_rate_limited_pools(&state_root, run_name, c) {
-                    engine.on_provider_rate_limit(pool, 0, settle_ms);
-                }
-
-                let actual_cost = estimate_attempt_cost_micros(
-                    &state_root,
-                    run_name,
-                    c,
-                    &engine.plan().specs[node],
-                    &cost_model,
-                );
-                let foreign_owner = is_owned_by_other_plan(&state_root, run_name, &plan_id)?;
-
-                if c.is_complete() {
-                    if !foreign_owner {
-                        if c.active {
-                            if let Err(e) = lab::stop_run(run_name) {
-                                eprintln!("{run_name} stop: {e}");
-                                continue;
-                            }
-                        } else {
-                            // Always tear down residual auxiliary units (`net@`, `queue@`, `trace@`).
-                            let _ = lab::stop_run(run_name);
-                        }
-                    }
-                    for pool in agent_pools_for(&c.definition) {
-                        engine.on_provider_success(pool);
-                    }
-                    let artifact_hash = compute_run_artifact_hash(&state_root, run_name)?;
-                    engine.on_completion(
-                        node,
-                        attempt,
-                        worker_epoch,
-                        actual_cost,
-                        artifact_hash,
-                        settle_ms,
-                    )?;
-                } else {
-                    if !foreign_owner && !c.active {
-                        let _ = lab::stop_run(run_name);
-                    }
-                    engine.on_attempt_failed(
-                        node,
-                        attempt,
-                        worker_epoch,
-                        actual_cost,
-                        false,
-                        "agent_failed_or_unknown",
-                        settle_ms,
-                    )?;
-                }
-                any_settled = true;
-            }
-            if any_settled {
-                next_admit_at = Instant::now();
-                continue;
-            }
-        }
-
-        thread::sleep(Duration::from_millis(200));
-    }
-
+/// Removes the `.on` mark that makes `lab resume` carry the plan on after a reboot.
+fn mark_plan_ended(plan_path: &str) -> io::Result<()> {
     let on_path = Path::new(plan_path).with_extension("on");
     match fs::remove_file(&on_path) {
         Ok(()) => {
-            if let Some(parent) = on_path.parent() {
-                if let Ok(dir) = File::open(parent) {
-                    let _ = dir.sync_all();
-                }
+            if let Some(dir) = on_path.parent().and_then(|p| File::open(p).ok()) {
+                let _ = dir.sync_all();
             }
+            Ok(())
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
-
-    let computers = engine.plan().computer_ids.len();
-    let finished = (0..engine.core().len())
-        .filter(|&i| matches!(engine.core().state(i), NodeState::Published { .. }))
-        .count();
-    println!("{}", json!({"computers": computers, "finished": finished}));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -886,6 +1126,14 @@ mod tests {
         claim_or_verify_plan_owner(&dir.0, "r0001", "aaaaaaaaaaaaaaaa", 0, 2, "1111111111111111")
             .unwrap();
 
+        // What a claim cut off by a crash leaves is not a claim.
+        fs::create_dir_all(dir.0.join("runs/r0002")).unwrap();
+        fs::write(dir.0.join("runs/r0002/.plan.owner.aaaaaaaaaaaaaaaa"), b"{\"pla").unwrap();
+        assert!(!is_owned_by_other_plan(&dir.0, "r0002", "bbbbbbbbbbbbbbbb").unwrap());
+        claim_or_verify_plan_owner(&dir.0, "r0002", "bbbbbbbbbbbbbbbb", 0, 1, "1111111111111111")
+            .unwrap();
+        assert!(is_owned_by_other_plan(&dir.0, "r0002", "aaaaaaaaaaaaaaaa").unwrap());
+
         // Different plan MUST be rejected.
         assert!(claim_or_verify_plan_owner(
             &dir.0,
@@ -896,6 +1144,68 @@ mod tests {
             "1111111111111111"
         )
         .is_err());
+    }
+
+    #[test]
+    fn of_many_plans_claiming_a_run_at_once_one_wins_and_none_sees_half_a_claim() {
+        let dir = TempDir::new("contest");
+        for round in 0..50 {
+            let run = format!("r{round:04}");
+            fs::create_dir_all(dir.0.join("runs").join(&run)).unwrap();
+            let start = std::sync::Barrier::new(8);
+            let plans: Vec<String> = (0..8).map(|i| format!("{i:016x}")).collect();
+            let claims = side_by_side(&plans, |plan| {
+                start.wait();
+                claim_or_verify_plan_owner(&dir.0, &run, plan, 0, 1, "1111111111111111")
+            });
+            let owner = read_plan_owner(&dir.0, &run).unwrap().unwrap();
+            for (plan, claim) in plans.iter().zip(claims) {
+                let won = owner["plan_id"] == plan.as_str();
+                match claim {
+                    Ok(()) => assert!(won, "{plan} claimed {run}, which is {owner}"),
+                    Err(e) => assert!(!won && e.to_string().contains("is owned by plan"), "{e}"),
+                }
+            }
+            let left = fs::read_dir(dir.0.join("runs").join(&run)).unwrap().count();
+            assert_eq!(left, 1, "only plan.owner stays");
+        }
+    }
+
+    #[test]
+    fn side_by_side_runs_at_once_and_keeps_the_order() {
+        // Nobody passes the barrier unless all are running at the same time.
+        let all = std::sync::Barrier::new(LAUNCH_WIDTH);
+        let items: Vec<usize> = (0..LAUNCH_WIDTH).collect();
+        let doubled = side_by_side(&items, |i| {
+            all.wait();
+            i * 2
+        });
+        assert_eq!(doubled, items.iter().map(|i| i * 2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_agent_is_asked_in_order_and_only_after_all_before_it_finished() {
+        use RequestState::{Failed, Finished, Running, Unknown};
+        let requests = |n: usize| json!({"cli": "shell", "requests": vec!["go"; n]});
+        let asked = |a: &[RequestState], b: &[RequestState]| {
+            let c = ComputerRun {
+                run: "r0001".to_owned(),
+                active: true,
+                share_active: true,
+                definition: json!({"agents": {"a": requests(3), "b": requests(1)}}).into(),
+                agents: BTreeMap::from([("a".to_owned(), a.to_vec()), ("b".to_owned(), b.to_vec())]),
+            };
+            let next: Vec<String> =
+                next_requests(&c).iter().map(|(agent, n)| format!("{agent}{n}")).collect();
+            next.join(" ")
+        };
+        assert_eq!(asked(&[], &[]), "a1 b1");
+        assert_eq!(asked(&[Finished], &[Running]), "a2");
+        assert_eq!(asked(&[Finished, Finished, Finished], &[Finished]), "");
+        // Never past one that is running, failed, or whose outcome was cut off.
+        for stuck in [Running, Failed(1), Unknown] {
+            assert_eq!(asked(&[Finished, stuck.clone()], &[stuck]), "");
+        }
     }
 
     #[test]

@@ -10,11 +10,11 @@
 //! - Every failure prints a copy-pasteable reproducer (`LAB_SIM_SCENARIO` + `LAB_SIM_SEED`).
 
 use crate::engine::{
-    verify_wal_bytes, Engine, EngineConfig, ExitManifestDigest, HostAdapter, HostSnapshot,
+    verify_wal_bytes, Engine, EngineConfig, ExitManifestDigest, HostAdapter, HostSnapshot, Launch,
+    Launched,
     LiveUnit, PlanIndex, PlanWal, VecMetricsSink, WalEvent, WalStore,
 };
 use rules::{NodeSpec, NodeState, Pool, PoolCounts, PoolFlags};
-use serde_json::Value;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
@@ -178,6 +178,10 @@ enum SimEvent {
         skip: usize,
     },
     InjectSpawnFailure,
+    LaunchEnds {
+        node: usize,
+        attempt: u64,
+    },
     EndFaultPhase,
 }
 
@@ -385,6 +389,12 @@ impl WalStore for SimWalStore {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct InFlight {
+    worker_epoch: u64,
+    ram_mb: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 struct SimHost {
     live: BTreeMap<(usize, u64), LiveUnit>,
@@ -393,14 +403,67 @@ struct SimHost {
     effect_counts: BTreeMap<usize, u32>,
     fail_next_spawn: bool,
     would_block_ram_gte: Option<u64>,
+    /// Never have room, for a reason that `vm_ram` doesn't tell.
+    no_room_for: BTreeSet<usize>,
     next_run: u64,
+    /// Whether a launch waits for its `SimEvent::LaunchEnds`, or ends as it begins.
+    slow_launches: bool,
+    in_flight: BTreeMap<(usize, u64), InFlight>,
+    most_in_flight: usize,
+    newly_begun: Vec<(usize, u64)>,
+    /// Ended, but not yet taken by the engine.
+    ended: Vec<((usize, u64), Result<String, io::ErrorKind>)>,
     spawn_log: Vec<(usize, u64, u64, bool)>,
     stop_log: Vec<(usize, u64, String)>,
-    newly_spawned: Vec<(usize, u64, u64, String)>,
+    newly_spawned: Vec<(usize, u64, u64)>,
     newly_stopped: Vec<(usize, u64, u64, String)>,
 }
 
 impl SimHost {
+    fn end_launch(&mut self, key: (usize, u64)) {
+        let Some(InFlight { worker_epoch, ram_mb }) = self.in_flight.remove(&key) else {
+            return; // the coordinator crashed since
+        };
+        let (node, attempt) = key;
+        let refusal = if self.would_block_ram_gte.is_some_and(|lim| ram_mb >= lim)
+            || self.no_room_for.contains(&node)
+        {
+            Some(io::ErrorKind::WouldBlock)
+        } else {
+            std::mem::take(&mut self.fail_next_spawn).then_some(io::ErrorKind::Other)
+        };
+        self.spawn_log.push((node, attempt, worker_epoch, refusal.is_none()));
+        let run = match refusal {
+            Some(kind) => Err(kind),
+            None => {
+                self.next_run += 1;
+                let run_name = format!("r{:04}", self.next_run);
+                let unit = LiveUnit { node, attempt, worker_epoch, run_name: run_name.clone() };
+                assert!(self.live.insert(key, unit).is_none(), "{key:?} launched twice");
+                Ok(run_name)
+            }
+        };
+        self.ended.push((key, run));
+    }
+
+    /// The coordinator died. Of the launches it had in hand, `lands` says which still come up; the
+    /// others left nothing. Nobody is told.
+    fn abandon_launches(&mut self, mut lands: impl FnMut() -> bool) {
+        for key in self.in_flight.keys().copied().collect::<Vec<_>>() {
+            if lands() {
+                self.end_launch(key);
+            }
+        }
+        self.in_flight.clear();
+        self.newly_begun.clear();
+        self.newly_spawned.clear();
+        for (key, _) in std::mem::take(&mut self.ended) {
+            if let Some(unit) = self.live.get(&key) {
+                self.newly_spawned.push((unit.node, unit.attempt, unit.worker_epoch));
+            }
+        }
+    }
+
     fn record_effect_complete(
         &mut self,
         node: usize,
@@ -431,41 +494,30 @@ impl HostAdapter for SimHost {
         })
     }
 
-    fn spawn_attempt(
-        &mut self,
-        _plan_id: &str,
-        node: usize,
-        attempt: u64,
-        worker_epoch: u64,
-        def: &Value,
-    ) -> io::Result<String> {
-        if let Some(lim) = self.would_block_ram_gte {
-            let ram = def["demands"]["vm_ram"].as_u64().unwrap_or(1024);
-            if ram >= lim {
-                self.spawn_log.push((node, attempt, worker_epoch, false));
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, "no room"));
+    fn begin_launch(&mut self, launch: Launch<'_>) {
+        let Launch { node, attempt, worker_epoch, definition, .. } = launch;
+        let ram_mb = definition["demands"]["vm_ram"].as_u64().unwrap_or(1024);
+        let begun = self.in_flight.insert((node, attempt), InFlight { worker_epoch, ram_mb });
+        assert!(begun.is_none(), "{:?} launched twice", (node, attempt));
+        self.most_in_flight = self.most_in_flight.max(self.in_flight.len());
+        if self.slow_launches {
+            self.newly_begun.push((node, attempt));
+        } else {
+            self.end_launch((node, attempt));
+        }
+    }
+
+    fn take_launched(&mut self) -> Vec<Launched> {
+        let mut launched = Vec::new();
+        for ((node, attempt), run) in std::mem::take(&mut self.ended) {
+            if run.is_ok() {
+                let worker_epoch = self.live[&(node, attempt)].worker_epoch;
+                self.newly_spawned.push((node, attempt, worker_epoch));
             }
+            let run = run.map_err(|kind| io::Error::new(kind, "injected launch failure"));
+            launched.push(Launched { node, attempt, run });
         }
-        if self.fail_next_spawn {
-            self.fail_next_spawn = false;
-            self.spawn_log.push((node, attempt, worker_epoch, false));
-            return Err(io::Error::other("injected spawn failure"));
-        }
-        self.next_run += 1;
-        let run_name = format!("r{:04}", self.next_run);
-        self.live.insert(
-            (node, attempt),
-            LiveUnit {
-                node,
-                attempt,
-                worker_epoch,
-                run_name: run_name.clone(),
-            },
-        );
-        self.spawn_log.push((node, attempt, worker_epoch, true));
-        self.newly_spawned
-            .push((node, attempt, worker_epoch, run_name.clone()));
-        Ok(run_name)
+        launched
     }
 
     fn stop_attempt(
@@ -866,11 +918,8 @@ impl SimOracle {
         let host = engine.host();
         for i in 0..n {
             if let NodeState::Active { attempt } = core.state(i) {
-                let has_run = engine
-                    .active_meta()
-                    .get(&i)
-                    .is_some_and(|m| m.run_name.is_some())
-                    || engine.unbound_runs().contains_key(&(i, attempt));
+                let bound = engine.active_meta().get(&i).and_then(|m| m.run_name.as_ref());
+                let has_run = bound.is_some() || engine.unbound_runs().contains_key(&(i, attempt));
                 if has_run {
                     let stopped_pending_release = engine
                         .pending_releases()
@@ -1189,6 +1238,40 @@ impl SimOracle {
             }
         }
 
+        // ---- Safety Invariant 9: Every admitted attempt was launched, and is bound to its own run ----
+        let host = engine.host();
+        let in_hand: BTreeSet<(usize, u64)> =
+            host.in_flight.keys().copied().chain(host.ended.iter().map(|&(key, _)| key)).collect();
+        if *engine.launching() != in_hand || in_hand.len() > self.config.launch_width {
+            self.fail(&format!(
+                "lost track of a launch: engine waits for {:?}, host has {in_hand:?}",
+                engine.launching()
+            ));
+        }
+        for &(node, attempt) in engine.launching() {
+            if core.state(node) != (NodeState::Active { attempt }) {
+                self.fail(&format!("gave up an attempt being launched: {:?}", (node, attempt)));
+            }
+        }
+        for (&node, meta) in engine.active_meta() {
+            let key = (node, meta.attempt);
+            let live = engine.host().live.get(&key).map(|u| &u.run_name);
+            match &meta.run_name {
+                None if !engine.launching().contains(&key)
+                    && !engine.unbound_runs().contains_key(&key)
+                    && !engine.pending_releases().contains_key(&key) =>
+                {
+                    self.fail(&format!("admitted but never launched: {key:?} has no run"));
+                }
+                Some(bound) if live.is_some_and(|run| run != bound) => {
+                    self.fail(&format!(
+                        "bound to another launch's run: {key:?} is {live:?}, not {bound}"
+                    ));
+                }
+                _ => {}
+            }
+        }
+
         self.prev_states = live_snap.states;
         self.prev_next_attempt = cur_next;
         self.last_seen_admit_attempt = cur_next;
@@ -1490,6 +1573,8 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 backoff_base_ms: 500,
                 backoff_max_ms: 4_000,
                 mac_worker_id: "mac".into(),
+                launch_width: 1,
+                no_room_retry_ms: 1,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1523,6 +1608,8 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 backoff_base_ms: 400,
                 backoff_max_ms: 4_000,
                 mac_worker_id: "mac".into(),
+                launch_width: 1,
+                no_room_retry_ms: 1,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1556,6 +1643,8 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 backoff_base_ms: 400,
                 backoff_max_ms: 4_000,
                 mac_worker_id: "mac".into(),
+                launch_width: 1,
+                no_room_retry_ms: 1,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1626,6 +1715,8 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 backoff_base_ms: 1_000,
                 backoff_max_ms: 4_000,
                 mac_worker_id: "mac".into(),
+                launch_width: 1,
+                no_room_retry_ms: 1,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1659,6 +1750,8 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 backoff_base_ms: 500,
                 backoff_max_ms: 4_000,
                 mac_worker_id: "mac".into(),
+                launch_width: 1,
+                no_room_retry_ms: 1,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1694,6 +1787,8 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 backoff_base_ms: 500,
                 backoff_max_ms: 4_000,
                 mac_worker_id: "mac".into(),
+                launch_width: 1,
+                no_room_retry_ms: 1,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1733,6 +1828,8 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 backoff_base_ms: 500,
                 backoff_max_ms: 4_000,
                 mac_worker_id: "mac".into(),
+                launch_width: 1,
+                no_room_retry_ms: 1,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1784,6 +1881,8 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 backoff_base_ms: 500,
                 backoff_max_ms: 4_000,
                 mac_worker_id: "mac".into(),
+                launch_width: 1,
+                no_room_retry_ms: 1,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1847,6 +1946,8 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 backoff_base_ms: 400,
                 backoff_max_ms: 3_200,
                 mac_worker_id: "mac".into(),
+                launch_width: 1,
+                no_room_retry_ms: 1,
             };
             ScenarioSetup {
                 plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
@@ -1866,6 +1967,7 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
 struct Simulator {
     scenario: Scenario,
     rng: SplitMix64Rng,
+    launch_rng: SplitMix64Rng,
     setup: ScenarioSetup,
     queue: BinaryHeap<Reverse<(u64, u64, SimEvent)>>,
     event_seq: u64,
@@ -1884,12 +1986,13 @@ struct Simulator {
 }
 
 impl Simulator {
-    fn new(scenario: Scenario, seed: u64) -> Self {
+    fn new(scenario: Scenario, seed: u64, launches: Launches) -> Self {
         let mut rng = SplitMix64Rng::new(seed);
-        let setup = build_scenario(scenario, seed, &mut rng);
+        let mut setup = build_scenario(scenario, seed, &mut rng);
+        setup.config.launch_width = launches.width;
         let n = setup.plan.specs.len();
         let wal = SimWalStore::new(setup.initial_free_bytes);
-        let host = SimHost::default();
+        let host = SimHost { slow_launches: launches.slow, ..SimHost::default() };
         let engine = Engine::open(
             setup.plan.clone(),
             wal,
@@ -1915,6 +2018,7 @@ impl Simulator {
         Self {
             scenario,
             rng,
+            launch_rng: SplitMix64Rng::new(launches_of(seed).1),
             setup,
             queue: BinaryHeap::new(),
             event_seq: 0,
@@ -2270,17 +2374,28 @@ impl Simulator {
     }
 
     fn drain_host_side_effects(&mut self) {
-        let (spawned, stopped) = {
+        let (begun, spawned, stopped) = {
             let Some(engine) = self.engine.as_mut() else {
                 return;
             };
             let host = engine.host_mut();
             (
+                std::mem::take(&mut host.newly_begun),
                 std::mem::take(&mut host.newly_spawned),
                 std::mem::take(&mut host.newly_stopped),
             )
         };
-        for (node, attempt, worker_epoch, _run_name) in spawned {
+        for (node, attempt) in begun {
+            // Mostly a few ticks. Sometimes long enough to look like a stall.
+            let longest = if self.launch_rng.chance(1, 8) {
+                self.setup.config.stall_timeout_ms * 3 / 2
+            } else {
+                self.setup.tick_ms * 4
+            };
+            let ends_at = self.now_ms + self.launch_rng.range(1, longest);
+            self.schedule(ends_at, SimEvent::LaunchEnds { node, attempt });
+        }
+        for (node, attempt, worker_epoch) in spawned {
             self.schedule_spawned_attempt(node, attempt, worker_epoch);
         }
         if self.faults_active
@@ -2841,7 +2956,7 @@ impl Simulator {
                         wal.fail_sync_after_write = None;
                         wal.poisoned = false;
                         host.fail_next_spawn = false;
-                        host.newly_spawned.clear();
+                        host.abandon_launches(|| self.launch_rng.chance(1, 2));
                         host.newly_stopped.clear();
 
                         if inject_torn_tail {
@@ -3010,6 +3125,12 @@ impl Simulator {
                         engine.host_mut().fail_next_spawn = true;
                     }
                 }
+                SimEvent::LaunchEnds { node, attempt } => {
+                    if let Some(engine) = self.engine.as_mut() {
+                        engine.host_mut().end_launch((node, attempt));
+                        self.oracle.check_safety(engine, false);
+                    }
+                }
                 SimEvent::EndFaultPhase => {
                     self.faults_active = false;
                     let healthy_free = self.setup.config.disk_resume_bytes.saturating_add(100_000);
@@ -3048,8 +3169,27 @@ impl Simulator {
     }
 }
 
+/// How launches go in one simulation.
+#[derive(Clone, Copy, Debug)]
+struct Launches {
+    width: usize,
+    slow: bool,
+}
+
 fn run_scenario(scenario: Scenario, seed: u64) -> SimOracle {
-    Simulator::new(scenario, seed).run()
+    run_scenario_with(scenario, seed, launches_of(seed).0)
+}
+
+fn run_scenario_with(scenario: Scenario, seed: u64, launches: Launches) -> SimOracle {
+    Simulator::new(scenario, seed, launches).run()
+}
+
+/// How a seed launches, and the seed for how long each launch takes. Both come from the seed but not
+/// from its generator, so its other choices stay as they were.
+fn launches_of(seed: u64) -> (Launches, u64) {
+    let mixed = splitmix64(seed ^ 0x6c61_756e_6368);
+    let launches = Launches { width: 1 + (mixed % 4) as usize, slow: mixed & 0x30 != 0 };
+    (launches, splitmix64(mixed))
 }
 
 /// Below this many seeds per thread, a sweep stays on the calling thread.
@@ -3213,6 +3353,8 @@ fn would_block_storage_full_and_small_node_bypass() {
         backoff_base_ms: 500,
         backoff_max_ms: 4_000,
         mac_worker_id: "mac".into(),
+        launch_width: 1,
+        no_room_retry_ms: 1,
     };
     let mut host = SimHost::default();
     host.would_block_ram_gte = Some(4096);
@@ -3324,6 +3466,8 @@ fn wal_torn_cut_every_byte() {
         backoff_base_ms: 500,
         backoff_max_ms: 4_000,
         mac_worker_id: "mac".into(),
+        launch_width: 1,
+        no_room_retry_ms: 1,
     };
 
     let mut engine = Engine::open(
@@ -3694,6 +3838,8 @@ fn mid_cascade_storage_full() {
         backoff_base_ms: 500,
         backoff_max_ms: 4_000,
         mac_worker_id: "mac".into(),
+        launch_width: 1,
+        no_room_retry_ms: 1,
     };
     let mut engine = Engine::open(
         plan.clone(),
@@ -3786,6 +3932,8 @@ fn partial_reconnect_storage_full() {
         backoff_base_ms: 500,
         backoff_max_ms: 4_000,
         mac_worker_id: "mac".into(),
+        launch_width: 1,
+        no_room_retry_ms: 1,
     };
     let mut engine = Engine::open(
         plan.clone(),
@@ -3880,6 +4028,8 @@ fn bind_run_storage_full() {
         backoff_base_ms: 500,
         backoff_max_ms: 4_000,
         mac_worker_id: "mac".into(),
+        launch_width: 1,
+        no_room_retry_ms: 1,
     };
     let mut engine = Engine::open(
         plan.clone(),
@@ -3916,6 +4066,177 @@ fn bind_run_storage_full() {
     oracle.truth_budget_spent += 350;
     oracle.check_safety(&engine, false);
     oracle.check_liveness(&engine);
+}
+
+/// Four computers of 2 GB with room in the plan for all, launched up to `launch_width` at once.
+fn four_roots(launch_width: usize) -> (Engine<SimWalStore, SimHost, VecMetricsSink>, SimOracle) {
+    roots(&[2048; 4], launch_width)
+}
+
+fn roots(
+    ram_mb: &[u64],
+    launch_width: usize,
+) -> (Engine<SimWalStore, SimHost, VecMetricsSink>, SimOracle) {
+    let specs = ram_mb.iter().map(|&vm_ram| NodeSpec {
+        parent: None,
+        demands: PoolCounts { vm_ram, claude: 1, codex: 0, agy: 0, inkling: 0 },
+        max_cost_micros: 1_000,
+    });
+    let plan = PlanIndex::from_specs("b1ad000000000004", specs.collect()).unwrap();
+    let cfg = EngineConfig {
+        capacity: PoolCounts { vm_ram: 8192, claude: 4, codex: 1, agy: 1, inkling: 1 },
+        budget_cap: 10_000,
+        max_retries: 0,
+        stall_timeout_ms: 5_000,
+        disk_floor_bytes: 1_000,
+        disk_resume_bytes: 2_000,
+        backoff_base_ms: 500,
+        backoff_max_ms: 4_000,
+        mac_worker_id: "mac".into(),
+        launch_width,
+        no_room_retry_ms: 1,
+    };
+    let (wal, host) = (SimWalStore::new(50_000), SimHost::default());
+    let engine =
+        Engine::open(plan.clone(), wal, host, VecMetricsSink::default(), cfg.clone(), 0).unwrap();
+    let oracle = SimOracle::new(Scenario::EnospcFloor, 0xB1AD_0004, plan, cfg, 100, true);
+    (engine, oracle)
+}
+
+fn active_nodes(engine: &Engine<SimWalStore, SimHost, VecMetricsSink>) -> usize {
+    (0..engine.core().len())
+        .filter(|&i| matches!(engine.core().state(i), NodeState::Active { .. }))
+        .count()
+}
+
+#[test]
+fn a_wal_failure_while_launching_loses_no_launch() {
+    // Each launch ends at once, so the WAL reads admit, bind, admit, bind, ... Fail each in turn.
+    for good_appends in 0..8 {
+        let (mut engine, mut oracle) = four_roots(4);
+        engine.wal_mut().store_mut().fail_append_after_n = Some(good_appends);
+        let err = engine.tick(10).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        oracle.note_event(1, 10, format!("append {good_appends} failed"));
+        oracle.check_safety(&engine, true);
+        let admitted = (good_appends + 1) / 2;
+        assert_eq!(engine.host().live.len(), admitted, "each admitted attempt is launched once");
+        assert_eq!(active_nodes(&engine), admitted);
+
+        engine.tick(110).unwrap();
+        oracle.check_safety(&engine, false);
+        assert!(engine.unbound_runs().is_empty());
+        assert_eq!(engine.host().spawn_log.len(), 4, "nothing is launched twice");
+        assert_eq!(engine.host().live.len(), 4);
+    }
+}
+
+#[test]
+fn launches_overlap_up_to_the_width_and_the_next_begins_when_one_ends() {
+    let (mut engine, mut oracle) = four_roots(2);
+    engine.host_mut().slow_launches = true;
+    let admitted = engine.tick(10).unwrap().admitted;
+    oracle.check_safety(&engine, false);
+    assert_eq!(admitted, 2);
+    assert_eq!(engine.tick(20).unwrap().admitted, 0, "two are being launched");
+    engine.host_mut().end_launch((1, 2)); // the later of the two is up first
+    assert_eq!(engine.tick(30).unwrap().admitted, 1);
+    oracle.check_safety(&engine, false);
+    assert_eq!(engine.active_meta()[&1].run_name.as_deref(), Some("r0001"));
+    assert_eq!(engine.active_meta()[&0].run_name, None);
+    assert_eq!(engine.host().most_in_flight, 2);
+}
+
+#[test]
+fn an_attempt_being_launched_is_not_stopped_as_stalled() {
+    let (mut engine, mut oracle) = four_roots(4);
+    engine.host_mut().slow_launches = true;
+    engine.tick(10).unwrap();
+    let report = engine.tick(20_000).unwrap();
+    oracle.check_safety(&engine, false);
+    assert_eq!((report.stalled_reaped, report.stalled_failed), (0, 0));
+    engine.host_mut().end_launch((0, 1));
+    engine.tick(20_100).unwrap();
+    oracle.check_safety(&engine, false);
+    assert_eq!(engine.active_meta()[&0].last_heartbeat_ms, 20_100, "its time starts now");
+}
+
+#[test]
+fn a_full_host_is_asked_by_one_node_at_a_time() {
+    let (mut engine, mut oracle) = four_roots(4);
+    engine.host_mut().slow_launches = true;
+    engine.host_mut().would_block_ram_gte = Some(1024);
+    assert_eq!(engine.tick(10).unwrap().admitted, 4);
+    for node in 0..4 {
+        engine.host_mut().end_launch((node, node as u64 + 1));
+    }
+    assert_eq!(engine.tick(20).unwrap().admitted, 0, "it was full just now");
+    for i in 0..3 {
+        assert_eq!(engine.tick(100 * i + 100).unwrap().admitted, 1, "one node asks for all");
+        assert_eq!(engine.tick(100 * i + 110).unwrap().admitted, 0, "and is still asking");
+        engine.host_mut().end_launch((i as usize, i + 5)); // they take turns
+        assert_eq!(engine.tick(100 * i + 120).unwrap().admitted, 0);
+        oracle.check_safety(&engine, false);
+    }
+    assert_eq!(engine.retry_counts(), &[0; 4], "waiting for room is not a failure");
+    engine.host_mut().would_block_ram_gte = None;
+    assert_eq!(engine.tick(500).unwrap().admitted, 1);
+    engine.host_mut().end_launch((3, 8));
+    assert_eq!(engine.tick(510).unwrap().admitted, 3, "there is room again, for all that fit");
+    oracle.check_safety(&engine, false);
+}
+
+#[test]
+fn a_node_that_never_has_room_does_not_keep_others_from_asking() {
+    let (mut engine, mut oracle) = roots(&[2048; 2], 2);
+    engine.host_mut().no_room_for = BTreeSet::from([0]);
+    for t in 1..=3 {
+        engine.tick(10 * t).unwrap();
+        oracle.check_safety(&engine, false);
+    }
+    let live: Vec<usize> = engine.host().live.keys().map(|&(node, _)| node).collect();
+    assert_eq!(live, [1], "the other one gets its turn");
+}
+
+#[test]
+fn launches_cut_off_by_crashes_use_up_no_retry() {
+    let (mut engine, _) = four_roots(4); // max_retries is 0
+    let (plan, cfg) = (engine.plan().clone(), engine.config().clone());
+    for crash in 1..=3 {
+        engine.host_mut().slow_launches = true;
+        assert_eq!(engine.tick(100 * crash).unwrap().admitted, 4);
+        let wal = SimWalStore::from_bytes(engine.wal().store().bytes.clone(), 50_000);
+        let mut host = engine.host().clone();
+        host.abandon_launches(|| false);
+        let sink = VecMetricsSink::default();
+        engine = Engine::open(plan.clone(), wal, host, sink, cfg.clone(), 100 * crash).unwrap();
+        for node in 0..4 {
+            assert_eq!(engine.core().state(node), NodeState::Pending, "it can be launched again");
+        }
+    }
+}
+
+#[test]
+fn a_large_node_without_room_does_not_hide_a_smaller_one() {
+    let (mut engine, mut oracle) = roots(&[4096, 2048], 2);
+    engine.host_mut().would_block_ram_gte = Some(1024);
+    engine.tick(10).unwrap();
+    assert!(engine.host().live.is_empty());
+    engine.host_mut().would_block_ram_gte = Some(4096); // now the smaller one fits
+    engine.tick(20).unwrap();
+    oracle.check_safety(&engine, false);
+    let live: Vec<usize> = engine.host().live.keys().map(|&(node, _)| node).collect();
+    assert_eq!(live, [1], "the smaller one is asked for too");
+}
+
+#[test]
+fn a_launch_that_fails_neither_stops_the_others_nor_is_retried_in_the_same_tick() {
+    let (mut engine, mut oracle) = four_roots(2);
+    engine.host_mut().fail_next_spawn = true;
+    let report = engine.tick(10).unwrap();
+    assert_eq!((report.admitted, report.spawn_failed), (4, 1));
+    assert_eq!(engine.host().live.len(), 3);
+    oracle.check_safety(&engine, false);
 }
 
 #[test]
@@ -3973,7 +4294,10 @@ fn regression_seeds() {
         (Scenario::ChaosAll7, 0x185c_56c8_e0dd_f137),
     ];
     for &(scenario, seed) in pinned {
-        let _ = run_scenario(scenario, seed);
+        // One launch at a time, each ending at once, a seed replays the history it was pinned for.
+        for (width, slow) in (1..=4).flat_map(|w| [(w, false), (w, true)]) {
+            let _ = run_scenario_with(scenario, seed, Launches { width, slow });
+        }
     }
 }
 
