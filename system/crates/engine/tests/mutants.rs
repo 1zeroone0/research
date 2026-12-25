@@ -95,6 +95,7 @@ impl Mutant {
             _ if package("crates/rules/") => "rules",
             _ if package("crates/primitives/") => "lab-primitives",
             _ if package("crates/engine/") => "lab-engine",
+            _ if package("crates/host/") => "lab-host",
             _ if package("crates/collector/") => "lab-collect",
             _ => panic!("{}: no package for {}", self.id, self.file),
         }
@@ -872,6 +873,234 @@ const COLLECTOR_MUTANTS: &[Mutant] = &[
     },
 ];
 
+const RUN_PLAN: &str = "crates/host/src/run_plan.rs";
+const COMPUTER: &str = "crates/host/src/computer.rs";
+const LAB: &str = "crates/host/src/lab.rs";
+
+/// What `lab-host` does outside the engine. The tests of `run_plan.rs` and `computer.rs` run it on a
+/// made-up machine (`test_machine.rs`), which there is on a Mac only.
+const HOST_MUTANTS: &[Mutant] = &[
+    Mutant {
+        id: "M23",
+        desc: "a plan takes over a computer that another plan has claimed",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::a_computer_that_another_plan",
+        expected_reason: "a plan used a computer that another plan works in",
+        real: r#"    if existing["plan_id"].as_str() != Some(plan_id) {"#,
+        wrong: r#"    if existing["plan_id"].as_str().is_none() {"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "M24",
+        desc: "after a restart, a plan adopts a computer that another plan works in",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::a_computer_that_another_plan",
+        expected_reason: "a plan used a computer that another plan works in",
+        real: "            if foreign_owner && (c.active || !c.is_complete()) {",
+        wrong: "            if foreign_owner && !c.active && !c.is_complete() {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M25",
+        desc: "a claim is written in place, so a crash can leave half of it",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::a_claim_that_was_cut_off",
+        expected_reason: "a claim that was cut off is still there",
+        real: r#"        let claim = run_dir.join(format!(".{PLAN_OWNER_FILE}.{plan_id}"));
+        write_file_atomic(&claim, payload.as_bytes())?;
+        let linked = fs::hard_link(&claim, &path);
+        fs::remove_file(&claim)?;
+"#,
+        wrong: r#"        let linked = lab_primitives::io::create_new_nofollow(&path, 0o600).and_then(|mut f| {
+            io::Write::write_all(&mut f, payload.as_bytes())?;
+            f.sync_all()
+        });
+"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "M26",
+        desc: "a launch goes on although its share didn't start",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::no_agent_is_asked",
+        expected_reason: "an agent was asked while its computer's share was off",
+        real: "        if let Err(e) = ensure_share_active(&run_name) {
+            stop_until_off(&run_name);
+            return Err(e);
+        }
+",
+        wrong: r#"        if let Err(e) = ensure_share_active(&run_name) {
+            eprintln!("{run_name}: {e}");
+        }
+"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "M27",
+        desc: "the next request is made although the share died and didn't start again",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::no_agent_is_asked",
+        expected_reason: "an agent was asked while its computer's share was off",
+        real: "                return if next.is_empty() {
+                    Asked::Nothing
+                } else {
+                    Asked::WaitForShare
+                };
+",
+        wrong: "                if next.is_empty() {
+                    return Asked::Nothing;
+                }
+",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M28",
+        desc: "a failed launch tries only once to stop its computer",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::a_failed_launch",
+        expected_reason: "the plan ended and left on",
+        real: "    while let Err(e) = lab::stop_run(run_name) {",
+        wrong: "    if let Err(e) = lab::stop_run(run_name) {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M29",
+        desc: "an outcome is recorded although the computer didn't stop",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::an_outcome_is_recorded",
+        expected_reason: "the plan ended and left on",
+        real: "                if e.run.active {
+                    continue;
+                }
+",
+        wrong: "",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M38",
+        desc: "an outcome is recorded before its computer is stopped",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::a_stop_that_was_cut_off",
+        expected_reason: "the plan ended and left on",
+        real: "        let stops = side_by_side(ended, |e| {
+",
+        wrong: "        for e in ended {
+            self.record_outcome(e)?;
+            if !e.owned_by_other_plan {
+                lab::stop_run(&e.run.run)?;
+            }
+        }
+        if !ended.is_empty() {
+            return Ok(true);
+        }
+        let stops = side_by_side(ended, |e| {
+",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M39",
+        desc: "after a restart, nobody finishes a stop that was cut off",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::a_stop_that_was_cut_off",
+        expected_reason: "the plan ended and left on",
+        real: "            } else if lab::has_runtime_dir(&c.run) {
+                lab::stop_run(&c.run)
+            } else {
+",
+        wrong: "            } else {
+",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M30",
+        desc: "nobody looks whether the same computer was made meanwhile",
+        file: COMPUTER,
+        test_filter: "computer::machine_tests::a_computer_asked_for_twice",
+        expected_reason: "one computer was made more than once",
+        real: "    if let Some(run) = find(&id, Some(&name))? {
+        // Another caller made the same computer meanwhile. There is only ever one.
+        return Ok(run);
+    }
+",
+        wrong: "",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M31",
+        desc: "a computer is put in its place once its disk is made, and then completed there",
+        file: COMPUTER,
+        test_filter: "computer::machine_tests::a_computer_is_seen_only_whole",
+        expected_reason: "a computer can be seen before it is whole",
+        real: r#"    for dir in ["conversations", "trace"] {"#,
+        wrong: r#"    fs::rename(&new, state_path("runs").join(&name))?;
+    let new = state_path("runs").join(&name);
+    for dir in ["conversations", "trace"] {"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "M32",
+        desc: "the lab lock is let go before memory is promised",
+        file: COMPUTER,
+        test_filter: "computer::machine_tests::memory_is_promised",
+        expected_reason: "memory was promised without the lab lock",
+        real: r#"    let _lock = acquire_lab_lock()?;
+    if state_path("runs").join(run_name).join("discarded").exists() {"#,
+        wrong: r#"    let _ = acquire_lab_lock()?;
+    if state_path("runs").join(run_name).join("discarded").exists() {"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "M33",
+        desc: "a computer that systemd is yet to start isn't counted as having memory",
+        file: COMPUTER,
+        test_filter: "computer::machine_tests::a_computer_that_systemd",
+        expected_reason: "memory was promised twice",
+        real: "    if some_not_on {",
+        wrong: "    if some_not_on && !found.is_empty() {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M34",
+        desc: "nobody asks systemd whether reloading gave it the limits",
+        file: COMPUTER,
+        test_filter: "computer::machine_tests::a_computer_never_starts",
+        expected_reason: "a computer was started without its limits",
+        real: "    if loaded != wanted {",
+        wrong: "    if loaded.len() != wanted.len() {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M35",
+        desc: "job-put takes a reply from a later worker epoch",
+        file: LAB,
+        test_filter: "lab::tests::write_job_reply",
+        expected_reason: "a reply from a worker epoch that has not begun was taken",
+        real: "    if worker_epoch != current_epoch {",
+        wrong: "    if worker_epoch < current_epoch {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M36",
+        desc: "job-put takes a reply from an earlier worker epoch",
+        file: LAB,
+        test_filter: "lab::tests::write_job_reply",
+        expected_reason: "a reply from an earlier worker epoch was taken",
+        real: "    if worker_epoch != current_epoch {",
+        wrong: "    if worker_epoch > current_epoch {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M37",
+        desc: "job-put replaces a reply that is there",
+        file: LAB,
+        test_filter: "lab::tests::write_job_reply",
+        expected_reason: "a reply was replaced",
+        real: "libc::linkat(dir_fd, tmp_c.as_ptr(), dir_fd, reply_c.as_ptr(), 0)",
+        wrong: "libc::renameat(dir_fd, tmp_c.as_ptr(), dir_fd, reply_c.as_ptr())",
+        ..PLAIN
+    },
+];
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -1230,7 +1459,7 @@ fn sim_seeds() -> String {
 /// Mutants are built once and run briefly, so optimizing them costs more than it saves. This leaves
 /// the release profile's overflow and debug assertion settings alone, and its compiled dependencies
 /// reusable. `cargo test --release` itself covers the optimized build.
-const UNOPTIMIZED_WORKSPACE_CRATES: [&str; 8] = [
+const UNOPTIMIZED_WORKSPACE_CRATES: [&str; 10] = [
     "--config",
     "profile.release.package.lab-engine.opt-level=0",
     "--config",
@@ -1239,6 +1468,8 @@ const UNOPTIMIZED_WORKSPACE_CRATES: [&str; 8] = [
     "profile.release.package.rules.opt-level=0",
     "--config",
     "profile.release.package.lab-collect.opt-level=0",
+    "--config",
+    "profile.release.package.lab-host.opt-level=0",
 ];
 
 /// A mutant whose tests take longer than this is stuck in a loop. Building and testing one takes seconds.
@@ -1267,7 +1498,7 @@ fn run_cargo_test(
     seeds: &str,
     limit: Duration,
 ) -> io::Result<(Option<bool>, String)> {
-    let target = if package == "lab-collect" { "--bins" } else { "--lib" };
+    let target = if ["lab-collect", "lab-host"].contains(&package) { "--bins" } else { "--lib" };
     let tmp = target_dir.join("tmp"); // a test that fails may leave files, which go with the suite's own
     fs::create_dir_all(&tmp)?;
     let mut cmd = Command::new("cargo");
@@ -1655,10 +1886,12 @@ fn all_mutants_killed() {
         RECOVERY_MUTANTS,
         JOURNAL_MUTANTS,
         COLLECTOR_MUTANTS,
+        HOST_MUTANTS,
         RUNNER_MUTANTS,
     ]
     .concat();
-    let mutants: Vec<Mutant> = every.iter().filter(chosen).copied().collect();
+    let testable = |m: &&Mutant| cfg!(target_os = "macos") || !m.test_filter.contains("::machine_tests::");
+    let mutants: Vec<Mutant> = every.iter().filter(chosen).filter(testable).copied().collect();
     assert!(!mutants.is_empty(), "LAB_MUTANTS_ONLY={only} names no mutant");
     let ids: BTreeSet<&str> = mutants.iter().map(|m| m.id).collect();
     assert_eq!(ids.len(), mutants.len(), "two mutants share an id");
