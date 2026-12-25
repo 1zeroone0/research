@@ -46,6 +46,7 @@
 //! 3. `on`: Who may start a computer that several plans share, and when an attempt may end. What is
 //!    proved of it is in `on.rs`.
 
+pub mod board;
 pub mod on;
 pub use on::{start, Start};
 

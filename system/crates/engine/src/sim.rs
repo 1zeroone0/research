@@ -4081,3 +4081,1600 @@ fn repro_env() {
     let seed = parse_seed_str(&seed_str);
     let _ = run_scenario(scenario, seed);
 }
+
+// ============================================================================
+// rsc-board/1 Deterministic Simulation Testing (0..10_000 seeds + slow oracle)
+// ============================================================================
+
+mod board_sim {
+    use super::{lowest_failing_index, splitmix64, SplitMix64Rng};
+    use crate::{
+        board::{
+            build_replay_config, local_cooperative_config,
+            test_helpers::{CarriedFold, MemObjectStore},
+            verify_board_wal, BoardWal,
+        },
+        engine::{read_slice_at, WalStore},
+    };
+    use lab_primitives::board::{
+        parse_strict_json, AgentExitObs, AgentExitStatus, BoardBindings, BoardErrorCode,
+        BoardLimits, BoardOpenConfig, BoardWireRequest, CallResultRecord, ChannelConfig,
+        MemberConfig, ObjectStore, TrustDomain,
+    };
+    use rules::board::{
+        has_bit, BoardCore, BoardError, BoardMode, ChannelSpec, CloseReason, GetResult, MemberSpec,
+        PostResult, ReadResult, MAX_BODY_BYTES, MAX_CALLS_PER_MEMBER, MAX_FRESH_POSTS_PER_MEMBER,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        env, io,
+    };
+
+    #[derive(Clone, Default)]
+    struct FaultWalStore {
+        bytes: Vec<u8>,
+        synced: Vec<u8>,
+        sync_calls: u64,
+        fail_next_append: Option<io::ErrorKind>,
+        fail_next_sync: bool,
+        poisoned: bool,
+    }
+
+    impl FaultWalStore {
+        fn after_power_loss(&self) -> Self {
+            Self {
+                bytes: self.synced.clone(),
+                synced: self.synced.clone(),
+                sync_calls: 0,
+                fail_next_append: None,
+                fail_next_sync: false,
+                poisoned: false,
+            }
+        }
+    }
+
+    impl WalStore for FaultWalStore {
+        fn read_all(&self) -> io::Result<Vec<u8>> {
+            Ok(self.bytes.clone())
+        }
+        fn byte_len(&self) -> io::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            read_slice_at(&self.bytes, offset, buf)
+        }
+        fn sync_only(&mut self) -> io::Result<()> {
+            if self.poisoned {
+                return Err(io::Error::other("board WAL poisoned"));
+            }
+            if self.fail_next_sync {
+                self.fail_next_sync = false;
+                self.poisoned = true;
+                return Err(io::Error::other("injected sync_only failure"));
+            }
+            self.synced = self.bytes.clone();
+            self.sync_calls += 1;
+            Ok(())
+        }
+        fn truncate_and_sync(&mut self, len: u64) -> io::Result<()> {
+            if self.poisoned {
+                return Err(io::Error::other("board WAL poisoned"));
+            }
+            self.bytes.truncate(len as usize);
+            if self.fail_next_sync {
+                self.fail_next_sync = false;
+                self.poisoned = true;
+                return Err(io::Error::other("injected truncate sync failure"));
+            }
+            self.synced = self.bytes.clone();
+            self.sync_calls += 1;
+            Ok(())
+        }
+        fn append_and_sync(&mut self, bytes: &[u8]) -> io::Result<()> {
+            if self.poisoned {
+                return Err(io::Error::other("board WAL poisoned"));
+            }
+            if let Some(kind) = self.fail_next_append.take() {
+                if kind != io::ErrorKind::StorageFull {
+                    self.poisoned = true;
+                }
+                return Err(io::Error::new(kind, "injected board WAL append failure"));
+            }
+            if self.fail_next_sync {
+                self.fail_next_sync = false;
+                // Dirty write survived in memory before sync failed -> poisons writer!
+                self.bytes.extend_from_slice(bytes);
+                self.poisoned = true;
+                return Err(io::Error::other("injected board WAL sync failure"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            self.synced = self.bytes.clone();
+            self.sync_calls += 1;
+            Ok(())
+        }
+        fn free_bytes(&self) -> io::Result<u64> {
+            Ok(u64::MAX)
+        }
+        fn is_poisoned(&self) -> bool {
+            self.poisoned
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct OraclePub {
+        wal_pos: u64,
+        from: String,
+        channel: String,
+        key: u64,
+        body: Vec<u8>,
+        to: BTreeSet<String>,
+        wake: BTreeSet<String>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct OracleMember {
+        active_turn: u64,
+        grant_cut: u64,
+        granted_p: u64,
+        finished_p: u64,
+        completed_turns: u64,
+        issued_agents: BTreeSet<String>,
+        retired: bool,
+        fresh_posts: u64,
+        calls_used: u64,
+    }
+
+    /// Independent slow oracle: maintains ground truth from raw transitions and recomputes
+    /// every visible projection, cursor, credit, and readiness invariant from scratch after each step.
+    struct BoardOracle {
+        /// Carried through the whole run, and held to the live board after every step.
+        carried: CarriedFold,
+        seed: u64,
+        mode: BoardMode,
+        config: BoardOpenConfig,
+        next_seq: u64,
+        opened_batch: bool,
+        closed: bool,
+        had_failure: bool,
+        pubs: Vec<OraclePub>,
+        members: BTreeMap<String, OracleMember>,
+    }
+
+    impl BoardOracle {
+        fn new(seed: u64, config: BoardOpenConfig, replay_blobs: &MemObjectStore) -> Self {
+            let mut members = BTreeMap::new();
+            for m in &config.members {
+                members.insert(m.name.clone(), OracleMember::default());
+            }
+            let mut pubs = Vec::new();
+            let opened_batch = config.mode == BoardMode::KvmReplay;
+            if let Some(rc) = &config.replay {
+                for (i, sp) in rc.source_pubs.iter().enumerate() {
+                    let body = replay_blobs.get(&sp.body.sha256, sp.body.bytes).unwrap();
+                    pubs.push(OraclePub {
+                        wal_pos: sp.wal_pos,
+                        from: sp.from.clone(),
+                        channel: sp.channel.clone(),
+                        key: i as u64,
+                        body,
+                        to: BTreeSet::from([rc.reader.clone()]),
+                        wake: BTreeSet::new(),
+                    });
+                }
+            }
+            Self {
+                carried: CarriedFold::default(),
+                seed,
+                mode: config.mode,
+                config,
+                next_seq: 1,
+                opened_batch,
+                closed: false,
+                had_failure: false,
+                pubs,
+                members,
+            }
+        }
+
+        fn is_read_reserved(&self, member: &str) -> bool {
+            let om = &self.members[member];
+            let calls_left = self.config.limits.max_calls_per_member.saturating_sub(om.calls_used);
+            let reserve = if self.mode == BoardMode::KvmReplay {
+                0
+            } else if self.config.channels.iter().any(|c| c.from == member) {
+                self.config.limits.max_posts_per_member.saturating_sub(om.fresh_posts)
+            } else {
+                0
+            };
+            calls_left <= reserve
+        }
+
+        fn visible(&self, member: &str, cut: u64) -> Vec<&OraclePub> {
+            self.pubs
+                .iter()
+                .filter(|p| p.to.contains(member) && p.wal_pos <= cut)
+                .collect()
+        }
+
+        fn is_ready(&self, member: &str) -> bool {
+            if self.closed {
+                return false;
+            }
+            let om = &self.members[member];
+            let mcfg = self.config.members.iter().find(|m| m.name == member).unwrap();
+            let max_req = mcfg.agents.iter().map(|a| a.max_requests).max().unwrap_or(0);
+            if om.retired || om.active_turn != 0 || om.completed_turns >= max_req {
+                return false;
+            }
+            match self.mode {
+                BoardMode::KvmLive => {
+                    if !self.opened_batch {
+                        return false;
+                    }
+                    let vis = self.visible(member, u64::MAX);
+                    vis.iter()
+                        .skip(om.finished_p as usize)
+                        .any(|p| p.wake.contains(member))
+                }
+                BoardMode::KvmReplay => true,
+                BoardMode::LocalCooperative => false,
+            }
+        }
+
+        fn check(&self, wal: &BoardWal<FaultWalStore, MemObjectStore>, step: usize) {
+            self.carried.check(wal, &format!("seed={} step={step}", self.seed));
+            let core = wal.core();
+            assert_eq!(
+                wal.next_seq(),
+                self.next_seq,
+                "seed={} step={step}: independent event ordinal mismatch",
+                self.seed
+            );
+            assert_eq!(
+                core.is_closed(),
+                self.closed,
+                "seed={} step={step}: closed mismatch",
+                self.seed
+            );
+            assert_eq!(
+                core.had_failure(),
+                self.had_failure,
+                "seed={} step={step}: had_failure mismatch",
+                self.seed
+            );
+            assert_eq!(
+                core.pub_len(),
+                self.pubs.len(),
+                "seed={} step={step}: duplicate_publication or missing pub",
+                self.seed
+            );
+            for (idx, mcfg) in self.config.members.iter().enumerate() {
+                let om = &self.members[&mcfg.name];
+                let st = core.member_state(idx);
+                let p_len = self.visible(&mcfg.name, u64::MAX).len() as u64;
+                assert!(
+                    st.finished_p <= st.granted_p && st.granted_p <= p_len,
+                    "seed={} step={step} member={}: 3-watermark invariant broken F={} G={} P={}",
+                    self.seed,
+                    mcfg.name,
+                    st.finished_p,
+                    st.granted_p,
+                    p_len
+                );
+                assert_eq!(st.active_turn, om.active_turn, "seed={} step={step} active_turn", self.seed);
+                if st.active_turn > 0 {
+                    assert_eq!(st.grant_wal_cut, om.grant_cut, "seed={} step={step} grant_wal_cut", self.seed);
+                    for (ai, ag) in mcfg.agents.iter().enumerate() {
+                        assert_eq!(
+                            has_bit(st.issued_mask, ai),
+                            om.issued_agents.contains(&ag.name),
+                            "seed={} step={step} issued_mask mismatch for {}/{}",
+                            self.seed,
+                            mcfg.name,
+                            ag.name
+                        );
+                    }
+                }
+                assert_eq!(
+                    core.is_read_reserved_for_posts(idx),
+                    self.is_read_reserved(&mcfg.name),
+                    "seed={} step={step} post_reserve mismatch for {}",
+                    self.seed,
+                    mcfg.name
+                );
+                assert_eq!(st.granted_p, om.granted_p, "seed={} step={step} granted_p", self.seed);
+                assert_eq!(
+                    st.finished_p, om.finished_p,
+                    "seed={} step={step}: skipped_cut finished_p mismatch",
+                    self.seed
+                );
+                assert_eq!(st.completed_turns, om.completed_turns, "seed={} step={step} turns", self.seed);
+                assert_eq!(st.retired, om.retired, "seed={} step={step} retired", self.seed);
+                assert_eq!(st.fresh_posts, om.fresh_posts, "seed={} step={step} fresh_posts", self.seed);
+                assert_eq!(
+                    st.calls_used, om.calls_used,
+                    "seed={} step={step}: credit_created calls_used mismatch",
+                    self.seed
+                );
+                assert_eq!(
+                    core.is_member_ready(idx),
+                    self.is_ready(&mcfg.name),
+                    "seed={} step={step} member={}: hidden_wake or missing_ready mismatch",
+                    self.seed,
+                    mcfg.name
+                );
+            }
+            // Offline verifier MUST agree with live WAL at every single step!
+            let summary = verify_board_wal(&wal.store().bytes, wal.objects())
+                .unwrap_or_else(|e| panic!("seed={} step={step}: verify_board_wal failed: {e}", self.seed));
+            assert_eq!(summary.events, wal.next_seq());
+            assert_eq!(summary.publications, self.pubs.len());
+            assert_eq!(summary.closed, self.closed);
+            let expected_ready: Vec<String> = self
+                .config
+                .members
+                .iter()
+                .filter(|m| self.is_ready(&m.name))
+                .map(|m| m.name.clone())
+                .collect();
+            assert_eq!(summary.ready_members, expected_ready);
+        }
+    }
+
+    fn gen_live_config(rng: &mut SplitMix64Rng) -> BoardOpenConfig {
+        let num_members = rng.range(1, 5) as usize; // 1..=4
+        let member_names: Vec<String> = (0..num_members).map(|i| format!("m{i}")).collect();
+        let mut members = Vec::with_capacity(num_members);
+        for name in &member_names {
+            let n_agents = rng.range(1, 3) as usize; // 1..=2 co-located agents
+            let mut agents = Vec::with_capacity(n_agents);
+            for a in 0..n_agents {
+                agents.push(lab_primitives::board::AgentSlotConfig {
+                    name: format!("a{a}"),
+                    max_requests: rng.range(1, 4), // 1..=3 turns
+                });
+            }
+            members.push(MemberConfig {
+                name: name.clone(),
+                agents,
+            });
+        }
+
+        let mut channels = Vec::new();
+        let mut cidx = 0usize;
+        for m in &member_names {
+            let n_ch = rng.range(1, 3) as usize;
+            for _ in 0..n_ch {
+                let mut to = Vec::new();
+                let mut wake = Vec::new();
+                for target in &member_names {
+                    let include = if num_members == 1 {
+                        true // self-edge when single member
+                    } else if target == m {
+                        rng.chance(1, 5) // occasional explicit self-edge
+                    } else {
+                        rng.chance(3, 5)
+                    };
+                    if include {
+                        to.push(target.clone());
+                        if rng.chance(2, 3) {
+                            wake.push(target.clone()); // else passive!
+                        }
+                    }
+                }
+                to.sort();
+                wake.sort();
+                let allow = if rng.chance(1, 6) {
+                    if rng.chance(1, 3) {
+                        Some(Vec::new()) // empty allowlist denies all!
+                    } else {
+                        let h: [u8; 32] = Sha256::digest(b"allowed-payload").into();
+                        Some(vec![h])
+                    }
+                } else {
+                    None
+                };
+                channels.push(ChannelConfig {
+                    name: format!("c{cidx}"),
+                    from: m.clone(),
+                    to,
+                    wake,
+                    allow,
+                });
+                cidx += 1;
+            }
+        }
+        BoardOpenConfig {
+            mode: BoardMode::KvmLive,
+            channels,
+            members,
+            limits: BoardLimits {
+                max_posts_per_member: rng.range(2, 6),
+                max_calls_per_member: rng.range(16, 40),
+                max_body_bytes: 1024,
+            },
+            replay: None,
+        }
+    }
+
+    fn run_live_seed(seed: u64, rng: &mut SplitMix64Rng) -> (Vec<u8>, MemObjectStore, BoardOpenConfig) {
+        let config = gen_live_config(rng);
+        let mut runs = BTreeMap::new();
+        for (i, m) in config.members.iter().enumerate() {
+            runs.insert(m.name.clone(), format!("r{:04}", i + 1));
+        }
+        let mut wal = BoardWal::create_with_stores(
+            FaultWalStore::default(),
+            MemObjectStore::default(),
+            TrustDomain::KvmComputer,
+            (seed % 997) + 1,
+            config.clone(),
+            BoardBindings {
+                group: Some([0x42; 32]),
+                runs,
+            },
+        )
+        .unwrap();
+        let mut oracle = BoardOracle::new(seed, config.clone(), wal.objects());
+        oracle.check(&wal, 0);
+
+        // Opening batch grant for all members.
+        wal.grant_opening_batch().unwrap();
+        oracle.next_seq += 1;
+        oracle.opened_batch = true;
+        for om in oracle.members.values_mut() {
+            om.active_turn = 1;
+            om.completed_turns = 1;
+            om.grant_cut = 0;
+            om.granted_p = 0;
+        }
+        oracle.check(&wal, 1);
+
+        // Track previously sent posts per member for retry/conflict testing.
+        let mut sent_posts: BTreeMap<String, Vec<(String, u64, Vec<u8>)>> = BTreeMap::new();
+        let mut next_key: u64 = 1;
+
+        for step in 2..=60 {
+            // Occasional fault + recovery injection (finite faults in first 30 steps).
+            if step <= 30 && rng.chance(1, 8) {
+                let raw_copy = wal.store().bytes.clone();
+                let mut torn = raw_copy.clone();
+                if rng.chance(1, 2) {
+                    torn.extend_from_slice(br#"{"seq":999,"ev":{"op":"clo"#);
+                }
+                let mut crashed_store = FaultWalStore::default();
+                crashed_store.bytes = torn;
+                crashed_store.synced = raw_copy;
+                let recovered = BoardWal::open_with_stores(
+                    crashed_store,
+                    wal.objects().clone(),
+                    None,
+                )
+                .unwrap();
+                assert!(recovered.store().sync_calls >= 1, "recovery must re-sync prefix");
+                wal = recovered;
+                oracle.check(&wal, step);
+            }
+
+            // Pick a random member and take one realistic action.
+            let m_idx = rng.range(0, config.members.len() as u64) as usize;
+            let mcfg = &config.members[m_idx];
+            let mname = mcfg.name.clone();
+            let om = oracle.members[&mname].clone();
+
+            if om.active_turn > 0 {
+                // Find unissued expected agents for this turn.
+                let unissued: Vec<String> = mcfg
+                    .agents
+                    .iter()
+                    .filter(|a| a.max_requests >= om.active_turn && !om.issued_agents.contains(&a.name))
+                    .map(|a| a.name.clone())
+                    .collect();
+                if !unissued.is_empty() && (om.issued_agents.is_empty() || rng.chance(3, 4)) {
+                    let ag = &unissued[0];
+                    wal.issue(&mname, om.active_turn, ag).unwrap();
+                    oracle.next_seq += 1;
+                    oracle.members.get_mut(&mname).unwrap().issued_agents.insert(ag.clone());
+                    oracle.check(&wal, step);
+                    continue;
+                }
+
+                // Maybe execute a Call (post / stale-turn / empty / oversize / retry / conflict / read / get / malformed).
+                let can_call = om.calls_used < config.limits.max_calls_per_member && !om.retired;
+                if can_call && !om.issued_agents.is_empty() && rng.chance(3, 5) {
+                    let choice = rng.range(0, 12);
+                    if choice < 5 {
+                        // Post: fresh, retry, conflict, wrong channel, allowlist, stale/future turn, empty, or oversize!
+                        let (ch_name, key, body, send_turn, declared_bytes, wire_body) = if choice == 1
+                            && sent_posts.get(&mname).is_some_and(|v| !v.is_empty())
+                        {
+                            let list = &sent_posts[&mname];
+                            let idx = rng.range(0, list.len() as u64) as usize;
+                            let (c, k, b) = &list[idx];
+                            if rng.chance(1, 2) {
+                                (c.clone(), *k, b.clone(), om.active_turn, b.len() as u64, b.clone())
+                            } else {
+                                let conf = b"conflicting-bytes".to_vec();
+                                (c.clone(), *k, conf.clone(), om.active_turn, conf.len() as u64, conf)
+                            }
+                        } else if choice == 4 && rng.chance(1, 3) {
+                            // Stale or future turn attack (Opus 2.2 P1)!
+                            let ch_idx = rng.range(0, config.channels.len() as u64) as usize;
+                            let ch_name = config.channels[ch_idx].name.clone();
+                            let k = next_key;
+                            next_key += 1;
+                            let bad_turn = if rng.chance(1, 2) {
+                                om.active_turn.saturating_sub(1)
+                            } else {
+                                om.active_turn + 1
+                            };
+                            let b = format!("stale-{seed}-{step}").into_bytes();
+                            (ch_name, k, b.clone(), bad_turn, b.len() as u64, b)
+                        } else if choice == 4 && rng.chance(1, 2) {
+                            // Oversize post refusal recorded in WAL with true size + empty wire body!
+                            let ch_idx = rng.range(0, config.channels.len() as u64) as usize;
+                            let ch_name = config.channels[ch_idx].name.clone();
+                            let k = next_key;
+                            next_key += 1;
+                            (ch_name, k, Vec::new(), om.active_turn, MAX_BODY_BYTES + 17, Vec::new())
+                        } else if choice == 4 {
+                            // Empty post refusal (0 bytes -> Invalid)!
+                            let ch_idx = rng.range(0, config.channels.len() as u64) as usize;
+                            let ch_name = config.channels[ch_idx].name.clone();
+                            let k = next_key;
+                            next_key += 1;
+                            (ch_name, k, Vec::new(), om.active_turn, 0, Vec::new())
+                        } else {
+                            let ch_idx = rng.range(0, config.channels.len() as u64) as usize;
+                            let ch_name = config.channels[ch_idx].name.clone();
+                            let k = next_key;
+                            next_key += 1;
+                            let b = if rng.chance(1, 3) {
+                                b"allowed-payload".to_vec()
+                            } else {
+                                format!("payload-{seed}-{step}-{k}").into_bytes()
+                            };
+                            (ch_name, k, b.clone(), om.active_turn, b.len() as u64, b)
+                        };
+                        let hdr = BoardWireRequest::Post {
+                            channel: ch_name.clone(),
+                            key,
+                            turn: send_turn,
+                            bytes: declared_bytes,
+                        }
+                        .encode_header_line()
+                        .unwrap();
+
+                        // Occasional transient WAL StorageFull / sync failure / CAS put error -> WAL-before-Core!
+                        if step <= 25 && rng.chance(1, 10) {
+                            wal.store_mut().fail_next_append = Some(io::ErrorKind::StorageFull);
+                            assert!(wal.handle_wire_frame(&mname, &hdr, &wire_body).is_err());
+                            oracle.check(&wal, step);
+                            continue;
+                        }
+                        if step <= 25 && rng.chance(1, 18) {
+                            // Dirty-sync failure: writer poisons; power loss reverts dirty bytes cleanly!
+                            wal.store_mut().fail_next_sync = true;
+                            assert!(wal.handle_wire_frame(&mname, &hdr, &wire_body).is_err());
+                            assert!(wal.is_poisoned());
+                            // A reader without the lock sees the record that the power cut takes back.
+                            oracle.carried.look(&wal);
+                            let after_power_cut = wal.store().after_power_loss();
+                            wal = BoardWal::open_with_stores(
+                                after_power_cut,
+                                wal.objects().clone(),
+                                None,
+                            )
+                            .unwrap();
+                            oracle.check(&wal, step);
+                            continue;
+                        }
+                        if step <= 25 && !wire_body.is_empty() && rng.chance(1, 12) {
+                            wal.objects_mut().fail_next_put = true;
+                            assert!(wal.handle_wire_frame(&mname, &hdr, &wire_body).is_err());
+                            oracle.check(&wal, step);
+                            continue;
+                        }
+
+                        let disp = wal.handle_wire_frame(&mname, &hdr, &wire_body).unwrap();
+                        assert!(disp.committed);
+                        let expected_seq = oracle.next_seq;
+                        assert_eq!(disp.seq, expected_seq);
+                        oracle.next_seq += 1;
+                        oracle.members.get_mut(&mname).unwrap().calls_used += 1;
+
+                        // Verify oracle agreement on post outcome.
+                        if declared_bytes == 0 {
+                            assert_eq!(
+                                disp.result,
+                                CallResultRecord::Refused { error: BoardErrorCode::Invalid }
+                            );
+                        } else if declared_bytes > config.limits.max_body_bytes {
+                            assert_eq!(
+                                disp.result,
+                                CallResultRecord::Refused { error: BoardErrorCode::TooLarge }
+                            );
+                        } else if let Some(ex) = oracle
+                            .pubs
+                            .iter()
+                            .find(|p| p.from == mname && p.key == key)
+                        {
+                            if ex.channel == ch_name && ex.body == body {
+                                assert_eq!(
+                                    disp.result,
+                                    CallResultRecord::Retry { channel: ch_name, key }
+                                );
+                            } else {
+                                assert_eq!(
+                                    disp.result,
+                                    CallResultRecord::Refused { error: BoardErrorCode::Conflict }
+                                );
+                            }
+                        } else if send_turn != om.active_turn {
+                            assert_eq!(
+                                disp.result,
+                                CallResultRecord::Refused { error: BoardErrorCode::Unavailable },
+                                "stale_turn: non-active turn {} accepted during turn {}",
+                                send_turn,
+                                om.active_turn
+                            );
+                        } else {
+                            let ch_cfg = config.channels.iter().find(|c| c.name == ch_name);
+                            let allowed_hash = |c: &ChannelConfig| match &c.allow {
+                                None => true,
+                                Some(list) => {
+                                    let h: [u8; 32] = Sha256::digest(&body).into();
+                                    list.contains(&h)
+                                }
+                            };
+                            let expected_ok = ch_cfg.is_some_and(|c| c.from == mname && allowed_hash(c))
+                                && om.fresh_posts < config.limits.max_posts_per_member;
+                            if expected_ok {
+                                let c = ch_cfg.unwrap();
+                                assert_eq!(
+                                    disp.result,
+                                    CallResultRecord::Fresh {
+                                        channel: ch_name.clone(),
+                                        key
+                                    }
+                                );
+                                oracle.pubs.push(OraclePub {
+                                    wal_pos: expected_seq,
+                                    from: mname.clone(),
+                                    channel: ch_name.clone(),
+                                    key,
+                                    body: body.clone(),
+                                    to: c.to.iter().cloned().collect(),
+                                    wake: c.wake.iter().cloned().collect(),
+                                });
+                                oracle.members.get_mut(&mname).unwrap().fresh_posts += 1;
+                                sent_posts.entry(mname.clone()).or_default().push((ch_name, key, body));
+                            } else {
+                                assert!(matches!(disp.result, CallResultRecord::Refused { .. }));
+                            }
+                        }
+                        oracle.check(&wal, step);
+                        continue;
+                    } else if choice < 8 {
+                        // Read with random after (including after > G -> Invalid!).
+                        let after = rng.range(0, om.granted_p + 2);
+                        let hdr = BoardWireRequest::Read { after }.encode_header_line().unwrap();
+                        let reserved = oracle.is_read_reserved(&mname);
+                        let disp = wal.handle_wire_frame(&mname, &hdr, b"").unwrap();
+                        if reserved {
+                            assert!(!disp.committed, "post_reserve: refused read must not append to WAL");
+                            assert_eq!(
+                                disp.result,
+                                CallResultRecord::Refused { error: BoardErrorCode::Exhausted }
+                            );
+                        } else {
+                            assert!(disp.committed);
+                            assert_eq!(disp.seq, oracle.next_seq);
+                            oracle.next_seq += 1;
+                            oracle.members.get_mut(&mname).unwrap().calls_used += 1;
+                            let vis = oracle.visible(&mname, om.grant_cut);
+                            if after > om.granted_p {
+                                assert_eq!(
+                                    disp.result,
+                                    CallResultRecord::Refused { error: BoardErrorCode::Invalid }
+                                );
+                            } else {
+                                let expected_cnt = vis.len() as u64 - after;
+                                assert_eq!(disp.result, CallResultRecord::Read { after, count: expected_cnt });
+                                let rep_v = parse_strict_json(
+                                    std::str::from_utf8(&disp.reply_header[..disp.reply_header.len() - 1]).unwrap(),
+                                )
+                                .unwrap();
+                                let ents = rep_v["entries"].as_array().unwrap();
+                                assert_eq!(ents.len() as u64, expected_cnt);
+                                for (k, ev) in ents.iter().enumerate() {
+                                    let expected_i = after + 1 + k as u64;
+                                    assert_eq!(ev["i"].as_u64(), Some(expected_i), "projection_leak");
+                                    let op = vis[(expected_i - 1) as usize];
+                                    assert_eq!(ev["from"].as_str(), Some(op.from.as_str()));
+                                    assert_eq!(ev["channel"].as_str(), Some(op.channel.as_str()));
+                                    assert_eq!(ev["bytes"].as_u64(), Some(op.body.len() as u64));
+                                    let exp_hex = lab_primitives::hash::encode_hex(Sha256::digest(&op.body).as_slice());
+                                    assert_eq!(ev["sha256"].as_str(), Some(exp_hex.as_str()));
+                                }
+                            }
+                        }
+                        oracle.check(&wal, step);
+                        continue;
+                    } else if choice < 11 {
+                        // Get in-range or deliberately past G (up to P+1!) to verify future_delivery refusal.
+                        let p_now = oracle.visible(&mname, u64::MAX).len() as u64;
+                        let target_i = rng.range(0, p_now + 2);
+                        let hdr = BoardWireRequest::Get { i: target_i }.encode_header_line().unwrap();
+                        let reserved = oracle.is_read_reserved(&mname);
+                        let disp = wal.handle_wire_frame(&mname, &hdr, b"").unwrap();
+                        if reserved {
+                            assert!(!disp.committed, "post_reserve: refused get must not append to WAL");
+                            assert_eq!(
+                                disp.result,
+                                CallResultRecord::Refused { error: BoardErrorCode::Exhausted }
+                            );
+                        } else {
+                            assert!(disp.committed);
+                            assert_eq!(disp.seq, oracle.next_seq);
+                            oracle.next_seq += 1;
+                            oracle.members.get_mut(&mname).unwrap().calls_used += 1;
+                            let vis = oracle.visible(&mname, om.grant_cut);
+                            if target_i >= 1 && target_i <= om.granted_p {
+                                assert_eq!(disp.result, CallResultRecord::Get { local_index: target_i });
+                                assert_eq!(disp.reply_body, vis[(target_i - 1) as usize].body);
+                            } else {
+                                assert_eq!(
+                                    disp.result,
+                                    CallResultRecord::Refused { error: BoardErrorCode::Invalid },
+                                    "future_delivery: get({target_i}) succeeded outside G={}",
+                                    om.granted_p
+                                );
+                            }
+                        }
+                        oracle.check(&wal, step);
+                        continue;
+                    } else {
+                        // Malformed or disconnected frame.
+                        if rng.chance(1, 2) {
+                            let disp = wal.handle_wire_frame(&mname, b"{\"bad\":1}\n", b"").unwrap();
+                            assert!(disp.committed);
+                            assert_eq!(disp.result, CallResultRecord::Refused { error: BoardErrorCode::Invalid });
+                        } else {
+                            let _ = wal.record_disconnected_malformed(&mname, b"half-hdr", b"partial").unwrap();
+                        }
+                        oracle.next_seq += 1;
+                        oracle.members.get_mut(&mname).unwrap().calls_used += 1;
+                        oracle.check(&wal, step);
+                        continue;
+                    }
+                }
+
+                // Finish this turn (OK if all expected issued, or occasional Fail/Unknown).
+                let all_expected_issued = unissued.is_empty();
+                let fail_this = !all_expected_issued || (step <= 25 && rng.chance(1, 14));
+                let exits: Vec<AgentExitObs> = mcfg
+                    .agents
+                    .iter()
+                    .filter(|a| a.max_requests >= om.active_turn)
+                    .map(|a| {
+                        let status = if !om.issued_agents.contains(&a.name) {
+                            AgentExitStatus::NotIssued
+                        } else if fail_this {
+                            if rng.chance(1, 2) {
+                                AgentExitStatus::Failed
+                            } else {
+                                AgentExitStatus::Unknown
+                            }
+                        } else {
+                            AgentExitStatus::Ok
+                        };
+                        AgentExitObs {
+                            agent: a.name.clone(),
+                            status,
+                            evidence: None,
+                        }
+                    })
+                    .collect();
+                wal.finish(&mname, om.active_turn, exits).unwrap();
+                oracle.next_seq += 1;
+                let entry = oracle.members.get_mut(&mname).unwrap();
+                entry.active_turn = 0;
+                entry.issued_agents.clear();
+                if fail_this {
+                    entry.retired = true;
+                    oracle.had_failure = true;
+                } else {
+                    entry.finished_p = entry.granted_p;
+                }
+                oracle.check(&wal, step);
+            } else if oracle.is_ready(&mname) {
+                let (seq, turn) = wal.grant_member(&mname).unwrap();
+                assert_eq!(seq, oracle.next_seq);
+                let cut = oracle.next_seq - 1;
+                oracle.next_seq += 1;
+                let vis_len = oracle.visible(&mname, cut).len() as u64;
+                let entry = oracle.members.get_mut(&mname).unwrap();
+                entry.active_turn = turn;
+                entry.completed_turns = turn;
+                entry.grant_cut = cut;
+                entry.granted_p = vis_len;
+                oracle.check(&wal, step);
+            }
+        }
+
+        // Fair drain to logical fixed point: finish all active, grant & finish all ready!
+        for drain_step in 0..256 {
+            let mut progressed = false;
+            for mcfg in &config.members {
+                let mname = &mcfg.name;
+                let om = oracle.members[mname].clone();
+                if om.active_turn > 0 {
+                    for a in &mcfg.agents {
+                        if a.max_requests >= om.active_turn && !om.issued_agents.contains(&a.name) {
+                            wal.issue(mname, om.active_turn, &a.name).unwrap();
+                            oracle.next_seq += 1;
+                            oracle.members.get_mut(mname).unwrap().issued_agents.insert(a.name.clone());
+                        }
+                    }
+                    let exits = mcfg
+                        .agents
+                        .iter()
+                        .filter(|a| a.max_requests >= om.active_turn)
+                        .map(|a| AgentExitObs {
+                            agent: a.name.clone(),
+                            status: AgentExitStatus::Ok,
+                            evidence: None,
+                        })
+                        .collect();
+                    wal.finish(mname, om.active_turn, exits).unwrap();
+                    oracle.next_seq += 1;
+                    let entry = oracle.members.get_mut(mname).unwrap();
+                    entry.active_turn = 0;
+                    entry.issued_agents.clear();
+                    entry.finished_p = entry.granted_p;
+                    progressed = true;
+                } else if oracle.is_ready(mname) {
+                    let (seq, turn) = wal.grant_member(mname).unwrap();
+                    assert_eq!(seq, oracle.next_seq);
+                    let cut = oracle.next_seq - 1;
+                    oracle.next_seq += 1;
+                    let vis_len = oracle.visible(mname, cut).len() as u64;
+                    let entry = oracle.members.get_mut(mname).unwrap();
+                    entry.active_turn = turn;
+                    entry.completed_turns = turn;
+                    entry.grant_cut = cut;
+                    entry.granted_p = vis_len;
+                    progressed = true;
+                }
+            }
+            oracle.check(&wal, 100 + drain_step);
+            if !progressed {
+                break;
+            }
+        }
+        assert!(wal.ready_members().is_empty(), "seed={seed}: stranded enabled work at drain");
+
+        let reason = if oracle.had_failure {
+            CloseReason::Failure
+        } else {
+            CloseReason::Normal
+        };
+        let (close_seq, root, already) = wal.close(reason).unwrap();
+        assert!(!already);
+        assert_eq!(close_seq, oracle.next_seq);
+        oracle.next_seq += 1;
+        oracle.closed = true;
+        oracle.check(&wal, 999);
+
+        // Idempotent close succeeds without appending!
+        let (close_seq2, root2, already2) = wal.close(reason).unwrap();
+        assert!(already2);
+        assert_eq!(close_seq2, close_seq);
+        assert_eq!(root2, root);
+
+        // Post-close calls on KVM MUST be refused!
+        let hdr = BoardWireRequest::Read { after: 0 }.encode_header_line().unwrap();
+        assert!(
+            wal.handle_wire_frame(&config.members[0].name, &hdr, b"").is_err(),
+            "post_after_close: call admitted after Close"
+        );
+        let summary = verify_board_wal(&wal.store().bytes, wal.objects()).unwrap();
+        assert!(summary.ok);
+        assert_eq!(summary.root, Some(root));
+        (wal.store().bytes.clone(), wal.objects().clone(), config)
+    }
+
+    fn run_local_seed(seed: u64, rng: &mut SplitMix64Rng) {
+        let n = rng.range(2, 5) as usize;
+        let names: Vec<String> = (0..n).map(|i| format!("p{i}")).collect();
+        let config = local_cooperative_config(&names).unwrap();
+        let mut wal = BoardWal::create_with_stores(
+            FaultWalStore::default(),
+            MemObjectStore::default(),
+            TrustDomain::LocalCooperative,
+            1,
+            config.clone(),
+            BoardBindings::default(),
+        )
+        .unwrap();
+        let mut oracle = BoardOracle::new(seed, config.clone(), wal.objects());
+        let mut next_key = 1u64;
+        for step in 1..=25 {
+            let m = &names[rng.range(0, n as u64) as usize];
+            if oracle.members[m].calls_used >= config.limits.max_calls_per_member {
+                continue;
+            }
+            if rng.chance(1, 2) {
+                let body = format!("local-{seed}-{step}").into_bytes();
+                let key = next_key;
+                next_key += 1;
+                let hdr = BoardWireRequest::Post {
+                    channel: m.clone(),
+                    key,
+                    turn: 0,
+                    bytes: body.len() as u64,
+                }
+                .encode_header_line()
+                .unwrap();
+                let disp = wal.handle_wire_frame(m, &hdr, &body).unwrap();
+                assert!(disp.committed);
+                let expected_seq = oracle.next_seq;
+                assert_eq!(disp.seq, expected_seq);
+                oracle.next_seq += 1;
+                oracle.members.get_mut(m).unwrap().calls_used += 1;
+                if oracle.members[m].fresh_posts < config.limits.max_posts_per_member {
+                    assert_eq!(disp.result, CallResultRecord::Fresh { channel: m.clone(), key });
+                    let ch = config.channels.iter().find(|c| c.name == *m).unwrap();
+                    oracle.pubs.push(OraclePub {
+                        wal_pos: expected_seq,
+                        from: m.clone(),
+                        channel: m.clone(),
+                        key,
+                        body,
+                        to: ch.to.iter().cloned().collect(),
+                        wake: ch.wake.iter().cloned().collect(),
+                    });
+                    oracle.members.get_mut(m).unwrap().fresh_posts += 1;
+                } else {
+                    assert_eq!(disp.result, CallResultRecord::Refused { error: BoardErrorCode::Exhausted });
+                }
+            } else {
+                let hdr = BoardWireRequest::Read { after: 0 }.encode_header_line().unwrap();
+                let reserved = oracle.is_read_reserved(m);
+                let disp = wal.handle_wire_frame(m, &hdr, b"").unwrap();
+                if reserved {
+                    assert!(!disp.committed);
+                    assert_eq!(disp.result, CallResultRecord::Refused { error: BoardErrorCode::Exhausted });
+                } else {
+                    assert!(disp.committed);
+                    assert_eq!(disp.seq, oracle.next_seq);
+                    oracle.next_seq += 1;
+                    oracle.members.get_mut(m).unwrap().calls_used += 1;
+                    let vis = oracle.visible(m, u64::MAX);
+                    assert_eq!(disp.result, CallResultRecord::Read { after: 0, count: vis.len() as u64 });
+                    let rep_v = parse_strict_json(
+                        std::str::from_utf8(&disp.reply_header[..disp.reply_header.len() - 1]).unwrap(),
+                    )
+                    .unwrap();
+                    let ents = rep_v["entries"].as_array().unwrap();
+                    assert_eq!(ents.len(), vis.len());
+                    for (k, ev) in ents.iter().enumerate() {
+                        assert_eq!(ev["i"].as_u64(), Some(k as u64 + 1));
+                        assert_eq!(ev["from"].as_str(), Some(vis[k].from.as_str()));
+                        let exp_hex = lab_primitives::hash::encode_hex(Sha256::digest(&vis[k].body).as_slice());
+                        assert_eq!(ev["sha256"].as_str(), Some(exp_hex.as_str()));
+                    }
+                }
+            }
+            oracle.check(&wal, step);
+        }
+        let (_, root, already) = wal.close(CloseReason::Normal).unwrap();
+        assert!(!already);
+        oracle.next_seq += 1;
+        oracle.closed = true;
+        oracle.check(&wal, 99);
+        assert_eq!(verify_board_wal(&wal.store().bytes, wal.objects()).unwrap().root, Some(root));
+
+        // Closed LocalCooperative board MUST still serve read & get read-only without mutating WAL!
+        let pre_len = wal.store().bytes.len();
+        for m in &names {
+            let vis = oracle.visible(m, u64::MAX);
+            let rh = BoardWireRequest::Read { after: 0 }.encode_header_line().unwrap();
+            let rd = wal.handle_wire_frame(m, &rh, b"").unwrap();
+            assert!(!rd.committed);
+            assert_eq!(rd.result, CallResultRecord::Read { after: 0, count: vis.len() as u64 });
+            for (k, op) in vis.iter().enumerate() {
+                let gh = BoardWireRequest::Get { i: k as u64 + 1 }.encode_header_line().unwrap();
+                let gd = wal.handle_wire_frame(m, &gh, b"").unwrap();
+                assert!(!gd.committed);
+                assert_eq!(gd.reply_body, op.body);
+            }
+        }
+        assert_eq!(wal.store().bytes.len(), pre_len);
+    }
+
+    fn run_replay_seed(seed: u64, rng: &mut SplitMix64Rng) {
+        let (src_wal, src_objs, src_cfg) = run_live_seed(seed ^ 0x55AA_0001, rng);
+        let reader = src_cfg.members[rng.range(0, src_cfg.members.len() as u64) as usize]
+            .name
+            .clone();
+        // Inspect which publications were addressed to `reader`.
+        let src_sum = verify_board_wal(&src_wal, &src_objs).unwrap();
+        let sealed_end = src_sum.events - 1;
+        let max_req = rng.range(1, 4);
+        let mut cuts = Vec::with_capacity(max_req as usize);
+        let mut cur = 0u64;
+        for _ in 0..max_req {
+            cur = rng.range(cur, sealed_end + 1);
+            cuts.push(cur);
+        }
+        let (full_rc, _) =
+            build_replay_config(&src_wal, &src_objs, &reader, max_req, Some(cuts.clone()), None)
+                .unwrap();
+        // Subtractive keep subset (possibly empty or with holes!).
+        let mut keep = Vec::new();
+        for sp in &full_rc.source_pubs {
+            if rng.chance(1, 2) {
+                keep.push(sp.wal_pos);
+            }
+        }
+        let (rc, blobs) = build_replay_config(
+            &src_wal,
+            &src_objs,
+            &reader,
+            max_req,
+            Some(cuts.clone()),
+            Some(&keep),
+        )
+        .unwrap();
+        let mut objs = MemObjectStore::default();
+        for b in &blobs {
+            objs.put(b).unwrap();
+        }
+        let rcfg = BoardOpenConfig {
+            mode: BoardMode::KvmReplay,
+            channels: Vec::new(),
+            members: vec![MemberConfig {
+                name: reader.clone(),
+                agents: vec![lab_primitives::board::AgentSlotConfig {
+                    name: "main".into(),
+                    max_requests: max_req,
+                }],
+            }],
+            limits: BoardLimits::default(),
+            replay: Some(rc),
+        };
+        let mut wal = BoardWal::create_with_stores(
+            FaultWalStore::default(),
+            objs,
+            TrustDomain::KvmComputer,
+            1,
+            rcfg.clone(),
+            BoardBindings::default(),
+        )
+        .unwrap();
+        let mut oracle = BoardOracle::new(seed, rcfg, wal.objects());
+        oracle.check(&wal, 0);
+
+        for t in 1..=max_req {
+            let (seq, got_t) = wal.grant_member(&reader).unwrap();
+            assert_eq!(seq, oracle.next_seq);
+            assert_eq!(got_t, t);
+            oracle.next_seq += 1;
+            let cut = cuts[(t - 1) as usize];
+            assert_eq!(wal.core().member_state(0).grant_wal_cut, cut);
+            let vis = oracle.visible(&reader, cut);
+            let vis_len = vis.len() as u64;
+            let expected_bodies: Vec<Vec<u8>> = vis.iter().map(|p| p.body.clone()).collect();
+            {
+                let om = oracle.members.get_mut(&reader).unwrap();
+                om.active_turn = t;
+                om.completed_turns = t;
+                om.grant_cut = cut;
+                om.granted_p = vis_len;
+            }
+            wal.issue(&reader, t, "main").unwrap();
+            oracle.next_seq += 1;
+            oracle.members.get_mut(&reader).unwrap().issued_agents.insert("main".into());
+
+            // Posts on replay MUST be denied!
+            let post_hdr = BoardWireRequest::Post {
+                channel: reader.clone(),
+                key: t,
+                turn: t,
+                bytes: 1,
+            }
+            .encode_header_line()
+            .unwrap();
+            let pdisp = wal.handle_wire_frame(&reader, &post_hdr, b"x").unwrap();
+            assert_eq!(
+                pdisp.result,
+                CallResultRecord::Refused { error: BoardErrorCode::PostDenied }
+            );
+            oracle.next_seq += 1;
+            oracle.members.get_mut(&reader).unwrap().calls_used += 1;
+
+            // Read & get EVERY visible entry (exact byte verification!), plus probe G+1 -> Invalid!
+            let read_hdr = BoardWireRequest::Read { after: 0 }.encode_header_line().unwrap();
+            let rdisp = wal.handle_wire_frame(&reader, &read_hdr, b"").unwrap();
+            assert_eq!(rdisp.result, CallResultRecord::Read { after: 0, count: vis_len });
+            oracle.next_seq += 1;
+            oracle.members.get_mut(&reader).unwrap().calls_used += 1;
+
+            for (idx, exp_body) in expected_bodies.iter().enumerate() {
+                if oracle.members[&reader].calls_used + 2 >= MAX_CALLS_PER_MEMBER {
+                    break;
+                }
+                let gh = BoardWireRequest::Get { i: idx as u64 + 1 }.encode_header_line().unwrap();
+                let gd = wal.handle_wire_frame(&reader, &gh, b"").unwrap();
+                assert_eq!(gd.result, CallResultRecord::Get { local_index: idx as u64 + 1 });
+                assert_eq!(&gd.reply_body, exp_body, "replay get body mismatch");
+                oracle.next_seq += 1;
+                oracle.members.get_mut(&reader).unwrap().calls_used += 1;
+            }
+
+            let oob_r = BoardWireRequest::Read { after: vis_len + 1 }.encode_header_line().unwrap();
+            let oob_rd = wal.handle_wire_frame(&reader, &oob_r, b"").unwrap();
+            assert_eq!(oob_rd.result, CallResultRecord::Refused { error: BoardErrorCode::Invalid });
+            oracle.next_seq += 1;
+            oracle.members.get_mut(&reader).unwrap().calls_used += 1;
+
+            let oob_hdr = BoardWireRequest::Get { i: vis_len + 1 }.encode_header_line().unwrap();
+            let oob = wal.handle_wire_frame(&reader, &oob_hdr, b"").unwrap();
+            assert_eq!(oob.result, CallResultRecord::Refused { error: BoardErrorCode::Invalid });
+            oracle.next_seq += 1;
+            oracle.members.get_mut(&reader).unwrap().calls_used += 1;
+
+            wal.finish(
+                &reader,
+                t,
+                vec![AgentExitObs {
+                    agent: "main".into(),
+                    status: AgentExitStatus::Ok,
+                    evidence: None,
+                }],
+            )
+            .unwrap();
+            oracle.next_seq += 1;
+            let om = oracle.members.get_mut(&reader).unwrap();
+            om.active_turn = 0;
+            om.issued_agents.clear();
+            om.finished_p = om.granted_p;
+            oracle.check(&wal, t as usize);
+        }
+        let (_, root, already) = wal.close(CloseReason::Normal).unwrap();
+        assert!(!already);
+        oracle.next_seq += 1;
+        oracle.closed = true;
+        oracle.check(&wal, 99);
+        assert_eq!(verify_board_wal(&wal.store().bytes, wal.objects()).unwrap().root, Some(root));
+    }
+
+    fn run_one_board_seed(seed: u64) {
+        let mut rng = SplitMix64Rng::new(splitmix64(0xB0A4_D001 ^ seed));
+        let mode_pick = rng.range(0, 20);
+        if mode_pick < 14 {
+            let _ = run_live_seed(seed, &mut rng);
+        } else if mode_pick < 17 {
+            run_replay_seed(seed, &mut rng);
+        } else {
+            run_local_seed(seed, &mut rng);
+        }
+    }
+
+    #[test]
+    fn board_dst_10k_seeds() {
+        let count = env::var("LAB_BOARD_SIM_SEEDS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(10_000);
+        assert!(count > 0, "LAB_BOARD_SIM_SEEDS must be > 0 (refusing silent empty pass)");
+        let threads = std::thread::available_parallelism().map_or(4u64, |n| n.get().min(8) as u64);
+        let failed = lowest_failing_index(count, threads, run_one_board_seed);
+        assert_eq!(failed, None, "board DST failed at seed {:?}", failed);
+    }
+
+    #[test]
+    fn board_wal_cut_at_every_byte_and_tamper_rejected() {
+        let mut rng = SplitMix64Rng::new(0xC0DE_0001);
+        let (full_bytes, objs, _) = run_live_seed(42, &mut rng);
+        assert!(full_bytes.len() > 200);
+
+        for cut in 0..=full_bytes.len() {
+            let prefix = &full_bytes[..cut];
+            let complete_lines = prefix
+                .split_inclusive(|&b| b == b'\n')
+                .filter(|l| l.ends_with(b"\n"))
+                .count();
+            let mut store = FaultWalStore::default();
+            store.bytes = prefix.to_vec();
+            store.synced = prefix.to_vec();
+            if complete_lines == 0 {
+                assert!(BoardWal::open_with_stores(store, objs.clone(), None).is_err());
+            } else {
+                let recovered = BoardWal::open_with_stores(store, objs.clone(), None)
+                    .unwrap_or_else(|e| panic!("cut {cut}: recovery failed: {e}"));
+                assert_eq!(recovered.next_seq(), complete_lines as u64, "cut {cut}");
+                assert!(recovered.store().sync_calls >= 1, "cut {cut}: must re-sync");
+                assert!(verify_board_wal(&recovered.store().bytes, recovered.objects()).is_ok());
+                // After power loss right after recovery, recovered prefix must survive intact!
+                let after_cut = recovered.store().after_power_loss();
+                assert_eq!(after_cut.bytes, recovered.store().bytes);
+            }
+        }
+
+        // Trailing bytes AFTER a complete Close MUST fail closed on open!
+        let mut after_close = full_bytes.clone();
+        after_close.extend_from_slice(b"{\"extra\":1");
+        let mut store_ac = FaultWalStore::default();
+        store_ac.bytes = after_close;
+        assert!(BoardWal::open_with_stores(store_ac, objs.clone(), None).is_err());
+
+        // Flip a byte inside a complete line -> verify_board_wal MUST fail closed!
+        let mut tampered = full_bytes.clone();
+        tampered[20] ^= 0x01;
+        assert!(verify_board_wal(&tampered, &objs).is_err());
+    }
+
+    #[test]
+    fn board_two_run_noninterference_and_replay_holes() {
+        let mk_board = |extra_hidden_posts: usize, include_visible: bool| {
+            let cfg = BoardOpenConfig {
+                mode: BoardMode::KvmLive,
+                channels: vec![
+                    ChannelConfig {
+                        name: "n_all".into(),
+                        from: "neon".into(),
+                        to: vec!["astra".into(), "opus".into()],
+                        wake: vec!["astra".into(), "opus".into()],
+                        allow: None,
+                    },
+                    ChannelConfig {
+                        name: "n_hidden".into(),
+                        from: "neon".into(),
+                        to: vec!["astra".into()], // opus NEVER sees this!
+                        wake: vec!["astra".into()],
+                        allow: None,
+                    },
+                ],
+                members: vec![
+                    MemberConfig {
+                        name: "neon".into(),
+                        agents: vec![lab_primitives::board::AgentSlotConfig {
+                            name: "main".into(),
+                            max_requests: 2,
+                        }],
+                    },
+                    MemberConfig {
+                        name: "opus".into(),
+                        agents: vec![lab_primitives::board::AgentSlotConfig {
+                            name: "main".into(),
+                            max_requests: 2,
+                        }],
+                    },
+                    MemberConfig {
+                        name: "astra".into(),
+                        agents: vec![lab_primitives::board::AgentSlotConfig {
+                            name: "main".into(),
+                            max_requests: 2,
+                        }],
+                    },
+                ],
+                limits: BoardLimits::default(),
+                replay: None,
+            };
+            let mut wal = BoardWal::create_with_stores(
+                FaultWalStore::default(),
+                MemObjectStore::default(),
+                TrustDomain::KvmComputer,
+                1,
+                cfg,
+                BoardBindings::default(),
+            )
+            .unwrap();
+            wal.grant_opening_batch().unwrap();
+            for m in ["neon", "opus", "astra"] {
+                wal.issue(m, 1, "main").unwrap();
+            }
+            let mut hidden_positions = Vec::new();
+            for k in 1..=extra_hidden_posts as u64 {
+                let h = BoardWireRequest::Post {
+                    channel: "n_hidden".into(),
+                    key: 100 + k,
+                    turn: 1,
+                    bytes: 6,
+                }
+                .encode_header_line()
+                .unwrap();
+                let d = wal.handle_wire_frame("neon", &h, b"secret").unwrap();
+                hidden_positions.push(d.seq);
+            }
+            let mut vis_positions = Vec::new();
+            if include_visible {
+                for (k, body) in [(1u64, b"vis-one".as_slice()), (2u64, b"vis-two".as_slice())] {
+                    let vis_h = BoardWireRequest::Post {
+                        channel: "n_all".into(),
+                        key: k,
+                        turn: 1,
+                        bytes: body.len() as u64,
+                    }
+                    .encode_header_line()
+                    .unwrap();
+                    let d = wal.handle_wire_frame("neon", &vis_h, body).unwrap();
+                    vis_positions.push(d.seq);
+                }
+            }
+            wal.finish(
+                "opus",
+                1,
+                vec![AgentExitObs {
+                    agent: "main".into(),
+                    status: AgentExitStatus::Ok,
+                    evidence: None,
+                }],
+            )
+            .unwrap();
+            let opus_ready = wal.ready_members().contains(&"opus".to_owned());
+            if !include_visible {
+                assert!(!opus_ready, "hidden_wake: hidden-only traffic woke opus!");
+                return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), wal.objects().clone(), hidden_positions, vis_positions);
+            }
+            assert!(opus_ready);
+            wal.grant_member("opus").unwrap();
+            wal.issue("opus", 2, "main").unwrap();
+            let rh = BoardWireRequest::Read { after: 0 }.encode_header_line().unwrap();
+            let rdisp = wal.handle_wire_frame("opus", &rh, b"").unwrap();
+            let gh = BoardWireRequest::Get { i: 1 }.encode_header_line().unwrap();
+            let gdisp = wal.handle_wire_frame("opus", &gh, b"").unwrap();
+            for (m, t) in [("neon", 1), ("astra", 1), ("opus", 2)] {
+                wal.finish(
+                    m,
+                    t,
+                    vec![AgentExitObs {
+                        agent: "main".into(),
+                        status: AgentExitStatus::Ok,
+                        evidence: None,
+                    }],
+                )
+                .unwrap();
+            }
+            // Drain astra's wake turn before normal close.
+            if wal.ready_members().contains(&"astra".to_owned()) {
+                wal.grant_member("astra").unwrap();
+                wal.issue("astra", 2, "main").unwrap();
+                wal.finish(
+                    "astra",
+                    2,
+                    vec![AgentExitObs {
+                        agent: "main".into(),
+                        status: AgentExitStatus::Ok,
+                        evidence: None,
+                    }],
+                )
+                .unwrap();
+            }
+            wal.close(CloseReason::Normal).unwrap();
+            (
+                rdisp.reply_header,
+                gdisp.reply_header,
+                gdisp.reply_body,
+                wal.store().bytes.clone(),
+                wal.objects().clone(),
+                hidden_positions,
+                vis_positions,
+            )
+        };
+
+        // 1. Hidden-only traffic MUST NOT wake opus!
+        let _ = mk_board(3, false);
+
+        // 2. Varying hidden traffic (0 vs 3 hidden posts BEFORE visible posts) produces
+        //    byte-for-byte identical read/get replies for opus!
+        let (r0, g0, b0, _, _, _, _) = mk_board(0, true);
+        let (r3, g3, b3, wal3, objs3, hidden_pos3, vis_pos3) = mk_board(3, true);
+        assert_eq!(r0, r3, "projection_leak: hidden traffic altered opus read bytes");
+        assert_eq!(g0, g3, "projection_leak: hidden traffic altered opus get header");
+        assert_eq!(b0, b3, "projection_leak: hidden traffic altered opus get body");
+        assert_eq!(b0, b"vis-one");
+
+        // 3. Subtractive replay holes: keeping ONLY vis_pos3[1] renumbers it cleanly to dense i=1;
+        //    attempting to keep a hidden post MUST be rejected!
+        assert!(build_replay_config(&wal3, &objs3, "opus", 1, None, Some(&[hidden_pos3[0]])).is_err());
+        let (rc_hole, hole_blobs) =
+            build_replay_config(&wal3, &objs3, "opus", 1, None, Some(&[vis_pos3[1]])).unwrap();
+        assert_eq!(rc_hole.source_pubs.len(), 1);
+        assert_eq!(hole_blobs, vec![b"vis-two".to_vec()]);
+    }
+
+    /// Focused unit-level killer covering all Phase-1 Verus & reducer mutant failure reasons.
+    #[test]
+    fn board_mutant_guard_invariants() {
+        let allowed_hash = (0xABCD_u128, 0x1234_u128);
+        let denied_hash = (0xDEAD_u128, 0xBEEF_u128);
+        let channels = vec![
+            ChannelSpec {
+                from: 0,
+                to_mask: 0b010, // ONLY member 1 (not member 2!)
+                wake_mask: 0b010,
+                has_allowlist: false,
+                allow_start: 0,
+                allow_len: 0,
+            },
+            ChannelSpec {
+                from: 0,
+                to_mask: 0b010,
+                wake_mask: 0, // passive!
+                has_allowlist: false,
+                allow_start: 0,
+                allow_len: 0,
+            },
+            ChannelSpec {
+                from: 0,
+                to_mask: 0b010,
+                wake_mask: 0b010,
+                has_allowlist: true,
+                allow_start: 0,
+                allow_len: 1,
+            },
+        ];
+        let members = vec![
+            MemberSpec { max_requests: 2, agents_start: 0, agents_len: 1 },
+            MemberSpec { max_requests: 2, agents_start: 1, agents_len: 1 },
+            MemberSpec { max_requests: 2, agents_start: 2, agents_len: 1 },
+        ];
+        let mut b = BoardCore::new(
+            7,
+            BoardMode::KvmLive,
+            channels,
+            members,
+            vec![2, 2, 2],
+            vec![allowed_hash],
+            MAX_FRESH_POSTS_PER_MEMBER,
+            MAX_CALLS_PER_MEMBER,
+            MAX_BODY_BYTES,
+        )
+        .unwrap();
+        assert!(b.grant_opening_batch(7));
+        assert!(b.issue(7, 0, 1, 0));
+        assert!(!b.issue(7, 0, 1, 0), "duplicate_issue: second issue of same agent accepted");
+        assert!(b.issue(7, 1, 1, 0));
+        assert!(b.issue(7, 2, 1, 0));
+
+        // B1 / B2: wrong_origin (wrong attempt and non-owner channel)
+        assert!(b.call_post(999, 0, 1, 0, 1, (1, 1), 4).is_none(), "wrong_origin: bad attempt accepted");
+        assert_eq!(
+            b.call_post(7, 1, 1, 0, 1, (1, 1), 4),
+            Some(PostResult::Err(BoardError::PostDenied)),
+            "wrong_origin: non-owner posted to channel 0"
+        );
+
+        // B15: allowlist_bypass
+        assert_eq!(
+            b.call_post(7, 0, 1, 2, 50, denied_hash, 4),
+            Some(PostResult::Err(BoardError::PostDenied)),
+            "allowlist_bypass: non-allowlisted body hash accepted"
+        );
+
+        // B20: stale_turn (wrong turn number in active KvmLive session)
+        assert_eq!(
+            b.call_post(7, 0, 99, 0, 51, (5, 5), 4),
+            Some(PostResult::Err(BoardError::Unavailable)),
+            "stale_turn: mismatched turn accepted"
+        );
+
+        // B5: passive channel must NOT wake member 1!
+        assert!(matches!(
+            b.call_post(7, 0, 1, 1, 10, (10, 10), 4),
+            Some(PostResult::Fresh { .. })
+        ));
+        let mut b_passive = b.clone();
+        assert!(b_passive.finish(7, 1, 1, true));
+        assert!(!b_passive.is_member_ready(1), "hidden_wake: passive channel woke member 1");
+
+        // B16: authority_widened (member 2 was NOT in to_mask of channel 1!)
+        assert_eq!(
+            b.visible_count(2, u64::MAX),
+            0,
+            "authority_widened: unaddressed member 2 saw channel 1 publication"
+        );
+
+        // B3, B10, B19, B26: dedup + exact retry never conflicts + mismatched key returns Conflict
+        // + consumes 1 call credit!
+        let calls_before = b.member_state(0).calls_used;
+        let r_dup = b.call_post(7, 0, 1, 1, 10, (10, 10), 4).unwrap();
+        assert!(
+            matches!(r_dup, PostResult::Retry { .. }),
+            "duplicate_publication / false_conflict: exact retry returned {r_dup:?}"
+        );
+        assert_eq!(b.pub_len(), 1, "duplicate_publication: pub_len grew on retry");
+        assert_eq!(
+            b.member_state(0).calls_used,
+            calls_before + 1,
+            "credit_created: retry failed to debit calls_used"
+        );
+        let r_conf = b.call_post(7, 0, 1, 1, 10, (10, 99), 4).unwrap();
+        assert_eq!(
+            r_conf,
+            PostResult::Err(BoardError::Conflict),
+            "conflict_code: mismatched key retry returned {r_conf:?} instead of Conflict"
+        );
+
+        // B6: get outside pinned grant G=0 must be rejected even though P=1!
+        assert_eq!(
+            b.call_get(7, 1, 1),
+            Some(GetResult::Err(BoardError::Invalid)),
+            "future_delivery: get fetched publication outside pinned grant"
+        );
+
+        // B4 & B17: finish(Ok) must advance F to G=0, NOT P=2, AND waking post must wake member 1!
+        assert!(matches!(
+            b.call_post(7, 0, 1, 0, 11, (11, 11), 4),
+            Some(PostResult::Fresh { .. })
+        ));
+        let mut b_ok = b.clone();
+        assert!(b_ok.finish(7, 1, 1, true));
+        assert_eq!(b_ok.member_state(1).finished_p, 0, "skipped_cut: finish(Ok) moved F to P instead of G");
+        assert!(b_ok.is_member_ready(1), "skipped_cut / missing_wake: late wake-eligible post did not wake member 1");
+
+        // B18: incomplete_view (read must return ALL 2 visible entries on turn 2, never empty!)
+        let mut b_read = b_ok.clone();
+        let t2 = b_read.grant_member(7, 1).unwrap();
+        assert!(b_read.issue(7, 1, t2, 0));
+        match b_read.call_read(7, 1, 0) {
+            Some(ReadResult::Ok { entries, visible_total, .. }) => {
+                assert_eq!(visible_total, 2);
+                assert_eq!(entries.len(), 2, "incomplete_view: read dropped visible entries");
+            }
+            other => panic!("incomplete_view: unexpected read result {other:?}"),
+        }
+
+        // B7: finish(Fail) must retire without advancing F!
+        let mut b_fail = b_ok.clone();
+        let t2 = b_fail.grant_member(7, 1).unwrap();
+        assert!(b_fail.issue(7, 1, t2, 0));
+        assert_eq!(b_fail.member_state(1).granted_p, 2);
+        assert!(b_fail.finish(7, 1, t2, false));
+        assert_eq!(b_fail.member_state(1).finished_p, 0, "skipped_cut: failed finish advanced F");
+
+        // B9: post after Close must be rejected!
+        assert!(b_fail.finish(7, 0, 1, true));
+        assert!(b_fail.finish(7, 2, 1, true));
+        assert!(b_fail.close(7, CloseReason::Failure));
+        assert!(
+            b_fail.call_post(7, 0, 1, 0, 99, (9, 9), 1).is_none(),
+            "post_after_close: call accepted after Close"
+        );
+        assert_eq!(b_fail.call_read(7, 0, 0), None, "post_after_close");
+
+        // B21: post_reserve (writer at 1 call, 1 post left refuses read WITHOUT burning final call;
+        // pure non-writer uses ALL calls on read/get!)
+        let res_channels = vec![ChannelSpec {
+            from: 0,
+            to_mask: 0b10,
+            wake_mask: 0b10,
+            has_allowlist: false,
+            allow_start: 0,
+            allow_len: 0,
+        }];
+        let res_members = vec![
+            MemberSpec { max_requests: 0, agents_start: 0, agents_len: 0 },
+            MemberSpec { max_requests: 0, agents_start: 0, agents_len: 0 },
+        ];
+        let mut br = BoardCore::new(1, BoardMode::LocalCooperative, res_channels, res_members, vec![], vec![], 1, 2, 64).unwrap();
+        assert!(matches!(br.call_read(1, 0, 0), Some(ReadResult::Ok { .. })));
+        assert_eq!(
+            br.call_read(1, 0, 0),
+            None,
+            "post_reserve: writer read admitted when calls_left <= post_reserve"
+        );
+        assert_eq!(br.member_state(0).calls_used, 1, "post_reserve: refused read debited final call");
+        assert!(matches!(
+            br.call_post(1, 0, 0, 0, 1, (1, 2), 4),
+            Some(PostResult::Fresh { .. })
+        ));
+        assert!(matches!(br.call_read(1, 1, 0), Some(ReadResult::Ok { .. })));
+        assert!(matches!(br.call_get(1, 1, 1), Some(GetResult::Found { .. })));
+    }
+}

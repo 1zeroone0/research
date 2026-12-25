@@ -35,7 +35,7 @@ use std::{
         fd::AsRawFd,
         unix::fs::{FileExt, OpenOptionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -471,9 +471,30 @@ pub fn persist_plan_json(plans_dir: &Path, input: impl Read) -> io::Result<Strin
 // 2. Storage Port & Self-Framing Hash-Chained WAL
 // ============================================================================
 
-/// Minimal durable storage port for `PlanWal`.
+/// Minimal durable storage port for `PlanWal` and `BoardWal`.
 pub trait WalStore {
     fn read_all(&self) -> io::Result<Vec<u8>>;
+    fn read_bounded(&self, max_bytes: u64) -> io::Result<Vec<u8>> {
+        let data = self.read_all()?;
+        if data.len() as u64 > max_bytes {
+            return Err(io_error(format!(
+                "WAL exceeds size ceiling ({} > {max_bytes} bytes)",
+                data.len()
+            )));
+        }
+        Ok(data)
+    }
+    fn byte_len(&self) -> io::Result<u64> {
+        Ok(self.read_all()?.len() as u64)
+    }
+    /// Fills `buf` from `offset` and returns how much there was; less than asked only at the end.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        read_slice_at(&self.read_all()?, offset, buf)
+    }
+    fn sync_only(&mut self) -> io::Result<()> {
+        let len = self.read_all()?.len() as u64;
+        self.truncate_and_sync(len)
+    }
     fn truncate_and_sync(&mut self, len: u64) -> io::Result<()>;
     fn append_and_sync(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn free_bytes(&self) -> io::Result<u64>;
@@ -489,15 +510,18 @@ pub struct FileWalStore {
     poisoned: bool,
 }
 
+impl Drop for FileWalStore {
+    fn drop(&mut self) {
+        // Explicit unlock discipline before closing fd (matches host computer lock).
+        // SAFETY: self.file is a valid open descriptor owned by this store.
+        unsafe {
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 impl FileWalStore {
-    fn open_with_flock(path: &Path, nonblocking: bool) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .append(true)
-            .create(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)?;
+    fn lock_file(file: &File, path: &Path, nonblocking: bool) -> io::Result<()> {
         let flags = if nonblocking {
             libc::LOCK_EX | libc::LOCK_NB
         } else {
@@ -506,7 +530,7 @@ impl FileWalStore {
         loop {
             // SAFETY: flock on a valid descriptor owned exclusively by this File.
             if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
-                break;
+                return Ok(());
             }
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
@@ -520,7 +544,51 @@ impl FileWalStore {
                 _ => return Err(err),
             }
         }
-        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    }
+
+    fn open_with_flock(path: &Path, nonblocking: bool) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(true)
+            .create(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        Self::lock_file(&file, path, nonblocking)?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        fsync_dir(parent)?;
+        let good_offset = file.metadata()?.len();
+        Ok(Self {
+            file,
+            good_offset,
+            poisoned: false,
+        })
+    }
+
+    /// Opens or creates a private (`0600`) WAL file under blocking `flock(LOCK_EX)` and fsyncs
+    /// its parent directory. Used by resumable `init`.
+    pub fn open_or_create_private(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WAL {} is not a regular file", path.display()),
+            ));
+        }
+        Self::lock_file(&file, path, false)?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         fsync_dir(parent)?;
         let good_offset = file.metadata()?.len();
         Ok(Self {
@@ -542,6 +610,77 @@ impl FileWalStore {
     }
 }
 
+/// Copies from `bytes` at `offset`, like a read of a file with that content.
+pub fn read_slice_at(bytes: &[u8], offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let rest = usize::try_from(offset).ok().and_then(|o| bytes.get(o..)).unwrap_or(&[]);
+    let n = rest.len().min(buf.len());
+    buf[..n].copy_from_slice(&rest[..n]);
+    Ok(n)
+}
+
+/// Reads until `buf` is full or the file ends.
+pub fn read_file_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match file.read_at(&mut buf[got..], offset + got as u64) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+/// An existing WAL that is open but not locked. Reading it can save time later under the lock but
+/// decides nothing: a writer may be in the middle of an append.
+pub struct UnlockedWal {
+    file: File,
+    path: PathBuf,
+}
+
+impl UnlockedWal {
+    /// Opens an EXISTING regular WAL file WITHOUT `O_CREAT`. Fails closed (`NotFound` /
+    /// `InvalidData`) if the file is missing or not a regular file.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("WAL {} is not a regular file", path.display()),
+            ));
+        }
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn byte_len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        read_file_at(&self.file, offset, buf)
+    }
+
+    /// Waits for the exclusive `flock` on this same open file.
+    pub fn lock(self) -> io::Result<FileWalStore> {
+        FileWalStore::lock_file(&self.file, &self.path, false)?;
+        let good_offset = self.file.metadata()?.len();
+        Ok(FileWalStore {
+            file: self.file,
+            good_offset,
+            poisoned: false,
+        })
+    }
+}
+
 impl WalStore for FileWalStore {
     fn read_all(&self) -> io::Result<Vec<u8>> {
         let len_u64 = self.file.metadata()?.len();
@@ -558,6 +697,35 @@ impl WalStore for FileWalStore {
             off += n;
         }
         Ok(buf)
+    }
+
+    fn byte_len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        read_file_at(&self.file, offset, buf)
+    }
+
+    fn read_bounded(&self, max_bytes: u64) -> io::Result<Vec<u8>> {
+        let len_u64 = self.file.metadata()?.len();
+        if len_u64 > max_bytes {
+            return Err(io_error(format!(
+                "WAL exceeds size ceiling ({len_u64} > {max_bytes} bytes)"
+            )));
+        }
+        self.read_all()
+    }
+
+    fn sync_only(&mut self) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io_error("WAL store poisoned"));
+        }
+        if let Err(err) = self.file.sync_all() {
+            self.poisoned = true;
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn truncate_and_sync(&mut self, len: u64) -> io::Result<()> {
