@@ -272,10 +272,48 @@ if len(sys.argv) == 1: # the test
             got = re.search(pat, unit.removesuffix(".service"))
             assert got and got[0] == expected, f"work.py regex {pat!r} got {got} on {unit}"
 
+    # Regression 5: work.py reads isolated trace/{agent}/{agent}.jsonl with legacy trace/{agent}.jsonl fallback, and parses Inkling result usage.
+    def test_work_py_trace_fallback_and_inkling_tokens():
+        spec = importlib.util.spec_from_file_location("mac_work", f"{root}/system/hosts/mac/work.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # Inkling conversations/{agent}/{n}.jsonl result event yields real token counts in work.py.
+        ink_jsonl = "\n".join([
+            json.dumps({"type": "assistant", "turn": 1, "text": "step", "usage": {"input_tokens": 120, "output_tokens": 35, "prompt_tokens": 120, "completion_tokens": 35}}),
+            json.dumps({"type": "result", "turns": 2, "finished": True, "text": "done", "usage": {"input_tokens": 330, "output_tokens": 80, "prompt_tokens": 330, "completion_tokens": 80}}),
+        ])
+        assert mod.tokens(ink_jsonl) == {"in": 330, "cached": 0, "out": 80}, mod.tokens(ink_jsonl)
+
+        # Trace path lookup supports both new isolated trace/main/main.jsonl and legacy trace/main.jsonl.
+        orig_kept = mod.kept
+        try:
+            def mock_kept_from(files):
+                def _kept(run, *patterns):
+                    return {
+                        name[2:]: body
+                        for name, body in files.items()
+                        if any(re.fullmatch(pat, name) for pat in patterns)
+                    }
+                return _kept
+
+            new_payload = 'FIXED {"results":"new","seconds":{"a":1.5}}'
+            old_payload = 'FIXED {"results":"old","seconds":{"a":2.5}}'
+            mod.kept = mock_kept_from({"./trace/main/main.jsonl": new_payload})
+            assert mod.fixed_work_entry("r0001") == {"results": "new", "seconds": {"a": 1.5}}
+            mod.kept = mock_kept_from({"./trace/main.jsonl": old_payload})
+            assert mod.fixed_work_entry("r0002") == {"results": "old", "seconds": {"a": 2.5}}
+            mod.kept = mock_kept_from({"./trace/main/main.jsonl": new_payload, "./trace/main.jsonl": old_payload})
+            assert mod.fixed_work_entry("r0003") == {"results": "new", "seconds": {"a": 1.5}}
+            mod.kept = mock_kept_from({})
+            assert mod.fixed_work_entry("r0004") is None
+        finally:
+            mod.kept = orig_kept
+
     check("facts.py handles minutes=None without crashing", test_facts_minutes_none)
     check("turn driver parser handles optional prefix, malformed JSON, and missing chat_template", test_turn_driver_parser_and_template)
     check("lab-collect never reports status=done on non-zero turn exit or malformed_tool_call", test_lab_collect_turn_failures)
     check("work.py parses run numbers past r9999 (r10000, r16384)", test_work_py_run_number_regex)
+    check("work.py supports isolated trace/{agent}/{agent}.jsonl with legacy fallback and Inkling tokens", test_work_py_trace_fallback_and_inkling_tokens)
 
     print(f"{total} checks, {wrong} wrong"); sys.exit(wrong > 0)
 

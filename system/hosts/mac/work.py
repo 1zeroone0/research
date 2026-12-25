@@ -74,6 +74,13 @@ def rows(since):
             run = f"r{e['caller']:04}"; w = e["what"] if isinstance(e["what"], dict) else {}; name, group, what, _ = where.get(status.get(run, {}).get("id"), ("?", "?", "?", {}))
             made.append({"kind": "inkling", "machine": "mac", "run": run, "experiment": name, "group": group, "what": what, "script": " ".join(began["what"]["args"]), "ended": e["time"], "seconds": e["time"] - began["time"], "exit": w.get("exit"), **(w.get("cost") or {}), "returned_kb": (w.get("bytes") or 0) >> 10})
     return made
+def fixed_work_entry(run): # isolated trace/{agent}/{agent}.jsonl first, then legacy trace/{agent}.jsonl, then conversation
+    found = kept(run, r"\./trace/main/main\.jsonl", r"\./trace/main\.jsonl", r"\./conversations/main/1\.jsonl")
+    for key in ("trace/main/main.jsonl", "trace/main.jsonl", "conversations/main/1.jsonl"):
+        if key not in found: continue
+        m = re.search(r"FIXED (\{.*?\}\s*,.*?\})", found[key].replace('\\"', '"'))
+        if m: return json.loads(m[1])
+    return None
 def report(since):
     made = rows(since); s = [r for r in lines("data/work/machines.jsonl") if r["time"] >= since]; pick = lambda **k: [r for r in made if all(r.get(a) == b for a, b in k.items())]; tot = lambda rs, k: sum(r.get(k) or 0 for r in rs)
     if len(s) > 1:
@@ -88,9 +95,8 @@ def report(since):
         if j: print(f"  inkling     {tot(j, 'seconds') / 60:.0f} min, of which gpu {tot(j, 'gpu_seconds') / 60:.0f} min; {tot(j, 'instructions') / 1e12:.1f}T instructions, {tot(j, 'cpu_seconds'):.0f} processor seconds, most memory {max((r.get('memory_mb') or 0) for r in j) / 1024:.1f} GB; {sum(r['exit'] != 0 for r in j)} failed")
     fixed = {}
     for r in pick(experiment="machines", kind="computer"):
-        for t in kept(r["run"], r"\./trace/main\.jsonl", r"\./conversations/main/1\.jsonl").values():
-            m = re.search(r"FIXED (\{.*?\}\s*,.*?\})", t.replace('\\"', '"'))
-            if m: fixed.setdefault(r["group"], {})[r["run"]] = json.loads(m[1])
+        entry = fixed_work_entry(r["run"])
+        if entry is not None: fixed.setdefault(r["group"], {})[r["run"]] = entry
     if fixed:
         print("\nthe fixed work, seconds (median); same results:", len({v["results"] for g in fixed.values() for v in g.values()}) == 1)
         for g, v in sorted(fixed.items()): print(f"  {g:10}", "  ".join(f"{k} {statistics.median(x['seconds'][k] for x in v.values()):.1f}" for k in next(iter(v.values()))["seconds"]))
