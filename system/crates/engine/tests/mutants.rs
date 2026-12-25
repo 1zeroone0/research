@@ -649,6 +649,119 @@ const RECOVERY_MUTANTS: &[Mutant] = &[
     },
 ];
 
+const JOURNAL: &str = "crates/primitives/src/journal.rs";
+
+/// The write-ahead log of the collector's jobs and of a guest's requests.
+const JOURNAL_MUTANTS: &[Mutant] = &[
+    Mutant {
+        id: "J1",
+        desc: "a permit from another journal is accepted",
+        file: JOURNAL,
+        test_filter: "journal::tests::cross_journal_permit",
+        expected_reason: "a permit from another journal settled a request of this one",
+        real: r#"    pub fn record_reply(&mut self, permit: JournalPermit, payload: Value) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io_error("journal is poisoned after a persistence failure"));
+        }
+        if permit.journal_id != self.journal_id || !self.table.permit_is_open(&permit.inner) {"#,
+        wrong: r#"    pub fn record_reply(&mut self, permit: JournalPermit, payload: Value) -> io::Result<()> {
+        if self.poisoned {
+            return Err(io_error("journal is poisoned after a persistence failure"));
+        }
+        if !self.table.permit_is_open(&permit.inner) {"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "J2",
+        desc: "a key used again for another input gets the first one's outcome",
+        file: JOURNAL,
+        test_filter: "journal::tests::permit_binding",
+        expected_reason: "mismatched input hash on Replied must fail",
+        real: "            if !self.table.input_matches(caller, key, h) {",
+        wrong: "            if self.table.get(i).caller != caller {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "J3",
+        desc: "a request is in the table before it is on the disk",
+        file: JOURNAL,
+        test_filter: "journal::tests::wal_before_table",
+        expected_reason: "a request that never reached the disk counts as made",
+        real: r#"        self.write_record(json!({
+            "event": "invoke",
+            "time": unix_timestamp_secs_f64(),
+            "caller": caller,
+            "key": key,
+            "input": encode_hex(input_hash),
+            "what": payload,
+        }))?;
+        match self.table.invoke(caller, key, h) {"#,
+        wrong: r#"        let admission = self.table.invoke(caller, key, h);
+        self.write_record(json!({
+            "event": "invoke",
+            "time": unix_timestamp_secs_f64(),
+            "caller": caller,
+            "key": key,
+            "input": encode_hex(input_hash),
+            "what": payload,
+        }))?;
+        match admission {"#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "J4",
+        desc: "a torn last record is left in the journal, and the next one is written after it",
+        file: JOURNAL,
+        test_filter: "journal::tests::wal_before_table",
+        expected_reason: "a torn record was left in front of the next one",
+        real: "        store.set_len(good)?;\n",
+        wrong: "",
+        ..PLAIN
+    },
+    Mutant {
+        id: "J5",
+        desc: "a record is reported as written before it is synced",
+        file: JOURNAL,
+        test_filter: "journal::tests::a_power_cut",
+        expected_reason: "a power cut forgot a request that had started",
+        real: "        if let Err(sync_err) = self.store.sync_all() {",
+        wrong: "        if let Err(sync_err) = self.store.seek_end() {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "J6",
+        desc: "the journal goes on after a failed fsync",
+        file: JOURNAL,
+        test_filter: "journal::tests::wal_before_table",
+        expected_reason: "the journal went on after a failed fsync",
+        real: "            self.poisoned = true;\n            return Err(sync_err);",
+        wrong: "            return Err(sync_err);",
+        ..PLAIN
+    },
+    Mutant {
+        id: "J7",
+        desc: "an unknown outcome is read back as a reply",
+        file: JOURNAL,
+        test_filter: "journal::tests::a_power_cut",
+        expected_reason: "an unknown outcome was read back as something else",
+        real: "                        table.mark_unknown(permit),",
+        wrong: "                        table.mark_replied(permit),",
+        ..PLAIN
+    },
+    Mutant {
+        id: "J8",
+        desc: "rules::RequestTable::find gives a computer the request of another",
+        file: "crates/rules/src/lib.rs",
+        test_filter: "journal::tests::a_key_belongs",
+        expected_reason: "a computer's request was taken for another's",
+        real: "            if self.records[i].caller == caller && self.records[i].key == key {\n                return Some(i);",
+        wrong: "            if self.records[i].key == key {\n                return Some(i);",
+        verus_target: true,
+        expected_verus_obligations: &["postcondition not satisfied"],
+        ..PLAIN
+    },
+];
+
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -1430,6 +1543,7 @@ fn all_mutants_killed() {
     let every = [
         CORE_AND_ENGINE_MUTANTS,
         RECOVERY_MUTANTS,
+        JOURNAL_MUTANTS,
         RUNNER_MUTANTS,
     ]
     .concat();

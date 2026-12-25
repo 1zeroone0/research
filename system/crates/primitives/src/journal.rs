@@ -445,6 +445,8 @@ mod tests {
     #[derive(Default)]
     struct SimDisk {
         bytes: Vec<u8>,
+        /// What a power cut would leave of `bytes`.
+        synced: Vec<u8>,
         cursor: usize,
         write_faults: VecDeque<Fault>,
         set_len_faults: VecDeque<Fault>,
@@ -474,6 +476,10 @@ mod tests {
         }
         fn bytes(&self) -> Vec<u8> {
             self.disk.borrow().bytes.clone()
+        }
+        fn after_power_cut(&self) -> Self {
+            let bytes = self.disk.borrow().synced.clone();
+            Self { disk: Rc::new(RefCell::new(SimDisk { bytes, ..SimDisk::default() })) }
         }
         fn write_calls(&self) -> usize {
             self.disk.borrow().write_calls
@@ -519,6 +525,7 @@ mod tests {
             if let Some(Fault::SyncFail(kind)) = d.sync_faults.pop_front() {
                 return Err(io::Error::new(kind, "injected sync_all error"));
             }
+            d.synced = d.bytes.clone();
             Ok(())
         }
 
@@ -677,7 +684,7 @@ mod tests {
         let err = j.admit(1, 1, &h1, json!({})).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::StorageFull);
         assert!(!j.is_poisoned());
-        assert!(j.status(1, 1).is_none());
+        assert!(j.status(1, 1).is_none(), "a request that never reached the disk counts as made");
 
         let JournalAdmission::Fresh(p1) = j.admit(1, 1, &h1, json!({})).unwrap() else {
             panic!();
@@ -715,9 +722,10 @@ mod tests {
         // sync_all error after write -> poisons; reopen sees committed record as Unknown.
         store.push_sync_fault(Fault::SyncFail(io::ErrorKind::Other));
         assert!(j.admit(1, 2, &h2, json!({})).is_err());
-        assert!(j.is_poisoned());
+        assert!(j.is_poisoned(), "the journal went on after a failed fsync");
 
-        let mut j = Journal::open_with_store(store).unwrap();
+        let mut j = Journal::open_with_store(store)
+            .expect("a torn record was left in front of the next one");
         assert!(matches!(
             j.admit(1, 2, &h2, json!({})).unwrap(),
             JournalAdmission::Unknown
@@ -745,7 +753,9 @@ mod tests {
 
         // Passing j2's permit to j1.record_reply MUST fail closed with zero WAL writes!
         let writes1 = store1.write_calls();
-        let err = j1.record_reply(p2, json!("cross-journal")).unwrap_err();
+        let err = j1
+            .record_reply(p2, json!("cross-journal"))
+            .expect_err("a permit from another journal settled a request of this one");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(store1.write_calls(), writes1);
         assert_eq!(j1.status(1, 1), Some(RequestStatus::Invoked));
@@ -759,7 +769,9 @@ mod tests {
             panic!();
         };
         let writes1_b = store1.write_calls();
-        let err = j1.record_unknown(p2_b, "cross-journal").unwrap_err();
+        let err = j1
+            .record_unknown(p2_b, "cross-journal")
+            .expect_err("a permit from another journal settled a request of this one");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(store1.write_calls(), writes1_b);
         assert_eq!(j1.status(1, 2), Some(RequestStatus::Invoked));
@@ -769,6 +781,48 @@ mod tests {
         j1.record_unknown(p1_b, "legit-unknown").unwrap();
         assert_eq!(j1.status(1, 1), Some(RequestStatus::Replied));
         assert_eq!(j1.status(1, 2), Some(RequestStatus::Unknown));
+    }
+
+    /// Every step the journal reports as done must be on the disk by then, as what it was.
+    #[test]
+    fn a_power_cut_loses_nothing_the_journal_reported() {
+        let store = SimJournalStore::new();
+        let mut j = Journal::open_with_store(store.clone()).unwrap();
+        let kept = |key| Journal::open_with_store(store.after_power_cut()).unwrap().status(1, key);
+        let start = |j: &mut Journal<_>, key| match j.admit(1, key, &[0; 32], json!({})).unwrap() {
+            JournalAdmission::Fresh(permit) => permit,
+            _ => panic!("request {key} is not new"),
+        };
+
+        let first = start(&mut j, 1);
+        assert_eq!(
+            kept(1),
+            Some(RequestStatus::Unknown),
+            "a power cut forgot a request that had started"
+        );
+        j.record_reply(first, json!("ok")).unwrap();
+        assert_eq!(kept(1), Some(RequestStatus::Replied), "a power cut forgot a reply");
+        let second = start(&mut j, 2);
+        j.record_unknown(second, "gone").unwrap();
+        assert_eq!(
+            kept(2),
+            Some(RequestStatus::Unknown),
+            "an unknown outcome was read back as something else"
+        );
+    }
+
+    /// Two computers can ask for the same job, and then the key is the same too.
+    #[test]
+    fn a_key_belongs_to_the_computer_that_used_it() {
+        let mut j = Journal::open_with_store(SimJournalStore::new()).unwrap();
+        let JournalAdmission::Fresh(first) = j.admit(1, 7, &[0; 32], json!({})).unwrap() else {
+            panic!();
+        };
+        j.record_reply(first, json!("ok")).unwrap();
+        assert!(
+            matches!(j.admit(2, 7, &[0; 32], json!({})), Ok(JournalAdmission::Fresh(_))),
+            "a computer's request was taken for another's"
+        );
     }
 
     #[test]
