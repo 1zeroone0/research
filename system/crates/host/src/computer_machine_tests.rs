@@ -84,6 +84,16 @@ fn a_computer_that_systemd_is_yet_to_start_has_its_memory() {
 }
 
 #[test]
+fn a_scratch_disk_that_was_cut_off_gets_its_size() {
+    let m = Machine::new(module_path!());
+    does(&m, "create 1", "r0001");
+    m.write("srv/lab/runs/r0001/scratch.img", "");
+    does(&m, "start r0001", "on");
+    let size = fs::metadata(m.path("srv/lab/runs/r0001/scratch.img")).unwrap().len();
+    assert_eq!(size, 1 << 30, "a computer was started with a scratch disk of another size");
+}
+
+#[test]
 fn a_computer_never_starts_without_its_limits() {
     let m = Machine::new(module_path!());
     does(&m, "create 1", "r0001");

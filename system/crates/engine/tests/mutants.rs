@@ -1228,6 +1228,18 @@ const HOST_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "M53",
+        desc: "a scratch disk that was cut off keeps its size",
+        file: COMPUTER,
+        test_filter: "computer::machine_tests::a_scratch_disk",
+        expected_reason: "with a scratch disk of another size",
+        real: r#"    create.open(&scratch)?.set_len(disk_size_bytes(d))?;"#,
+        wrong: r#"    if !scratch.exists() {
+        create.open(&scratch)?.set_len(disk_size_bytes(d))?;
+    }"#,
+        ..PLAIN
+    },
+    Mutant {
         id: "M54",
         desc: "a job is taken that may not read back under its name",
         file: DAEMONS,

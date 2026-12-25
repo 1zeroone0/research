@@ -1219,9 +1219,10 @@ fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Sta
     write_file_atomic(&jobs.join("limit"), d["inkling"].to_string().as_bytes())?;
     give(&jobs, "agents", "agents", 0o770)?;
     let scratch = run_dir.join("scratch.img");
-    if !scratch.exists() {
-        File::create(&scratch)?.set_len(disk_size_bytes(d))?;
-    }
+    // Each time, for the last start may have been cut off between the two.
+    let mut create = OpenOptions::new();
+    create.write(true).create(true).truncate(false).custom_flags(libc::O_NOFOLLOW);
+    create.open(&scratch)?.set_len(disk_size_bytes(d))?;
     give(&scratch, "computers", "computers", 0o600)?;
     let lines = Path::new(LAB_RUNTIME_ROOT).join(run_name);
     fs::create_dir(&lines)?;
