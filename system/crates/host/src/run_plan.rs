@@ -485,7 +485,13 @@ impl HostAdapter for SystemdHost {
                 snap.live_units.push(LiveUnit { node, attempt, worker_epoch, run_name });
                 continue;
             }
-            let sealed = seal(&self.state_root, &c.run)?;
+            let sealed = match seal(&self.state_root, &c.run) {
+                Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                    snap.taken.insert((node, attempt));
+                    continue;
+                }
+                sealed => sealed?,
+            };
             let reason = if sealed.is_none() { "evidence_changed" } else { "agent_failed_or_unknown" };
             if let (true, Some(artifact_hash)) = (c.is_complete(), sealed) {
                 snap.completed_artifacts.insert(
@@ -542,14 +548,21 @@ impl HostAdapter for SystemdHost {
     }
 }
 
-/// The hash of a computer's evidence, or `None` if it isn't what it was when it was sealed.
+/// The hash of a computer's evidence, or `None` if it isn't what it was when it was sealed. If someone
+/// has turned the computer on again, that is an error of kind `ResourceBusy`.
 fn seal(state_root: &Path, run_name: &str) -> io::Result<Option<String>> {
     let run_dir = state_root.join("runs").join(run_name);
+    let _one_at_a_time = computer::acquire_run_lock(run_name)?;
+    if lab::has_runtime_dir(run_name) {
+        let why = format!("{run_name} is on again, so its files may change");
+        return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
+    }
     if !run_dir.join(evidence::SEAL).exists() {
         evidence::preserve_job_requests(&state_root.join("jobs").join(run_name), &run_dir)?;
     }
     match evidence::seal(&run_dir) {
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+        // `EIO` is what Btrfs says of a file that no longer has its checksum. Trying again won't help.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData || e.raw_os_error() == Some(libc::EIO) => {
             eprintln!("{run_name} evidence: {e}");
             Ok(None)
         }
@@ -847,7 +860,10 @@ impl PlanRun {
             &self.engine.plan().specs[at.node],
             &self.cost_model,
         );
-        let sealed = seal(&self.state_root, run_name)?;
+        let sealed = match seal(&self.state_root, run_name) {
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Ok(false),
+            sealed => sealed?,
+        };
         let reason = if sealed.is_none() { "evidence_changed" } else { "agent_failed_or_unknown" };
         if let (true, Some(artifact_hash)) = (c.is_complete(), sealed) {
             for pool in agent_pools_for(&c.definition) {

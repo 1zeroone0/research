@@ -130,9 +130,10 @@ pub fn acquire_lab_lock() -> io::Result<File> {
     lock_file(&state_path(".lock"), 0)?.ok_or_else(|| io_error("a blocking lock was refused"))
 }
 
-/// Lets one stop of a computer happen at a time. A second one, which may be late, then sees what the
-/// first left, and doesn't hit a computer that someone turned on in between.
-pub fn acquire_stop_lock(run_name: &str) -> io::Result<File> {
+/// Lets one process at a time stop a computer, seal its evidence or turn it on. A second stop, which may
+/// be late, then sees what the first left, and doesn't hit a computer that someone turned on in between.
+/// Take it after the lab lock, if both are needed.
+pub fn acquire_run_lock(run_name: &str) -> io::Result<File> {
     let run_dir = File::open(state_path("runs").join(run_name))?;
     lock(run_dir, 0)?.ok_or_else(|| io_error("a blocking lock was refused"))
 }
@@ -1196,11 +1197,16 @@ fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Sta
             ));
         }
     }
-    PlanOwner::replace(&run_dir, by)?; // before it counts as on
+    // Doesn't wait for it: whoever seals a lot of evidence would hold up every launch meanwhile.
+    let _not_while_sealing = lock(File::open(&run_dir)?, libc::LOCK_NB)?.ok_or_else(|| {
+        let why = format!("{run_name} is being stopped or its evidence sealed. Try again");
+        io::Error::new(io::ErrorKind::ResourceBusy, why)
+    })?;
     match fs::remove_file(run_dir.join(evidence::SEAL)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {} // its files may change from now on
+        _ => {} // its files may change from now on. The next line makes this durable
     }
+    PlanOwner::replace(&run_dir, by)?; // before it counts as on
     let jobs = state_path("jobs").join(run_name);
     fs::create_dir_all(&jobs)?;
     write_file_atomic(&jobs.join("limit"), d["inkling"].to_string().as_bytes())?;

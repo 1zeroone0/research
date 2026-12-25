@@ -854,7 +854,7 @@ pub fn has_runtime_dir(run: &str) -> bool {
 /// someone else may have turned it on since the plan looked.
 pub fn stop_run(run: &str, only_for: Option<&str>) -> io::Result<()> {
     require_run_exists(run)?;
-    let _one_at_a_time = computer::acquire_stop_lock(run)?;
+    let _one_at_a_time = computer::acquire_run_lock(run)?;
     if !has_runtime_dir(run) {
         return Ok(());
     }

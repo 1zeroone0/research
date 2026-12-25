@@ -1162,6 +1162,38 @@ const HOST_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "M48",
+        desc: "evidence is sealed without the lock",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::evidence_is_sealed_by_one",
+        expected_reason: "two sealed at once",
+        real: r#"    let _one_at_a_time = computer::acquire_run_lock(run_name)?;"#,
+        wrong: r#""#,
+        ..PLAIN
+    },
+    Mutant {
+        id: "M49",
+        desc: "a computer is turned on while its evidence is sealed",
+        file: COMPUTER,
+        test_filter: "run_plan::machine_tests::evidence_is_sealed_by_one",
+        expected_reason: "a computer was turned on while it was being sealed",
+        real: "    let _not_while_sealing = lock(File::open(&run_dir)?, libc::LOCK_NB)?.ok_or_else(|| {",
+        wrong: "    let _not_while_sealing = Some(()).ok_or_else(|| {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "M50",
+        desc: "evidence is sealed while its computer is on",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::evidence_is_sealed_by_one",
+        expected_reason: "evidence was sealed while on",
+        real: r#"    if lab::has_runtime_dir(run_name) {
+        let why"#,
+        wrong: r#"    if false {
+        let why"#,
+        ..PLAIN
+    },
+    Mutant {
         id: "M51",
         desc: "a child fails because someone looks at its parent",
         file: COMPUTER,

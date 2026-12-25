@@ -6,6 +6,7 @@ use crate::{
     test_machine::{be_a_child, definition, Machine},
 };
 use lab_primitives::schema::computer_id;
+use std::os::fd::AsRawFd;
 
 const PLAN: &str = "aaaaaaaaaaaaaaaa";
 const OTHER_PLAN: &str = "bbbbbbbbbbbbbbbb";
@@ -334,6 +335,33 @@ fn a_child_waits_for_a_parent_that_someone_has_on() {
     m.write("rules", IS_GIVEN_BACK);
     finishes_in_time(&m, PLAN, 2);
     is_at_rest(&m);
+}
+
+/// Otherwise the seal would name files that change, or that another process is still writing.
+#[test]
+fn evidence_is_sealed_by_one_at_a_time_and_only_of_a_computer_that_is_off() {
+    let m = machine();
+    does(&m, &format!("run {PLAN}"));
+    let seal = m.path("srv/lab/runs/r0001/evidence.sha256");
+    fs::remove_file(&seal).unwrap();
+
+    let run_dir = File::open(m.path("srv/lab/runs/r0001")).unwrap();
+    // SAFETY: a valid descriptor. The lock ends with `LOCK_UN` below.
+    assert_eq!(unsafe { libc::flock(run_dir.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let start = m.lab_host("lab start r0001");
+    let is_on = m.path("run/lab/r0001").exists();
+    assert!(!start.ok && !is_on, "a computer was turned on while it was being sealed: {}", start.text);
+    let mut other = m.spawn_lab_host("seal r0001");
+    thread::sleep(Duration::from_millis(700));
+    let waited = other.try_wait().unwrap().is_none() && !seal.exists();
+    unsafe { libc::flock(run_dir.as_raw_fd(), libc::LOCK_UN) };
+    let said = String::from_utf8_lossy(&other.wait_with_output().unwrap().stdout).into_owned();
+    assert!(waited && said.contains("said: sealed true"), "two sealed at once: {said}");
+
+    fs::remove_file(&seal).unwrap();
+    does(&m, "lab start r0001");
+    let said = m.lab_host("seal r0001").text;
+    assert!(said.contains("said: it is on") && !seal.exists(), "evidence was sealed while on: {said}");
 }
 
 #[test]

@@ -15,6 +15,7 @@ use lab_primitives::{
     validate::is_valid_hex16,
 };
 use std::{
+    collections::BTreeSet,
     fmt::Write as _,
     fs, io,
     path::{Path, PathBuf},
@@ -104,9 +105,22 @@ pub fn preserve_job_requests(jobs_dir: &Path, run_dir: &Path) -> io::Result<()> 
 /// Lists the evidence of a computer that is off, and returns the hash of that list.
 pub fn seal(run_dir: &Path) -> io::Result<String> {
     if !is_as_sealed(run_dir)? {
-        write_file_atomic(&run_dir.join(SEAL), list(run_dir)?.as_bytes())?;
+        let list = list(run_dir)?;
+        make_durable(run_dir, &list)?;
+        write_file_atomic(&run_dir.join(SEAL), list.as_bytes())?;
     }
     Ok(encode_hex(&sha256_reader(fs::File::open(run_dir.join(SEAL))?)?))
+}
+
+/// Makes sure that a power cut can't take back what the seal is about to say. Most of these files were
+/// written by programs that don't sync them.
+fn make_durable(run_dir: &Path, list: &str) -> io::Result<()> {
+    let mut dirs = BTreeSet::new();
+    for path in list.lines().filter_map(|l| l.split_once("  ")).map(|(_, name)| run_dir.join(name)) {
+        open_regular_nofollow(&path)?.sync_all()?;
+        dirs.extend(path.ancestors().skip(1).take_while(|d| d.starts_with(run_dir)).map(Path::to_owned));
+    }
+    dirs.iter().try_for_each(|dir| fsync_dir(dir))
 }
 
 /// Whether there is a seal. Its files not being what it says is an error.
