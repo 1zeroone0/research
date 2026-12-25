@@ -4040,7 +4040,7 @@ fn bind_run_storage_full() {
         0,
     )
     .unwrap();
-    let mut oracle = SimOracle::new(Scenario::EnospcFloor, 0xB1AD_0001, plan, cfg, 100, true);
+    let mut oracle = SimOracle::new(Scenario::EnospcFloor, 0xB1AD_0001, plan.clone(), cfg.clone(), 100, true);
     oracle.note_event(0, 0, "bind_run_storage_full init".into());
     oracle.check_safety(&engine, false);
 
@@ -4053,6 +4053,19 @@ fn bind_run_storage_full() {
         engine.unbound_runs().get(&(0, 1)).map(String::as_str),
         Some("r0001")
     );
+
+    // A coordinator that starts after dying here must put the name in the WAL too when it adopts the run.
+    let after_crash = Engine::open(
+        plan,
+        SimWalStore::from_bytes(engine.wal().store().bytes.clone(), 50_000),
+        engine.host().clone(),
+        VecMetricsSink::default(),
+        cfg,
+        50,
+    )
+    .unwrap();
+    assert_eq!(after_crash.active_meta()[&0].run_name.as_deref(), Some("r0001"));
+    oracle.check_safety(&after_crash, false);
 
     engine.tick(110).unwrap();
     oracle.check_safety(&engine, false);

@@ -61,9 +61,9 @@ const REFERENCE_MODEL: &str = "crates/engine/src/runner.rs";
 /// - `M9`, `M14`: a new epoch of the Mac worker. Nothing calls `on_worker_reconnect`.
 /// - `M17`: giving up an attempt that is silent or has an old epoch. The one is off, the other as above.
 /// - `M1`: a reply for an attempt that has ended. Only active attempts are settled.
-/// - `M10b`, `M12`, `M13`: going on after a failed WAL append. `lab-host` exits, and what was in
+/// - `M10b`, `M12`, `M13`, `W4`: going on after a failed WAL append. `lab-host` exits, and what was in
 ///   memory is lost.
-const UNUSED_BY_HOST: &[&str] = &["M1", "M9", "M10b", "M12", "M13", "M14", "M17"];
+const UNUSED_BY_HOST: &[&str] = &["M1", "M9", "M10b", "M12", "M13", "M14", "M17", "W4"];
 
 /// The parts of the report.
 const PARTS: [&str; 3] = [
@@ -533,6 +533,119 @@ const CORE_AND_ENGINE_MUTANTS: &[Mutant] = &[
         match_mode: MatchMode::PanicLine,
         verus_target: false,
         expected_verus_obligations: &[],
+    },
+];
+
+/// What most mutants share: they are caught by a panic, and Verus has no part in it.
+const PLAIN: Mutant = Mutant {
+    id: "",
+    desc: "",
+    file: "",
+    test_filter: "",
+    expected_reason: "",
+    real: "",
+    wrong: "",
+    match_mode: MatchMode::PanicLine,
+    verus_target: false,
+    expected_verus_obligations: &[],
+};
+
+const ENGINE: &str = "crates/engine/src/engine.rs";
+
+/// Recovery, ownership and several computers at once. `lockstep::` compares with the reference model.
+const RECOVERY_MUTANTS: &[Mutant] = &[
+    Mutant {
+        id: "E2",
+        desc: "recovery gives up a computer that was started but not yet in the WAL",
+        file: ENGINE,
+        test_filter: "lockstep::",
+        expected_reason: "the engine stopped",
+        real: "                !self.plan.uses_mac_worker[node]\n                    || (u.worker_epoch == current_mac_epoch && meta_epoch_ok)\n",
+        wrong: "                self.active_meta.get(&node).is_some_and(|m| m.run_name.as_ref() == Some(&u.run_name))\n                    && (u.worker_epoch == current_mac_epoch && meta_epoch_ok)\n",
+        ..PLAIN
+    },
+    Mutant {
+        id: "E3",
+        desc: "recovery adopts a computer without writing its name to the WAL",
+        file: ENGINE,
+        test_filter: "sim::bind_run_storage_full",
+        expected_reason: "Core diverged from WAL",
+        real: "                if !already_bound {\n",
+        wrong: "                if false && !already_bound {\n",
+        match_mode: MatchMode::ReasonLine,
+        ..PLAIN
+    },
+    Mutant {
+        id: "E5",
+        desc: "waiting for room uses up the retries",
+        file: ENGINE,
+        test_filter: "lockstep::",
+        expected_reason: "the model started",
+        real: "if retryable && (!uses_retry || self.retry_counts[node] < self.config.max_retries) {",
+        wrong: "if retryable && self.retry_counts[node] < self.config.max_retries {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "E6",
+        desc: "replay counts waiting for room as a retry",
+        file: ENGINE,
+        test_filter: "sim::would_block",
+        expected_reason: "Core diverged from WAL",
+        real: "                        if uses_retry(&reason) {\n                            retry_counts[node] = retry_counts[node].saturating_add(1);\n                        }",
+        wrong: "                        retry_counts[node] = retry_counts[node].saturating_add(1);",
+        match_mode: MatchMode::ReasonLine,
+        ..PLAIN
+    },
+    Mutant {
+        id: "E7",
+        desc: "gives up on a computer because the one it inherits from hasn't ended yet",
+        file: ENGINE,
+        test_filter: "lockstep::",
+        expected_reason: "the model started",
+        real: "                        if matches!(self.core.state(p), NodeState::Failed { .. }) {",
+        wrong: "                        if !matches!(self.core.state(p), NodeState::Active { .. } | NodeState::Published { .. }) {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "W1",
+        desc: "two coordinators can hold one plan's WAL",
+        file: ENGINE,
+        test_filter: "tests::file_wal_store_flock",
+        expected_reason: "flock must reject second writer",
+        real: "libc::LOCK_EX | libc::LOCK_NB\n",
+        wrong: "libc::LOCK_SH | libc::LOCK_NB\n",
+        ..PLAIN
+    },
+    Mutant {
+        id: "W2",
+        desc: "a torn last record is left in the WAL, and the next one is written after it",
+        file: ENGINE,
+        test_filter: "sim::wal_torn_cut_every_byte",
+        expected_reason: "torn tail must be cleanly truncated",
+        real: "                if out.truncated_bytes > 0 {\n                    store.truncate_and_sync(out.good_offset)?;\n                }\n",
+        wrong: "",
+        ..PLAIN
+    },
+    Mutant {
+        id: "W3",
+        desc: "replay doesn't check the hash chain",
+        file: ENGINE,
+        test_filter: "sim::wal_torn_cut_every_byte",
+        expected_reason: "tampered WAL line must fail verification",
+        real: "        if hash_bytes != computed {",
+        wrong: "        if hash_bytes.len() != computed.len() {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "W4",
+        desc: "the WAL moves to the next sequence number though the disk was full",
+        file: ENGINE,
+        test_filter: "sim::would_block",
+        expected_reason: "Core diverged from WAL",
+        real: "        if let Err(err) = self.store.append_and_sync(line.as_bytes()) {\n            if self.store.is_poisoned() || err.kind() != io::ErrorKind::StorageFull {\n                self.poisoned = true;\n            }\n            return Err(err);\n        }\n        self.next_seq += 1;\n        self.last_hash = hash;\n        Ok(())",
+        wrong: "        self.next_seq += 1;\n        self.last_hash = hash;\n        if let Err(err) = self.store.append_and_sync(line.as_bytes()) {\n            if self.store.is_poisoned() || err.kind() != io::ErrorKind::StorageFull {\n                self.poisoned = true;\n            }\n            return Err(err);\n        }\n        Ok(())",
+        match_mode: MatchMode::ReasonLine,
+        ..PLAIN
     },
 ];
 
@@ -1316,6 +1429,7 @@ fn all_mutants_killed() {
     let chosen = |m: &&Mutant| only.is_empty() || only.split(',').any(|id| id == m.id);
     let every = [
         CORE_AND_ENGINE_MUTANTS,
+        RECOVERY_MUTANTS,
         RUNNER_MUTANTS,
     ]
     .concat();
