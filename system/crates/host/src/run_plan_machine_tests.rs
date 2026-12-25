@@ -337,6 +337,19 @@ fn a_child_waits_for_a_parent_that_someone_has_on() {
     is_at_rest(&m);
 }
 
+/// systemd doesn't start such a plan again.
+#[test]
+fn a_plan_that_no_longer_fits_leaves_nothing_on() {
+    let m = machine();
+    m.write("rules", r#"after() { case "$line" in *"start share@"*) die;; esac; }"#);
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    m.write("rules", "");
+    m.write("room_mb", "1000");
+    let said = m.lab_host(&format!("run {PLAN}"));
+    assert!(!said.ok && said.text.contains("exceeding lab.slice"), "{}", said.text);
+    is_at_rest(&m);
+}
+
 /// Otherwise the seal would name files that change, or that another process is still writing.
 #[test]
 fn evidence_is_sealed_by_one_at_a_time_and_only_of_a_computer_that_is_off() {

@@ -675,13 +675,14 @@ impl PlanRun {
                 known_attempts.insert(node, (meta.attempt, meta.worker_epoch));
             }
         }
-        validate_plan_schedulable(
-            &plan,
-            lab_slice_max_mb,
-            agents_slice_max_mb,
-            capacity,
-            budget_cap,
-        )?;
+        let (lab_mb, agents_mb) = (lab_slice_max_mb, agents_slice_max_mb);
+        if let Err(e) = validate_plan_schedulable(&plan, lab_mb, agents_mb, capacity, budget_cap) {
+            // systemd doesn't start this plan again, so nothing else would turn these off.
+            for on in computers_on(Path::new(LAB_RUNTIME_ROOT), state_root, &plan_id)? {
+                lab::stop_run(&on.run_name, Some(&plan_id))?;
+            }
+            return Err(e);
+        }
 
         let (disk_floor_bytes, disk_resume_bytes) = disk_thresholds_for(&plans_dir);
         let cfg = EngineConfig {

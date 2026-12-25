@@ -1204,6 +1204,20 @@ const HOST_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "M52",
+        desc: "a plan that no longer fits leaves its computers on",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::a_plan_that_no_longer_fits",
+        expected_reason: "the plan ended and left on",
+        real: r#"                lab::stop_run(&on.run_name, Some(&plan_id))?;
+            }
+            return Err(e);"#,
+        wrong: r#"                let _ = on;
+            }
+            return Err(e);"#,
+        ..PLAIN
+    },
+    Mutant {
         id: "M54",
         desc: "a job is taken that may not read back under its name",
         file: DAEMONS,
