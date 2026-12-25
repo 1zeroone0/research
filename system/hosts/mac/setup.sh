@@ -10,9 +10,11 @@ for name in collect copy; do launchctl bootout "gui/$(id -u)/research.$name" 2>/
 # Compiled now, because a job may not write there: a turn would compile all of mlx_vlm again each time.
 export UV_PYTHON_INSTALL_DIR="$top/data/python/versions" UV_PROJECT_ENVIRONMENT="$top/data/python/packages"
 uv sync --quiet --locked --managed-python --link-mode copy --compile-bytecode --project system/hosts/mac/python
-cargo build --quiet --release -p lab-collect --manifest-path system/Cargo.toml
+cargo build --quiet --release -p lab-collect -p lab-engine --bin lab-collect --bin lab-board --manifest-path system/Cargo.toml
 # A copy, so building again can't change a program that is running.
-mkdir -p "$HOME/.local/bin"; cp system/target/release/lab-collect "$HOME/.local/bin/.lab-collect.new"; mv "$HOME/.local/bin/.lab-collect.new" "$HOME/.local/bin/lab-collect"
+mkdir -p "$HOME/.local/bin"
+cp system/target/release/lab-collect "$HOME/.local/bin/.lab-collect.new"; mv "$HOME/.local/bin/.lab-collect.new" "$HOME/.local/bin/lab-collect"
+cp system/target/release/lab-board "$HOME/.local/bin/.lab-board.new"; mv "$HOME/.local/bin/.lab-board.new" "$HOME/.local/bin/lab-board"
 # Pre-warm and verify the private Metal shader cache template used by built-in turns (non-fatal if checkpoints are absent).
 if [ -d "$top/data/inkling/shared/checkpoints/Inkling-2-Mini" ]; then
   "$HOME/.local/bin/lab-collect" warm-metal-cache "$top/system/hosts/mac/collect.json" post || echo "warning: warm-metal-cache failed; turns will fall back to no cache" >&2
