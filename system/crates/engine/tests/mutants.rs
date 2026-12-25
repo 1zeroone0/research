@@ -58,12 +58,10 @@ struct Mutant {
 const REFERENCE_MODEL: &str = "crates/engine/src/runner.rs";
 
 /// Mutants that change nothing `lab-host` does today, as run_plan.rs never lets happen what they need:
-/// - `M9`, `M14`: a new epoch of the Mac worker. Nothing calls `on_worker_reconnect`.
-/// - `M17`: giving up an attempt that is silent or has an old epoch. The one is off, the other as above.
 /// - `M1`: a reply for an attempt that has ended. Only active attempts are settled.
 /// - `M10b`, `M12`, `M13`, `W4`: going on after a failed WAL append. `lab-host` exits, and what was in
 ///   memory is lost.
-const UNUSED_BY_HOST: &[&str] = &["M1", "M9", "M10b", "M12", "M13", "M14", "M17", "W4"];
+const UNUSED_BY_HOST: &[&str] = &["M1", "M10b", "M12", "M13", "W4"];
 
 /// The parts of the report.
 const PARTS: [&str; 3] = [
@@ -357,18 +355,6 @@ const CORE_AND_ENGINE_MUTANTS: &[Mutant] = &[
         expected_verus_obligations: &[],
     },
     Mutant {
-        id: "M9",
-        desc: "engine::Engine::on_completion bypasses worker_epoch fence",
-        file: "crates/engine/src/engine.rs",
-        test_filter: "sim::worker_epoch_fence",
-        expected_reason: "stale worker_epoch reply accepted",
-        real: "        if self.plan.uses_mac_worker[node] {\n            let current_epoch = self.worker_epoch(&self.config.mac_worker_id);\n            if worker_epoch != current_epoch\n                || self\n                    .active_meta\n                    .get(&node)\n                    .is_some_and(|m| m.worker_epoch != worker_epoch)\n            {\n                self.record_stale_reply(node, attempt, worker_epoch, \"stale_worker_epoch\", now_ms);\n                return Ok(false);\n            }\n        }\n        if self.core.state(node) != (NodeState::Active { attempt })\n            || !self\n                .active_meta\n                .get(&node)\n                .is_some_and(|m| m.attempt == attempt)\n        {\n            self.record_stale_reply(node, attempt, worker_epoch, \"stale_attempt\", now_ms);\n            return Ok(false);\n        }\n        if self.pending_releases.contains_key(&(node, attempt)) {\n            self.record_stale_reply(\n                node,\n                attempt,\n                worker_epoch,\n                \"attempt_pending_release\",\n                now_ms,\n            );\n            return Ok(false);\n        }\n\n        self.publish_verified_artifact(",
-        wrong: "        if false && self.plan.uses_mac_worker[node] {\n            let current_epoch = self.worker_epoch(&self.config.mac_worker_id);\n            if worker_epoch != current_epoch\n                || self\n                    .active_meta\n                    .get(&node)\n                    .is_some_and(|m| m.worker_epoch != worker_epoch)\n            {\n                self.record_stale_reply(node, attempt, worker_epoch, \"stale_worker_epoch\", now_ms);\n                return Ok(false);\n            }\n        }\n        if self.core.state(node) != (NodeState::Active { attempt })\n            || !self\n                .active_meta\n                .get(&node)\n                .is_some_and(|m| m.attempt == attempt)\n        {\n            self.record_stale_reply(node, attempt, worker_epoch, \"stale_attempt\", now_ms);\n            return Ok(false);\n        }\n        if self.pending_releases.contains_key(&(node, attempt)) {\n            self.record_stale_reply(\n                node,\n                attempt,\n                worker_epoch,\n                \"attempt_pending_release\",\n                now_ms,\n            );\n            return Ok(false);\n        }\n\n        self.publish_verified_artifact(",
-        match_mode: MatchMode::ReasonLine,
-        verus_target: false,
-        expected_verus_obligations: &[],
-    },
-    Mutant {
         id: "M10a",
         desc: "engine::Engine::check_disk_floor skips pausing Pool::VmRam below disk_floor_bytes",
         file: "crates/engine/src/engine.rs",
@@ -429,18 +415,6 @@ const CORE_AND_ENGINE_MUTANTS: &[Mutant] = &[
         expected_verus_obligations: &[],
     },
     Mutant {
-        id: "M14",
-        desc: "engine::Engine::tick skips sweep_stale_mac_epochs",
-        file: "crates/engine/src/engine.rs",
-        test_filter: "sim::partial_reconnect_storage_full",
-        expected_reason: "stale-epoch Mac attempt not swept",
-        real: "        // 4. Sweep any stale-epoch Mac attempts left active by a partial on_worker_reconnect.\n        report.cascaded_failed += self.sweep_stale_mac_epochs(now_ms)?;",
-        wrong: "        // 5. M14: skipped sweep_stale_mac_epochs in tick",
-        match_mode: MatchMode::ReasonLine,
-        verus_target: false,
-        expected_verus_obligations: &[],
-    },
-    Mutant {
         id: "M15",
         desc: "rules::PlanCore::set_pool_paused clobbers Pool::Claude when changing another pool",
         file: "crates/rules/src/lib.rs",
@@ -460,18 +434,6 @@ const CORE_AND_ENGINE_MUTANTS: &[Mutant] = &[
         expected_reason: "admitted but never launched",
         real: "self.unbound_runs.insert(key, run_name);\n                    continue;",
         wrong: "let _ = run_name;\n                    continue;",
-        match_mode: MatchMode::ReasonLine,
-        verus_target: false,
-        expected_verus_obligations: &[],
-    },
-    Mutant {
-        id: "M17",
-        desc: "engine::Engine::stop_probe_and_release gives up an attempt that is still being launched",
-        file: "crates/engine/src/engine.rs",
-        test_filter: "sim::an_attempt_being_launched",
-        expected_reason: "gave up an attempt being launched",
-        real: "if self.launching.contains(&(node, attempt)) {\n                continue;",
-        wrong: "if false && self.launching.contains(&(node, attempt)) {\n                continue;",
         match_mode: MatchMode::ReasonLine,
         verus_target: false,
         expected_verus_obligations: &[],

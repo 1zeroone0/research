@@ -10,15 +10,12 @@
 //!   `begin_launch`, `take_launched`, `stop_attempt`) so production `lab-host` and deterministic
 //!   simulation (`sim.rs`) drive the exact same `Engine<S, H, M>`.
 //! - `Engine<S, H, M>`: 100% deterministic (explicit `now_ms: u64`, `BTreeMap`/`BTreeSet` iteration
-//!   order). Enforces startup reconciliation, `WorkerEpoch` fencing, per-provider 429 exponential
-//!   backoff, silent-transport stall watchdog, `ENOSPC` disk floor with hysteresis, head-of-line-free
-//!   `WouldBlock` backpressure, and parent-failure cascade.
+//!   order). Enforces startup reconciliation, per-provider 429 exponential backoff, `ENOSPC` disk
+//!   floor with hysteresis, head-of-line-free `WouldBlock` backpressure, stop-before-log cleanup,
+//!   busy-owner waiting, and parent-failure cascade.
 //!
-//! `lab-host` puts less than this to use. It gives no stall timeout that could ever pass, and never
-//! calls `on_worker_reconnect`, so the `worker_epoch` in its WALs is always 0. A collector that was
-//! replaced is fenced where it answers instead: `job-put` checks `.epoch-mac`, which is another
-//! counter. Both guards act in the simulation only; connected to `.epoch-mac`, they would stop
-//! healthy computers whenever the Mac restarts.
+//! Mac collector fencing happens at delivery (`lab job-put` against `.epoch-mac` in `host/src/lab.rs`),
+//! not by stopping running Linux VMs in the plan engine. Research work has no arbitrary stall timeout.
 
 use lab_primitives::{
     hash::{decode_hex_32, encode_hex, sha256_length_prefixed},
@@ -1499,7 +1496,6 @@ pub struct EngineConfig {
     /// For attempts that failed without doing any work: a failed launch, or a computer found gone after
     /// a restart. What an agent did is never tried again.
     pub max_retries: u32,
-    pub stall_timeout_ms: u64,
     pub disk_floor_bytes: u64,
     pub disk_resume_bytes: u64,
     pub backoff_base_ms: u64,
@@ -1526,7 +1522,6 @@ impl Default for EngineConfig {
             },
             budget_cap: 100_000_000,
             max_retries: 2,
-            stall_timeout_ms: 300_000,
             disk_floor_bytes: 2 << 30,
             disk_resume_bytes: 4 << 30,
             backoff_base_ms: 1_000,
@@ -1608,8 +1603,6 @@ pub struct ReconcileReport {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TickReport {
     pub unpaused_pools: usize,
-    pub stalled_reaped: usize,
-    pub stalled_failed: usize,
     pub admitted: usize,
     pub spawn_failed: usize,
     pub cascaded_failed: usize,
@@ -1692,9 +1685,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         }
         if config.busy_retry_ms == 0 {
             return Err(io_error("busy_retry_ms must be > 0"));
-        }
-        if config.stall_timeout_ms == 0 {
-            return Err(io_error("stall_timeout_ms must be > 0"));
         }
         if config.backoff_base_ms > config.backoff_max_ms {
             return Err(io_error("backoff_base_ms must be <= backoff_max_ms"));
@@ -1884,7 +1874,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         Ok(report)
     }
 
-    /// Advances all runtime guards (pending durability flushes, disk floor, backoff, stall watchdog)
+    /// Advances all runtime guards (pending durability flushes, disk floor, backoff)
     /// and admits ready nodes without head-of-line blocking under `WouldBlock` backpressure.
     pub fn tick(&mut self, now_ms: u64) -> io::Result<TickReport> {
         let mut report = TickReport::default();
@@ -1894,16 +1884,10 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         self.flush_unbound_runs(now_ms)?;
 
         // 2. Release what could not be launched, or whose WAL Reap/Fail previously failed.
-        let (pr_reaped, pr_failed, pr_cascaded) = self.flush_pending_releases(now_ms)?;
-        report.stalled_reaped += pr_reaped;
-        report.stalled_failed += pr_failed;
-        report.cascaded_failed += pr_cascaded;
+        report.cascaded_failed += self.flush_pending_releases(now_ms)?;
 
         // 3. Resume any parent-failure cascade interrupted by a transient WAL failure.
         report.cascaded_failed += self.cascade_failed_parents(now_ms)?;
-
-        // 4. Sweep any stale-epoch Mac attempts left active by a partial on_worker_reconnect.
-        report.cascaded_failed += self.sweep_stale_mac_epochs(now_ms)?;
 
         self.check_disk_floor(now_ms)?;
 
@@ -1914,28 +1898,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             self.core.set_pool_paused(pool, false);
             self.emit_guard("pool_unpaused", now_ms, json!({"pool": pool_name(pool)}));
             report.unpaused_pools += 1;
-        }
-
-        let stalled: Vec<(usize, u64)> = (0..self.core.len())
-            .filter_map(|node| match self.core.state(node) {
-                NodeState::Active { attempt } => {
-                    let meta = self.active_meta.get(&node)?;
-                    if now_ms.saturating_sub(meta.last_heartbeat_ms) >= self.config.stall_timeout_ms
-                    {
-                        Some((node, attempt))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            })
-            .collect();
-
-        if !stalled.is_empty() {
-            let (r, f, c) = self.stop_probe_and_release(stalled, "stall_timeout", now_ms)?;
-            report.stalled_reaped += r;
-            report.stalled_failed += f;
-            report.cascaded_failed += c;
         }
 
         for node in 0..self.core.len() {
@@ -2025,8 +1987,7 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
             // Some may have ended already, and tell whether there is room for the next.
             self.take_launched(now_ms, report);
             self.flush_unbound_runs(now_ms)?;
-            let (_, _, cascaded) = self.flush_pending_releases(now_ms)?;
-            report.cascaded_failed += cascaded;
+            report.cascaded_failed += self.flush_pending_releases(now_ms)?;
         }
         Ok(())
     }
@@ -2294,31 +2255,6 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         self.provider_guard.on_success(pool);
     }
 
-    /// Advances a worker's monotonic fencing epoch in the WAL and stops/reaps every in-flight attempt from older epochs.
-    pub fn on_worker_reconnect(&mut self, worker_id: &str, now_ms: u64) -> io::Result<u64> {
-        let new_epoch = self
-            .worker_epoch(worker_id)
-            .checked_add(1)
-            .ok_or_else(|| io_error("worker epoch overflow"))?;
-        self.wal.append(&WalEvent::EpochFence {
-            worker_id: worker_id.to_owned(),
-            epoch: new_epoch,
-            ts_ms: now_ms,
-        })?;
-        self.worker_epochs.insert(worker_id.to_owned(), new_epoch);
-        self.emit_guard(
-            "epoch_fenced",
-            now_ms,
-            json!({"worker_id": worker_id, "epoch": new_epoch}),
-        );
-
-        if worker_id == self.config.mac_worker_id {
-            let _ = self.flush_pending_releases(now_ms)?;
-            let _ = self.sweep_stale_mac_epochs(now_ms)?;
-        }
-        Ok(new_epoch)
-    }
-
     fn flush_unbound_runs(&mut self, now_ms: u64) -> io::Result<()> {
         let entries: Vec<((usize, u64), String)> = self
             .unbound_runs
@@ -2365,10 +2301,8 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
         Ok(())
     }
 
-    fn flush_pending_releases(&mut self, now_ms: u64) -> io::Result<(usize, usize, usize)> {
+    fn flush_pending_releases(&mut self, now_ms: u64) -> io::Result<usize> {
         let keys: Vec<(usize, u64)> = self.pending_releases.keys().copied().collect();
-        let mut stalled_reaped = 0usize;
-        let mut stalled_failed = 0usize;
         let mut cascaded_failed = 0usize;
 
         for key in keys {
@@ -2393,98 +2327,13 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 self.pending_releases.remove(&key);
             }
             match res? {
-                ReleaseOutcome::StillOn => {}
-                ReleaseOutcome::Reaped => {
-                    if pr.reason == "stall_timeout" {
-                        stalled_reaped += 1;
-                    }
-                }
+                ReleaseOutcome::StillOn | ReleaseOutcome::Reaped => {}
                 ReleaseOutcome::Failed { cascaded } => {
-                    if pr.reason == "stall_timeout" {
-                        stalled_failed += 1;
-                    }
                     cascaded_failed += cascaded;
                 }
             }
         }
-        Ok((stalled_reaped, stalled_failed, cascaded_failed))
-    }
-
-    fn sweep_stale_mac_epochs(&mut self, now_ms: u64) -> io::Result<usize> {
-        let current_epoch = self.worker_epoch(&self.config.mac_worker_id);
-        let fenced: Vec<(usize, u64)> = (0..self.core.len())
-            .filter_map(|node| {
-                if !self.plan.uses_mac_worker[node] {
-                    return None;
-                }
-                let NodeState::Active { attempt } = self.core.state(node) else {
-                    return None;
-                };
-                let meta = self.active_meta.get(&node)?;
-                if meta.worker_epoch < current_epoch {
-                    Some((node, attempt))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        self.stop_probe_and_release(fenced, "worker_epoch_fenced", now_ms)
-            .map(|(_, _, cascaded)| cascaded)
-    }
-
-    fn stop_probe_and_release(
-        &mut self,
-        candidates: Vec<(usize, u64)>,
-        reason: &str,
-        now_ms: u64,
-    ) -> io::Result<(usize, usize, usize)> {
-        let mut stalled_reaped = 0usize;
-        let mut stalled_failed = 0usize;
-        let mut cascaded_failed = 0usize;
-
-        for (node, attempt) in candidates {
-            if self.core.state(node) != (NodeState::Active { attempt }) {
-                continue;
-            }
-            if self.launching.contains(&(node, attempt)) {
-                continue; // a later tick finds it again, with its run
-            }
-            if self.pending_releases.contains_key(&(node, attempt)) {
-                continue;
-            }
-            // Stop-then-probe order prevents TOCTOU double-execution if an artifact lands before stop.
-            if !self.is_off(node, attempt, now_ms) {
-                continue; // a later tick finds it again
-            }
-            let snap = self.host.probe_state(&self.plan.plan_id)?;
-            let maybe_art = snap.completed_artifacts.get(&(node, attempt)).cloned();
-            if let Some(art) = maybe_art {
-                self.publish_verified_artifact(
-                    node,
-                    attempt,
-                    art.cost_micros,
-                    &art.artifact_hash,
-                    now_ms,
-                )?;
-                continue;
-            }
-            self.pending_releases.insert(
-                (node, attempt),
-                PendingRelease {
-                    node,
-                    attempt,
-                    spent_cost_micros: 0,
-                    retryable: true,
-                    reason: reason.to_owned(),
-                },
-            );
-            let (r, f, c) = self.flush_pending_releases(now_ms)?;
-            stalled_reaped += r;
-            stalled_failed += f;
-            cascaded_failed += c;
-        }
-        Ok((stalled_reaped, stalled_failed, cascaded_failed))
+        Ok(cascaded_failed)
     }
 
     /// Makes sure that an attempt's computer is off. Nothing may log that the attempt has ended before
@@ -3214,7 +3063,6 @@ mod tests {
             },
             budget_cap: 10_000,
             max_retries: 0,
-            stall_timeout_ms: 5_000,
             disk_floor_bytes: 1_000,
             disk_resume_bytes: 2_000,
             backoff_base_ms: 1_000,
@@ -3307,7 +3155,6 @@ mod tests {
             },
             budget_cap: 10_000,
             max_retries: 3,
-            stall_timeout_ms: 5_000,
             disk_floor_bytes: 1_000,
             disk_resume_bytes: 2_000,
             backoff_base_ms: 1_000,

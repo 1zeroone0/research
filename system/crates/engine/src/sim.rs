@@ -154,15 +154,10 @@ enum SimEvent {
         reason: String,
         is_zombie: bool,
     },
-    DeliverStaleEpochProbe {
-        node: usize,
-        stale_epoch: u64,
-    },
     Provider429 {
         pool_ord: u8,
         jitter_ms: u64,
     },
-    MacReconnect,
     CrashCoordinator {
         inject_torn_tail: bool,
         drop_some_live: bool,
@@ -223,8 +218,6 @@ enum Scenario {
     TornWalTail,
     ZombieStaleReply,
     Claude429Storm,
-    SilentStall,
-    WorkerEpochFence,
     EnospcFloor,
     BudgetCap,
     ChaosAll7,
@@ -237,8 +230,6 @@ impl Scenario {
             Scenario::TornWalTail => "torn_wal_tail",
             Scenario::ZombieStaleReply => "zombie_stale_reply",
             Scenario::Claude429Storm => "claude_429_storm",
-            Scenario::SilentStall => "silent_stall",
-            Scenario::WorkerEpochFence => "worker_epoch_fence",
             Scenario::EnospcFloor => "enospc_floor",
             Scenario::BudgetCap => "budget_cap",
             Scenario::ChaosAll7 => "chaos_all_7",
@@ -251,8 +242,6 @@ impl Scenario {
             "torn_wal_tail" => Some(Scenario::TornWalTail),
             "zombie_stale_reply" => Some(Scenario::ZombieStaleReply),
             "claude_429_storm" => Some(Scenario::Claude429Storm),
-            "silent_stall" => Some(Scenario::SilentStall),
-            "worker_epoch_fence" => Some(Scenario::WorkerEpochFence),
             "enospc_floor" => Some(Scenario::EnospcFloor),
             "budget_cap" => Some(Scenario::BudgetCap),
             "chaos_all_7" => Some(Scenario::ChaosAll7),
@@ -408,6 +397,8 @@ struct SimHost {
     fail_stops: u32,
     /// How attempts failed, as their agents wrote it to disk. A restart reads this once their computer is off.
     exit_markers: BTreeMap<(usize, u64), TerminalFailure>,
+    /// Retryable failures whose computer was still on when a crash hit; a restart sees them again.
+    retryable_markers: BTreeMap<(usize, u64), (u64, String)>,
     /// Nodes whose computer someone else has on.
     held: BTreeSet<usize>,
     waited: u64,
@@ -555,6 +546,7 @@ impl HostAdapter for SimHost {
         }
         if let Some(u) = self.live.remove(&(node, attempt)) {
             self.left_on.remove(&(node, attempt));
+            self.retryable_markers.remove(&(node, attempt));
             self.stop_log.push((node, attempt, u.run_name.clone()));
             let entry = (u.node, u.attempt, u.worker_epoch, u.run_name);
             self.zombies.push(entry.clone());
@@ -613,7 +605,6 @@ struct SimOracle {
     seed: u64,
     plan: PlanIndex,
     config: EngineConfig,
-    tick_ms: u64,
     step: u64,
     now_ms: u64,
     ring: EventRing,
@@ -642,10 +633,7 @@ struct SimOracle {
     storm_end_ms: Option<u64>,
     first_codex_published_ms: Option<u64>,
     zombie_active_checks: u64,
-    stale_epoch_probes_checked: u64,
     post_effect_promotions: u64,
-    stalls_reaped: u64,
-    stalled_since_ms: BTreeMap<(usize, u64), u64>,
     expected_all_publish: bool,
 }
 
@@ -655,7 +643,6 @@ impl SimOracle {
         seed: u64,
         plan: PlanIndex,
         config: EngineConfig,
-        tick_ms: u64,
         expected_all_publish: bool,
     ) -> Self {
         let n = plan.specs.len();
@@ -664,7 +651,6 @@ impl SimOracle {
             seed,
             plan,
             config,
-            tick_ms,
             step: 0,
             now_ms: 0,
             ring: EventRing::new(),
@@ -690,10 +676,7 @@ impl SimOracle {
             storm_end_ms: None,
             first_codex_published_ms: None,
             zombie_active_checks: 0,
-            stale_epoch_probes_checked: 0,
             post_effect_promotions: 0,
-            stalls_reaped: 0,
-            stalled_since_ms: BTreeMap::new(),
             expected_all_publish,
         }
     }
@@ -890,24 +873,6 @@ impl SimOracle {
             }
             if matches!(cur, NodeState::Failed { .. }) {
                 self.truth_fatal_failed.insert(i);
-            }
-            if let NodeState::Active { attempt: old_a } = prev {
-                if cur != prev {
-                    if let Some(stall_start) = self.stalled_since_ms.remove(&(i, old_a)) {
-                        self.stalls_reaped += 1;
-                        if self.scenario == Scenario::SilentStall {
-                            let limit = stall_start
-                                .saturating_add(self.config.stall_timeout_ms)
-                                .saturating_add(self.tick_ms);
-                            if self.now_ms > limit {
-                                self.fail(&format!(
-                                    "liveness: stalled attempt ({i}, {old_a}) reaped late at {} > {}",
-                                    self.now_ms, limit
-                                ));
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -1484,16 +1449,6 @@ impl SimOracle {
                     self.fail("coverage: zombie_stale_reply never delivered a zombie against an active newer attempt");
                 }
             }
-            Scenario::SilentStall => {
-                if self.stalls_reaped == 0 {
-                    self.fail("coverage: silent_stall recorded zero stall reaps");
-                }
-            }
-            Scenario::WorkerEpochFence => {
-                if self.stale_epoch_probes_checked == 0 {
-                    self.fail("coverage: worker_epoch_fence checked zero stale-epoch probes against active attempts");
-                }
-            }
             _ => {}
         }
     }
@@ -1587,7 +1542,6 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 },
                 budget_cap: total_cost * 3,
                 max_retries: 8,
-                stall_timeout_ms: 4_000,
                 disk_floor_bytes: 2_000,
                 disk_resume_bytes: 4_000,
                 backoff_base_ms: 500,
@@ -1623,7 +1577,6 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 },
                 budget_cap: total_cost * 3,
                 max_retries: 10,
-                stall_timeout_ms: 3_000,
                 disk_floor_bytes: 2_000,
                 disk_resume_bytes: 4_000,
                 backoff_base_ms: 400,
@@ -1659,7 +1612,6 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 },
                 budget_cap: total_cost * 4,
                 max_retries: 12,
-                stall_timeout_ms: 1_500,
                 disk_floor_bytes: 2_000,
                 disk_resume_bytes: 4_000,
                 backoff_base_ms: 400,
@@ -1732,7 +1684,6 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 },
                 budget_cap: total_cost * 3,
                 max_retries: 8,
-                stall_timeout_ms: 4_000,
                 disk_floor_bytes: 2_000,
                 disk_resume_bytes: 4_000,
                 backoff_base_ms: 1_000,
@@ -1752,80 +1703,6 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 expected_all_publish: true,
                 allow_overruns: false,
                 storm_end_ms: Some(storm_end),
-            }
-        }
-        Scenario::SilentStall => {
-            let n = rng.range(3, 7) as usize;
-            let specs = gen_dag_specs(rng, n, 1, false, 600, 1_400);
-            let total_cost: u64 = specs.iter().map(|s| s.max_cost_micros).sum();
-            let config = EngineConfig {
-                capacity: PoolCounts {
-                    vm_ram: 10 * 1024,
-                    claude: 2,
-                    codex: 2,
-                    agy: 2,
-                    inkling: 1,
-                },
-                budget_cap: total_cost * 3,
-                max_retries: 8,
-                stall_timeout_ms: 2_000,
-                disk_floor_bytes: 2_000,
-                disk_resume_bytes: 4_000,
-                backoff_base_ms: 500,
-                backoff_max_ms: 4_000,
-                mac_worker_id: "mac".into(),
-                launch_width: 1,
-                no_room_retry_ms: 1,
-                busy_retry_ms: 5_000,
-            };
-            ScenarioSetup {
-                plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
-                config,
-                tick_ms: 200,
-                fault_end_ms: 12_000,
-                t_max_ms: 150_000,
-                initial_free_bytes: 50_000,
-                expected_all_publish: true,
-                allow_overruns: false,
-                storm_end_ms: None,
-            }
-        }
-        Scenario::WorkerEpochFence => {
-            let n = rng.range(3, 6) as usize;
-            let mut specs = gen_dag_specs(rng, n, n, false, 600, 1_400);
-            specs[0].parent = None;
-            specs[0].demands.inkling = 1;
-            let total_cost: u64 = specs.iter().map(|s| s.max_cost_micros).sum();
-            let config = EngineConfig {
-                capacity: PoolCounts {
-                    vm_ram: 12 * 1024,
-                    claude: 3,
-                    codex: 3,
-                    agy: 3,
-                    inkling: 2,
-                },
-                budget_cap: total_cost * 4,
-                max_retries: 10,
-                stall_timeout_ms: 4_000,
-                disk_floor_bytes: 2_000,
-                disk_resume_bytes: 4_000,
-                backoff_base_ms: 500,
-                backoff_max_ms: 4_000,
-                mac_worker_id: "mac".into(),
-                launch_width: 1,
-                no_room_retry_ms: 1,
-                busy_retry_ms: 5_000,
-            };
-            ScenarioSetup {
-                plan: PlanIndex::from_specs(plan_id, specs).unwrap(),
-                config,
-                tick_ms: 100,
-                fault_end_ms: 12_000,
-                t_max_ms: 150_000,
-                initial_free_bytes: 50_000,
-                expected_all_publish: true,
-                allow_overruns: false,
-                storm_end_ms: None,
             }
         }
         Scenario::EnospcFloor => {
@@ -1848,7 +1725,6 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 },
                 budget_cap: total_cost * 3,
                 max_retries: 8,
-                stall_timeout_ms: 5_000,
                 disk_floor_bytes: 2_000,
                 disk_resume_bytes: 4_000,
                 backoff_base_ms: 500,
@@ -1902,7 +1778,6 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 },
                 budget_cap,
                 max_retries: 4,
-                stall_timeout_ms: 4_000,
                 disk_floor_bytes: 2_000,
                 disk_resume_bytes: 4_000,
                 backoff_base_ms: 500,
@@ -1968,7 +1843,6 @@ fn build_scenario(scenario: Scenario, seed: u64, rng: &mut SplitMix64Rng) -> Sce
                 },
                 budget_cap,
                 max_retries: rng.range(2, 7) as u32,
-                stall_timeout_ms: rng.range(1_500, 3_500),
                 disk_floor_bytes: 2_000,
                 disk_resume_bytes: 4_000,
                 backoff_base_ms: 400,
@@ -2008,10 +1882,8 @@ struct Simulator {
     crashed_wal: Option<SimWalStore>,
     crashed_host: Option<SimHost>,
     oracle: SimOracle,
-    node_stalls_injected: Vec<u32>,
     node_post_effect_crashes: Vec<u32>,
     node_zombie_reaps: Vec<u32>,
-    epoch_probes_scheduled: u32,
     tick_scheduled: bool,
 }
 
@@ -2038,7 +1910,6 @@ impl Simulator {
             seed,
             setup.plan.clone(),
             setup.config.clone(),
-            setup.tick_ms,
             setup.expected_all_publish,
         );
         oracle.storm_end_ms = setup.storm_end_ms;
@@ -2060,10 +1931,8 @@ impl Simulator {
             crashed_wal: None,
             crashed_host: None,
             oracle,
-            node_stalls_injected: vec![0; n],
             node_post_effect_crashes: vec![0; n],
             node_zombie_reaps: vec![0; n],
-            epoch_probes_scheduled: 0,
             tick_scheduled: false,
         }
     }
@@ -2145,18 +2014,6 @@ impl Simulator {
                 );
                 self.ensure_tick_scheduled(10);
             }
-            Scenario::SilentStall => {
-                self.ensure_tick_scheduled(10);
-            }
-            Scenario::WorkerEpochFence => {
-                self.ensure_tick_scheduled(10);
-                let r1 = self.rng.range(250, 500);
-                self.schedule(r1, SimEvent::MacReconnect);
-                let r2 = r1 + self.rng.range(1_800, 3_000);
-                if r2 < fault_end {
-                    self.schedule(r2, SimEvent::MacReconnect);
-                }
-            }
             Scenario::EnospcFloor => {
                 self.schedule(5, SimEvent::InjectWalStorageFull);
                 self.ensure_tick_scheduled(10);
@@ -2194,16 +2051,13 @@ impl Simulator {
                 let wave_count = self.rng.range(12, 26);
                 for _ in 0..wave_count {
                     let t = self.rng.range(50, fault_end);
-                    match self.rng.range(0, 7) {
+                    match self.rng.range(0, 6) {
                         0 => {
                             let pool_ord = self.rng.range(1, 4) as u8;
                             let jitter_ms = self.rng.range(20, 400);
                             self.schedule(t, SimEvent::Provider429 { pool_ord, jitter_ms });
                         }
                         1 => {
-                            self.schedule(t, SimEvent::MacReconnect);
-                        }
-                        2 => {
                             let inject_torn = self.rng.chance(2, 3);
                             let drop_live = self.rng.chance(1, 2);
                             let restart_delay = self.rng.range(80, 350);
@@ -2216,7 +2070,7 @@ impl Simulator {
                                 },
                             );
                         }
-                        3 => {
+                        2 => {
                             let free_bytes = match self.rng.range(0, 3) {
                                 0 => self.rng.range(0, self.setup.config.disk_floor_bytes),
                                 1 => self.rng.range(
@@ -2230,10 +2084,10 @@ impl Simulator {
                             };
                             self.schedule(t, SimEvent::SetDiskFree { free_bytes });
                         }
-                        4 => {
+                        3 => {
                             self.schedule(t, SimEvent::InjectWalStorageFull);
                         }
-                        5 => {
+                        4 => {
                             self.schedule(t, SimEvent::InjectSpawnFailure);
                         }
                         _ => {
@@ -2273,49 +2127,29 @@ impl Simulator {
 
     fn schedule_spawned_attempt(&mut self, node: usize, attempt: u64, worker_epoch: u64) {
         let spec = self.setup.plan.specs[node];
-        let is_mac = self.setup.plan.uses_mac_worker[node];
 
-        if is_mac
-            && worker_epoch >= 1
-            && (self.scenario == Scenario::WorkerEpochFence
-                || (self.scenario == Scenario::ChaosAll7 && self.rng.chance(1, 2)))
+        if self.faults_active
+            && self.scenario == Scenario::ZombieStaleReply
+            && self.node_zombie_reaps[node] == 0
         {
-            let stale_epoch = self.rng.range(0, worker_epoch);
-            let probe_t = self.now_ms + self.rng.range(40, 180);
-            self.epoch_probes_scheduled += 1;
-            self.schedule(
-                probe_t,
-                SimEvent::DeliverStaleEpochProbe { node, stale_epoch },
-            );
-        }
-
-        let inject_stall = self.faults_active
-            && match self.scenario {
-                Scenario::SilentStall => self.node_stalls_injected[node] == 0,
-                Scenario::ZombieStaleReply => self.node_zombie_reaps[node] == 0,
-                Scenario::ChaosAll7 => {
-                    self.node_stalls_injected[node] < 2 && self.rng.chance(1, 5)
-                }
-                _ => false,
-            };
-
-        if inject_stall {
-            self.node_stalls_injected[node] += 1;
             self.node_zombie_reaps[node] += 1;
-            let stall_start = if self.rng.chance(1, 2) {
-                let hb_t = self.now_ms + self.rng.range(50, 300);
-                self.schedule(hb_t, SimEvent::Heartbeat { node, attempt });
-                hb_t
-            } else {
-                self.now_ms
-            };
-            self.oracle
-                .stalled_since_ms
-                .insert((node, attempt), stall_start);
+            let fail_t = self.now_ms + self.rng.range(100, 350);
+            self.schedule(
+                fail_t,
+                SimEvent::DeliverFailure {
+                    node,
+                    attempt,
+                    worker_epoch,
+                    spent_cost_micros: 0,
+                    retryable: true,
+                    reason: "transient_zombie_reap".into(),
+                    is_zombie: false,
+                },
+            );
             return;
         }
 
-        if self.faults_active && self.scenario == Scenario::ChaosAll7 && self.rng.chance(1, 7) {
+        if self.faults_active && self.scenario == Scenario::ChaosAll7 && self.rng.chance(1, 5) {
             let fail_t = self.now_ms + self.rng.range(150, 900);
             let retryable = self.rng.chance(3, 4);
             let spent = self.rng.range(0, spec.max_cost_micros.max(1));
@@ -2340,12 +2174,11 @@ impl Simulator {
 
         let run_dur = match self.scenario {
             Scenario::Claude429Storm => self.rng.range(400, 1_400),
-            Scenario::WorkerEpochFence => self.rng.range(700, 1_400),
             Scenario::EnospcFloor => self.rng.range(600, 1_400),
             Scenario::ZombieStaleReply => self.rng.range(800, 1_400),
             _ => self.rng.range(400, 1_600),
         };
-        let hb_step = (self.setup.config.stall_timeout_ms / 3).max(150);
+        let hb_step = 400;
         let mut hb_t = self.now_ms + hb_step;
         let finish_t = self.now_ms + run_dur;
         while hb_t < finish_t {
@@ -2412,23 +2245,14 @@ impl Simulator {
             )
         };
         for (node, attempt) in begun {
-            // Mostly a few ticks. Sometimes long enough to look like a stall.
-            let longest = if self.launch_rng.chance(1, 8) {
-                self.setup.config.stall_timeout_ms * 3 / 2
-            } else {
-                self.setup.tick_ms * 4
-            };
-            let ends_at = self.now_ms + self.launch_rng.range(1, longest);
+            let ends_at = self.now_ms + self.launch_rng.range(1, self.setup.tick_ms * 4);
             self.schedule(ends_at, SimEvent::LaunchEnds { node, attempt });
         }
         for (node, attempt, worker_epoch) in spawned {
             self.schedule_spawned_attempt(node, attempt, worker_epoch);
         }
         if self.faults_active
-            && matches!(
-                self.scenario,
-                Scenario::ZombieStaleReply | Scenario::WorkerEpochFence | Scenario::ChaosAll7
-            )
+            && matches!(self.scenario, Scenario::ZombieStaleReply | Scenario::ChaosAll7)
         {
             for (node, attempt, worker_epoch, _run_name) in stopped {
                 if node >= self.setup.plan.specs.len() {
@@ -2499,8 +2323,7 @@ impl Simulator {
                     let mut had_wal_err = false;
                     if let Some(engine) = self.engine.as_mut() {
                         let (rng, host) = (&mut self.stop_rng, engine.host_mut());
-                        // A stop that fails puts off the end of a silent attempt, whose bound is measured there.
-                        if self.faults_active && self.oracle.scenario != Scenario::SilentStall {
+                        if self.faults_active {
                             if rng.chance(1, 10) {
                                 host.fail_stops = rng.range(1, 3) as u32;
                             }
@@ -2669,7 +2492,11 @@ impl Simulator {
                                             "zombie reply mutated active attempt: Engine::on_completion accepted stale attempt {attempt} on node {node}"
                                         ));
                                     }
-                                } else if accepted {
+                                } else if !accepted {
+                                    if !is_zombie {
+                                        reschedule_for_storage_full = true;
+                                    }
+                                } else {
                                     self.oracle.truth_budget_spent = self
                                         .oracle
                                         .truth_budget_spent
@@ -2778,6 +2605,16 @@ impl Simulator {
                         if is_live_fatal {
                             let marker = TerminalFailure { reason: reason.clone(), cost_micros: spent_cost_micros };
                             engine.host_mut().exit_markers.insert((node, attempt), marker);
+                        } else if retryable
+                            && !is_zombie
+                            && !is_stale_attempt
+                            && !is_pending_stopped_release
+                            && !is_stale_epoch
+                        {
+                            engine
+                                .host_mut()
+                                .retryable_markers
+                                .insert((node, attempt), (spent_cost_micros, reason.clone()));
                         }
                         match engine.on_attempt_failed(
                             node,
@@ -2876,6 +2713,13 @@ impl Simulator {
                             }
                         }
                         self.oracle.check_safety(engine, had_wal_err);
+                    } else if !is_zombie
+                        && self
+                            .crashed_host
+                            .as_ref()
+                            .is_some_and(|h| h.live.contains_key(&(node, attempt)))
+                    {
+                        reschedule_for_storage_full = true;
                     }
                     self.drain_host_side_effects();
                     if reschedule_for_storage_full {
@@ -2893,58 +2737,6 @@ impl Simulator {
                         );
                     }
                 }
-                SimEvent::DeliverStaleEpochProbe { node, stale_epoch } => {
-                    if let Some(engine) = self.engine.as_mut() {
-                        let cur_epoch = engine.worker_epoch(&self.setup.config.mac_worker_id);
-                        if self.setup.plan.uses_mac_worker[node] && stale_epoch != cur_epoch {
-                            if let NodeState::Active { attempt } = engine.core().state(node) {
-                                self.oracle.stale_epoch_probes_checked += 1;
-                                let before = EngineStateSnapshot::from_engine(engine);
-                                let before_stale = engine.stale_replies_rejected();
-
-                                let ok_c = engine
-                                    .on_completion(
-                                        node,
-                                        attempt,
-                                        stale_epoch,
-                                        100,
-                                        format!("stale-epoch-{node}-{attempt}-{stale_epoch}"),
-                                        t,
-                                    )
-                                    .unwrap_or(true);
-                                if ok_c
-                                    || EngineStateSnapshot::from_engine(engine) != before
-                                    || engine.stale_replies_rejected() != before_stale + 1
-                                {
-                                    self.oracle.fail(&format!(
-                                        "stale worker_epoch reply accepted: on_completion accepted epoch {stale_epoch} (current={cur_epoch}) for active attempt {attempt} on node {node}"
-                                    ));
-                                }
-
-                                let ok_f = engine
-                                    .on_attempt_failed(
-                                        node,
-                                        attempt,
-                                        stale_epoch,
-                                        50,
-                                        true,
-                                        "stale_epoch_probe_fail",
-                                        t,
-                                    )
-                                    .unwrap_or(true);
-                                if ok_f
-                                    || EngineStateSnapshot::from_engine(engine) != before
-                                    || engine.stale_replies_rejected() != before_stale + 2
-                                {
-                                    self.oracle.fail(&format!(
-                                        "stale worker_epoch reply accepted: on_attempt_failed accepted epoch {stale_epoch} (current={cur_epoch}) for active attempt {attempt} on node {node}"
-                                    ));
-                                }
-                                self.oracle.check_safety(engine, false);
-                            }
-                        }
-                    }
-                }
                 SimEvent::Provider429 {
                     pool_ord,
                     jitter_ms,
@@ -2955,26 +2747,6 @@ impl Simulator {
                         self.oracle.note_rate_limit(pool, jitter_ms, t);
                         self.oracle.check_safety(engine, false);
                     }
-                }
-                SimEvent::MacReconnect => {
-                    if let Some(engine) = self.engine.as_mut() {
-                        let mac_id = self.setup.config.mac_worker_id.clone();
-                        let mut had_wal_err = false;
-                        match engine.on_worker_reconnect(&mac_id, t) {
-                            Ok(_ep) => {}
-                            Err(err) if err.kind() == io::ErrorKind::StorageFull => {
-                                had_wal_err = true;
-                            }
-                            Err(err) => {
-                                self.oracle.fail(&format!(
-                                    "unexpected Engine::on_worker_reconnect error: {err}"
-                                ));
-                            }
-                        }
-                        self.oracle.note_reconciled_or_flushed_spend(engine);
-                        self.oracle.check_safety(engine, had_wal_err);
-                    }
-                    self.drain_host_side_effects();
                 }
                 SimEvent::CrashCoordinator {
                     inject_torn_tail,
@@ -3139,11 +2911,14 @@ impl Simulator {
                             .iter()
                             .filter_map(|(key, f)| Some((engine.host().live.get(key)?.clone(), f.clone())))
                             .collect();
-                        for (&(node, att), stall_ts) in &mut self.oracle.stalled_since_ms {
-                            if engine.core().state(node) == (NodeState::Active { attempt: att }) {
-                                *stall_ts = t;
-                            }
-                        }
+                        let retryable_but_on: Vec<_> = engine
+                            .host()
+                            .retryable_markers
+                            .iter()
+                            .filter_map(|(key, (cost, reason))| {
+                                Some((engine.host().live.get(key)?.clone(), *cost, reason.clone()))
+                            })
+                            .collect();
                         self.oracle.note_reconciled_or_flushed_spend(&engine);
                         self.oracle.last_wal_replay = None;
                         self.oracle.check_safety(&engine, false);
@@ -3157,6 +2932,20 @@ impl Simulator {
                                     worker_epoch: unit.worker_epoch,
                                     spent_cost_micros: cost_micros,
                                     retryable: false,
+                                    reason,
+                                    is_zombie: false,
+                                },
+                            );
+                        }
+                        for (unit, cost_micros, reason) in retryable_but_on {
+                            self.schedule(
+                                t + 20,
+                                SimEvent::DeliverFailure {
+                                    node: unit.node,
+                                    attempt: unit.attempt,
+                                    worker_epoch: unit.worker_epoch,
+                                    spent_cost_micros: cost_micros,
+                                    retryable: true,
                                     reason,
                                     is_zombie: false,
                                 },
@@ -3351,16 +3140,6 @@ fn claude_429_storm() {
 }
 
 #[test]
-fn silent_stall() {
-    run_seed_batch(Scenario::SilentStall, 0x5005_0001, 30);
-}
-
-#[test]
-fn worker_epoch_fence() {
-    run_seed_batch(Scenario::WorkerEpochFence, 0x6006_0001, 30);
-}
-
-#[test]
 fn enospc_floor() {
     run_seed_batch(Scenario::EnospcFloor, 0x7007_0001, 30);
 }
@@ -3412,7 +3191,6 @@ fn would_block_storage_full_and_small_node_bypass() {
         },
         budget_cap: 10_000,
         max_retries: 0, // zero retries: WouldBlock MUST NOT penalize retry_counts or fail node!
-        stall_timeout_ms: 5_000,
         disk_floor_bytes: 1_000,
         disk_resume_bytes: 2_000,
         backoff_base_ms: 500,
@@ -3434,7 +3212,7 @@ fn would_block_storage_full_and_small_node_bypass() {
         0,
     )
     .unwrap();
-    let mut oracle = SimOracle::new(Scenario::EnospcFloor, 0x0B10_C001, plan, cfg, 100, true);
+    let mut oracle = SimOracle::new(Scenario::EnospcFloor, 0x0B10_C001, plan, cfg, true);
     oracle.note_event(0, 0, "would_block_storage_full init".into());
     oracle.check_safety(&engine, false);
 
@@ -3526,7 +3304,6 @@ fn wal_torn_cut_every_byte() {
         },
         budget_cap: 10_000,
         max_retries: 2,
-        stall_timeout_ms: 5_000,
         disk_floor_bytes: 1_000,
         disk_resume_bytes: 2_000,
         backoff_base_ms: 500,
@@ -3551,7 +3328,6 @@ fn wal_torn_cut_every_byte() {
         0xCAFE_BABE,
         plan.clone(),
         cfg.clone(),
-        100,
         false,
     );
     oracle.note_event(0, 10, "wal_torn_cut_every_byte setup".into());
@@ -3570,7 +3346,9 @@ fn wal_torn_cut_every_byte() {
     assert_eq!(engine.tick(40).unwrap().admitted, 1);
     oracle.check_safety(&engine, false);
 
-    assert_eq!(engine.on_worker_reconnect("mac", 50).unwrap(), 1);
+    assert!(engine
+        .on_attempt_failed(1, 3, 0, 0, true, "transient_test", 50)
+        .unwrap());
     oracle.check_safety(&engine, false);
 
     assert_eq!(engine.tick(60).unwrap().admitted, 1);
@@ -3578,7 +3356,7 @@ fn wal_torn_cut_every_byte() {
     assert!(engine
         .host_mut()
         .record_effect_complete(1, 4, 450, "h1".into()));
-    assert!(engine.on_completion(1, 4, 1, 450, "h1".into(), 70).unwrap());
+    assert!(engine.on_completion(1, 4, 0, 450, "h1".into(), 70).unwrap());
     oracle.truth_budget_spent += 450;
     oracle.check_safety(&engine, false);
 
@@ -3593,7 +3371,6 @@ fn wal_torn_cut_every_byte() {
     let wal_text = std::str::from_utf8(&full_bytes).expect("WAL must be UTF-8");
     for required_type in [
         "\"type\":\"header\"",
-        "\"type\":\"epoch_fence\"",
         "\"type\":\"admit\"",
         "\"type\":\"bind_run\"",
         "\"type\":\"reap\"",
@@ -3899,7 +3676,6 @@ fn mid_cascade_storage_full() {
         },
         budget_cap: 10_000,
         max_retries: 2,
-        stall_timeout_ms: 5_000,
         disk_floor_bytes: 1_000,
         disk_resume_bytes: 2_000,
         backoff_base_ms: 500,
@@ -3918,7 +3694,7 @@ fn mid_cascade_storage_full() {
         0,
     )
     .unwrap();
-    let mut oracle = SimOracle::new(Scenario::EnospcFloor, 0xCA5C_ADE1, plan, cfg, 100, false);
+    let mut oracle = SimOracle::new(Scenario::EnospcFloor, 0xCA5C_ADE1, plan, cfg, false);
     oracle.note_event(0, 0, "mid_cascade_storage_full init".into());
     oracle.check_safety(&engine, false);
 
@@ -3955,115 +3731,6 @@ fn mid_cascade_storage_full() {
 }
 
 #[test]
-fn partial_reconnect_storage_full() {
-    let d_mac = PoolCounts {
-        vm_ram: 1024,
-        claude: 0,
-        codex: 1,
-        agy: 0,
-        inkling: 1,
-    };
-    let plan = PlanIndex::from_specs(
-        "e90c400000000001",
-        vec![
-            NodeSpec {
-                parent: None,
-                demands: d_mac,
-                max_cost_micros: 1_000,
-            },
-            NodeSpec {
-                parent: None,
-                demands: d_mac,
-                max_cost_micros: 1_000,
-            },
-            NodeSpec {
-                parent: None,
-                demands: d_mac,
-                max_cost_micros: 1_000,
-            },
-        ],
-    )
-    .unwrap();
-    let cfg = EngineConfig {
-        capacity: PoolCounts {
-            vm_ram: 8192,
-            claude: 2,
-            codex: 4,
-            agy: 2,
-            inkling: 3,
-        },
-        budget_cap: 20_000,
-        max_retries: 4,
-        stall_timeout_ms: 5_000,
-        disk_floor_bytes: 1_000,
-        disk_resume_bytes: 2_000,
-        backoff_base_ms: 500,
-        backoff_max_ms: 4_000,
-        mac_worker_id: "mac".into(),
-        launch_width: 1,
-        no_room_retry_ms: 1,
-        busy_retry_ms: 5_000,
-    };
-    let mut engine = Engine::open(
-        plan.clone(),
-        SimWalStore::new(50_000),
-        SimHost::default(),
-        VecMetricsSink::default(),
-        cfg.clone(),
-        0,
-    )
-    .unwrap();
-    let mut oracle = SimOracle::new(Scenario::WorkerEpochFence, 0xE90C_0001, plan, cfg, 100, true);
-    oracle.note_event(0, 0, "partial_reconnect_storage_full init".into());
-    oracle.check_safety(&engine, false);
-
-    assert_eq!(engine.tick(10).unwrap().admitted, 3);
-    oracle.check_safety(&engine, false);
-
-    engine.wal_mut().store_mut().fail_append_after_n = Some(2);
-    let err = engine.on_worker_reconnect("mac", 50).unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
-    assert_eq!(engine.worker_epoch("mac"), 1);
-    assert_eq!(engine.core().state(0), NodeState::Pending);
-    assert_eq!(engine.core().state(1), NodeState::Active { attempt: 2 });
-    assert_eq!(engine.core().state(2), NodeState::Active { attempt: 3 });
-    assert!(engine.pending_releases().contains_key(&(1, 2)));
-    assert!(!engine.pending_releases().contains_key(&(2, 3)));
-    assert!(!engine.on_heartbeat(2, 3, 60));
-    oracle.check_safety(&engine, true);
-
-    engine.tick(100).unwrap();
-    oracle.check_safety(&engine, false);
-    for node in 0..3 {
-        if let Some(meta) = engine.active_meta().get(&node) {
-            if meta.worker_epoch < engine.worker_epoch("mac") {
-                oracle.fail(&format!(
-                    "stale-epoch Mac attempt not swept on tick: node {node} still at epoch {} < {}",
-                    meta.worker_epoch,
-                    engine.worker_epoch("mac")
-                ));
-            }
-        }
-    }
-
-    for node in 0..3 {
-        let NodeState::Active { attempt } = engine.core().state(node) else {
-            oracle.fail(&format!("expected node {node} Active at epoch 1"));
-        };
-        assert!(engine
-            .host_mut()
-            .record_effect_complete(node, attempt, 200, format!("h{node}")));
-        assert!(engine
-            .on_completion(node, attempt, 1, 200, format!("h{node}"), 200)
-            .unwrap());
-        oracle.truth_budget_spent += 200;
-        oracle.check_safety(&engine, false);
-    }
-    oracle.stale_epoch_probes_checked = 1;
-    oracle.check_liveness(&engine);
-}
-
-#[test]
 fn bind_run_storage_full() {
     let d = PoolCounts {
         vm_ram: 1024,
@@ -4091,7 +3758,6 @@ fn bind_run_storage_full() {
         },
         budget_cap: 10_000,
         max_retries: 2,
-        stall_timeout_ms: 5_000,
         disk_floor_bytes: 1_000,
         disk_resume_bytes: 2_000,
         backoff_base_ms: 500,
@@ -4110,7 +3776,7 @@ fn bind_run_storage_full() {
         0,
     )
     .unwrap();
-    let mut oracle = SimOracle::new(Scenario::EnospcFloor, 0xB1AD_0001, plan.clone(), cfg.clone(), 100, true);
+    let mut oracle = SimOracle::new(Scenario::EnospcFloor, 0xB1AD_0001, plan.clone(), cfg.clone(), true);
     oracle.note_event(0, 0, "bind_run_storage_full init".into());
     oracle.check_safety(&engine, false);
 
@@ -4170,7 +3836,6 @@ fn roots(
         capacity: PoolCounts { vm_ram: 8192, claude: 4, codex: 1, agy: 1, inkling: 1 },
         budget_cap: 10_000,
         max_retries: 0,
-        stall_timeout_ms: 5_000,
         disk_floor_bytes: 1_000,
         disk_resume_bytes: 2_000,
         backoff_base_ms: 500,
@@ -4183,7 +3848,7 @@ fn roots(
     let (wal, host) = (SimWalStore::new(50_000), SimHost::default());
     let engine =
         Engine::open(plan.clone(), wal, host, VecMetricsSink::default(), cfg.clone(), 0).unwrap();
-    let oracle = SimOracle::new(Scenario::EnospcFloor, 0xB1AD_0004, plan, cfg, 100, true);
+    let oracle = SimOracle::new(Scenario::EnospcFloor, 0xB1AD_0004, plan, cfg, true);
     (engine, oracle)
 }
 
@@ -4229,20 +3894,6 @@ fn launches_overlap_up_to_the_width_and_the_next_begins_when_one_ends() {
     assert_eq!(engine.active_meta()[&1].run_name.as_deref(), Some("r0001"));
     assert_eq!(engine.active_meta()[&0].run_name, None);
     assert_eq!(engine.host().most_in_flight, 2);
-}
-
-#[test]
-fn an_attempt_being_launched_is_not_stopped_as_stalled() {
-    let (mut engine, mut oracle) = four_roots(4);
-    engine.host_mut().slow_launches = true;
-    engine.tick(10).unwrap();
-    let report = engine.tick(20_000).unwrap();
-    oracle.check_safety(&engine, false);
-    assert_eq!((report.stalled_reaped, report.stalled_failed), (0, 0));
-    engine.host_mut().end_launch((0, 1));
-    engine.tick(20_100).unwrap();
-    oracle.check_safety(&engine, false);
-    assert_eq!(engine.active_meta()[&0].last_heartbeat_ms, 20_100, "its time starts now");
 }
 
 #[test]
@@ -4412,8 +4063,6 @@ fn regression_seeds() {
         (Scenario::TornWalTail, 0x0000_0000_0000_0002),
         (Scenario::ZombieStaleReply, 0x0000_0000_0000_0003),
         (Scenario::Claude429Storm, 0x0000_0000_0000_0004),
-        (Scenario::SilentStall, 0x0000_0000_0000_0005),
-        (Scenario::WorkerEpochFence, 0x0000_0000_0000_0006),
         (Scenario::EnospcFloor, 0x0000_0000_0000_0007),
         (Scenario::BudgetCap, 0x0000_0000_0000_0008),
         (Scenario::ChaosAll7, 0xdead_beef_cafe_0001),
@@ -4442,7 +4091,7 @@ fn repro_env() {
     };
     let scenario = Scenario::from_name(scen_name.trim()).unwrap_or_else(|| {
         panic!(
-            "unknown LAB_SIM_SCENARIO='{scen_name}' (valid: post_effect_crash, torn_wal_tail, zombie_stale_reply, claude_429_storm, silent_stall, worker_epoch_fence, enospc_floor, budget_cap, chaos_all_7)"
+            "unknown LAB_SIM_SCENARIO='{scen_name}' (valid: post_effect_crash, torn_wal_tail, zombie_stale_reply, claude_429_storm, enospc_floor, budget_cap, chaos_all_7)"
         )
     });
     let seed = parse_seed_str(&seed_str);

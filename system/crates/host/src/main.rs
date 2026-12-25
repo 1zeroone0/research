@@ -14,10 +14,10 @@ mod run_plan;
 mod test_machine;
 
 use lab_engine::engine::{persist_plan_json, run_wal_verify};
-use lab_primitives::{constants::LAB_STATE_ROOT, io::io_error, validate::parse_run_number};
+use lab_primitives::{constants::LAB_STATE_ROOT, io::io_error};
 use std::{env, io, path::Path};
 
-const USAGE: &str = "usage: lab-host lab ... | agent | execute RUN AGENT SOCKET LOG ABOUT | share SOCKET DIR | queue DIR | receive FILE | sync SOCKET | copy SOCKET FROM TO | halt SOCKET | keep | run PLAN | wal-verify PLAN WAL | create | start RUN | status | ask RUN AGENT N";
+const USAGE: &str = "usage: lab-host lab ... | agent | execute RUN AGENT SOCKET LOG ABOUT | share SOCKET DIR | queue DIR | receive FILE | sync SOCKET | copy SOCKET FROM TO | halt SOCKET | keep | run PLAN | wal-verify PLAN WAL | create | status";
 
 extern "C" fn exit_clean_on_signal(_sig: libc::c_int) {
     // SAFETY: `_exit` is async-signal-safe; used when PID 1 of a `PrivatePIDs=yes` daemon stops.
@@ -90,19 +90,7 @@ fn main() {
             ["run", plan] => run_plan::run_plan(plan),
             ["wal-verify", plan, wal] => run_wal_verify(plan, wal),
             ["create"] => computer::create_run(io::stdin()).map(|run| println!("{run}")),
-            ["start", run] => parse_run_number(run)
-                .and_then(|_| computer::start_run(run, None))
-                .map(|s| println!("{}", if s == computer::Started::On { "on" } else { "no room" })),
             ["status"] => computer::collect_runs_status().map(|s| println!("{s}")),
-            ["ask", run, agent, n] => parse_run_number(run)
-                .and_then(|_| {
-                    computer::prepare_agent_request_lines(
-                        run,
-                        agent,
-                        n.parse().map_err(io::Error::other)?,
-                    )
-                })
-                .map(|s| println!("{s}")),
             _ => Err(io_error(USAGE)),
         }
     };

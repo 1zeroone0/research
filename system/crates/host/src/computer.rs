@@ -1359,23 +1359,6 @@ pub fn wait_while_starting(run_name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Newline-delimited CLI wrapper around `prepare_agent_request` for `lab-host ask`.
-pub fn prepare_agent_request_lines(run_name: &str, agent: &str, n: usize) -> io::Result<String> {
-    wait_while_starting(run_name)?;
-    let _lock = acquire_lab_lock()?;
-    let s = prepare_agent_request(run_name, agent, n)?;
-    Ok([
-        s.cli,
-        s.model,
-        s.effort,
-        if s.continues { "yes" } else { "no" }.to_owned(),
-        s.minutes
-            .map_or_else(|| "none".to_owned(), |m| m.to_string()),
-        s.about,
-    ]
-    .join("\n"))
-}
-
 #[cfg(all(test, target_os = "macos"))]
 #[path = "computer_machine_tests.rs"]
 mod machine_tests;

@@ -283,7 +283,7 @@ fn index(plan: &[Planned]) -> PlanIndex {
     index
 }
 
-/// Opens the engine as `run_plan` does. `max_retries` and `stall_timeout_ms` are also what it uses.
+/// Opens the engine as `run_plan` does. `max_retries` is also what it uses.
 fn open(outside: &Shared, plan: &PlanIndex) -> io::Result<LiveEngine> {
     let known = PlanWal::inspect_existing_locked(outside, plan)?.map(|w| w.active_meta);
     outside.0.borrow_mut().attempts =
@@ -297,7 +297,6 @@ fn open(outside: &Shared, plan: &PlanIndex) -> io::Result<LiveEngine> {
             inkling: 1,
         },
         max_retries: 1,
-        stall_timeout_ms: u64::MAX / 4,
         ..EngineConfig::default()
     };
     Engine::open(plan.clone(), outside.clone(), outside.clone(), NoMetrics, config, 1)

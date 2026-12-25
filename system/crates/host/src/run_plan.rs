@@ -225,11 +225,7 @@ pub fn estimate_attempt_cost_micros(
     if total == 0 && c.is_complete() {
         total = spec.max_cost_micros;
     }
-    if spec.max_cost_micros > 0 {
-        total.min(spec.max_cost_micros)
-    } else {
-        total
-    }
+    total
 }
 
 /// Rejects plans containing any node that can never fit within host slices, pool capacities,
@@ -654,7 +650,6 @@ impl PlanRun {
             capacity,
             budget_cap,
             max_retries: 1, // of a failed launch only: see EngineConfig
-            stall_timeout_ms: u64::MAX / 4, // never: research work has no time limit
             disk_floor_bytes,
             disk_resume_bytes,
             backoff_base_ms: 5_000,
@@ -1128,5 +1123,8 @@ mod tests {
         };
         let cost = estimate_attempt_cost_micros(&dir.0, "r0001", &c, &spec, &cm);
         assert!(cost >= cm.micros_per_claude_request + cm.micros_per_inkling_job);
+        // Actual cost overruns must not be clipped to max_cost_micros (`PlanCore` tracks overruns).
+        let tight_spec = NodeSpec { max_cost_micros: 1, ..spec };
+        assert_eq!(estimate_attempt_cost_micros(&dir.0, "r0001", &c, &tight_spec, &cm), cost);
     }
 }
