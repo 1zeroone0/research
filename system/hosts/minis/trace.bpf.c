@@ -45,7 +45,8 @@ struct lab_trace_event {
     __u32 daddr_v4;
     __u16 data_len;
     __u8  kind;
-    __u8  _pad[5];
+    __u8  is_cut; /* data has only the start of what was there */
+    __u8  _pad[4];
     char  data[TRACE_EVENT_DATA_BYTES];
 };
 
@@ -85,11 +86,11 @@ static __always_inline struct lab_trace_event *reserve_event(__u8 kind)
     e->daddr_v4 = 0;
     e->data_len = 0;
     e->kind = kind;
+    e->is_cut = 0;
     e->_pad[0] = 0;
     e->_pad[1] = 0;
     e->_pad[2] = 0;
     e->_pad[3] = 0;
-    e->_pad[4] = 0;
     return e;
 }
 
@@ -146,8 +147,10 @@ int tp_sched_exec(void *ctx)
 
     if (read_err)
         inc_drop_counter(DROPS_KEY_READ_ERR);
-    if (truncated)
+    if (truncated) {
+        e->is_cut = 1;
         inc_drop_counter(DROPS_KEY_TRUNCATION);
+    }
 
     bpf_ringbuf_submit(e, 0);
     return 0;
@@ -202,6 +205,7 @@ int kp_do_filp_open(struct pt_regs *ctx)
         return 0;
     }
     if (n == TRACE_EVENT_DATA_BYTES) {
+        e->is_cut = 1;
         inc_drop_counter(DROPS_KEY_TRUNCATION);
     }
     e->data_len = n > 1 ? (__u16)(n - 1) : 0;

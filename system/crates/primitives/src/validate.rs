@@ -71,7 +71,7 @@ pub fn is_valid_checkpoint_name(s: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Strict snapshot name syntax: `^r[0-9]{4}-[0-9]{1,5}$`.
+/// Strict snapshot name syntax: a run name, `-`, and 1 to 5 digits.
 pub fn is_valid_snapshot_name(s: &str) -> bool {
     s.split_once('-').is_some_and(|(run, n)| {
         is_valid_run_name(run)

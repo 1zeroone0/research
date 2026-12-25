@@ -185,6 +185,7 @@ with subtest("the kernel's trace: from the first program, every event, and nothi
     inside(q, "/usr/local/bin/uname -a", True)
     inside(q, "echo hi > /work/traced_file.txt && cat /work/traced_file.txt && ls /conversations", True)
     inside(q, "python3 -c 'import ctypes; fd = ctypes.CDLL(None).syscall(2, b\"/work/traced_file.txt\", 0); ctypes.CDLL(None).close(fd)'", True)
+    inside(q, "x=aaaaaaaaaaaaaaaa; x=$x$x$x$x; x=$x$x$x$x$x; /usr/local/bin/true $x", True)
     inside(q, "pkill bpftrace", False); inside(q, burst, True, t=60); lab("stop", q)
     box.fail(f"pgrep -f 'lab-host receive /srv/lab/runs/{q}/'")
     t = kernel_trace(q).splitlines(); print("\n".join(t[:8]))
@@ -192,7 +193,8 @@ with subtest("the kernel's trace: from the first program, every event, and nothi
     assert sum("open /work/traced_file.txt" in l for l in t) >= 2, "UID 4000 /work file open(2)/openat(2) events missing from eBPF trace"
     assert any("open /conversations" in l for l in t), "UID 4000 /conversations open missing from eBPF trace"
     n = sum(l.endswith(r"exec /usr/local/bin/true\x00") for l in t); assert n == 10000, f"{n} of 10000 recorded ({t[-6:]})"
-    assert "DROPS 0" in t and "READ_ERRORS 0" in t and "TRUNCATIONS 0" in t and "TRACE_STATUS OK" in t and "TRACE_EOF" in t, t[-8:]
+    assert "DROPS 0" in t and "READ_ERRORS 0" in t and "TRUNCATIONS 1" in t and "TRACE_STATUS OK" in t and "TRACE_EOF" in t, t[-8:]
+    cut = [l for l in t if l.endswith("\\...")]; assert len(cut) == 1 and "exec /usr/local/bin/true\\x00aaaa" in cut[0], f"what was too long isn't marked where it is: {cut}"
     lab("stop", a); t = kernel_trace(a); assert "tcp 203.0.113.10:80" in t and "tcp 192.168.1.2:80" in t and "FORGED" not in t.splitlines()
     lab("start", q); box.succeed(f"systemctl kill -s KILL trace@{q}"); box.wait_until_fails(f"systemctl is-active computer@{q}", timeout=15); lab("stop", q)
     box.fail(f"pgrep -f 'lab-host receive /srv/lab/runs/{q}/'")

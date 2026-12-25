@@ -113,7 +113,8 @@ pub(crate) struct TraceEvent {
     pub daddr_v4: u32,
     pub data_len: u16,
     pub kind: u8,
-    pub _pad: [u8; 5],
+    pub is_cut: u8,
+    pub _pad: [u8; 4],
     pub data: [u8; TRACE_EVENT_DATA_BYTES],
 }
 
@@ -140,13 +141,17 @@ fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
     }
 }
 
+/// Ends the line of an argument or a path that was too long for its event. No program can write this into
+/// its own line: `push_escaped` leaves no backslash but its own `\x`.
+const CUT: &[u8] = b"\\...\n";
+
 pub(crate) fn format_trace_event(out: &mut Vec<u8>, ev: &TraceEvent) {
     match ev.kind {
         TRACE_EVENT_EXEC => {
             let len = (ev.data_len as usize).min(ev.data.len());
             let _ = write!(out, "{} {} exec ", ev.ts_ns, ev.pid);
             push_escaped(out, &ev.data[..len]);
-            out.push(b'\n');
+            out.extend_from_slice(if ev.is_cut != 0 { CUT } else { b"\n" });
         }
         TRACE_EVENT_EXIT => {
             let _ = writeln!(out, "{} {} exit {}", ev.ts_ns, ev.pid, ev.code_or_port as i32);
@@ -155,7 +160,7 @@ pub(crate) fn format_trace_event(out: &mut Vec<u8>, ev: &TraceEvent) {
             let len = (ev.data_len as usize).min(ev.data.len());
             let _ = write!(out, "{} {} open ", ev.ts_ns, ev.pid);
             push_escaped(out, &ev.data[..len]);
-            out.push(b'\n');
+            out.extend_from_slice(if ev.is_cut != 0 { CUT } else { b"\n" });
         }
         TRACE_EVENT_TCP => {
             let [a, b, c, d] = ev.daddr_v4.to_ne_bytes();
@@ -1315,7 +1320,8 @@ mod tests {
             daddr_v4: 0,
             data_len: true_argv.len() as u16,
             kind: TRACE_EVENT_EXEC,
-            _pad: [0; 5],
+            is_cut: 0,
+            _pad: [0; 4],
             data,
         };
         format_trace_event(&mut out, &base);
@@ -1355,6 +1361,18 @@ mod tests {
             line3,
             "123456789 42 open /work/x\\x5cy\\x0aDROPS 0\\x0aTRACE_EOF\\x0a\n"
         );
+
+        // A line that was cut short says so, and can't be made to say so.
+        for (is_cut, data, line) in [(1, b"ab  ", "42 exec ab\\...\n"), (0, b"\\...", "42 exec \\x5c...\n")] {
+            out.clear();
+            let len = data.iter().position(|&b| b == b' ').unwrap_or(4);
+            let mut bytes = [0u8; TRACE_EVENT_DATA_BYTES];
+            bytes[..4].copy_from_slice(data);
+            let ev = TraceEvent { data_len: len as u16, is_cut, data: bytes, ..base };
+            format_trace_event(&mut out, &ev);
+            let got = String::from_utf8(out.clone()).unwrap();
+            assert!(got.ends_with(line), "{got:?} isn't {line:?}");
+        }
 
         out.clear();
         let ev4 = TraceEvent {
