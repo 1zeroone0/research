@@ -26,6 +26,8 @@ in {
 }
 ```
 
+Multi-stage experiments put shared splits and gate thresholds in `spec.nix` (injected into `/work/spec.json` for `check.py` and `score.py`), and each later stage names the accepted `snapshot` from the previous one (see `experiments/invalidation/`).
+
 ## Stack
 
 Two physical machines act as one system: a Linux host runs confined coding agents and isolated virtual computers, while a Mac serves Inkling jobs and controls the Linux host one way.
@@ -41,7 +43,7 @@ Two physical machines act as one system: a Linux host runs confined coding agent
 
 | Path | What to inspect |
 |---|---|
-| `experiments/` | Nix plans, predictions, sanitized results, and `check.py` / `score.py` per experiment. |
+| `experiments/` | Pure Nix `spec.nix` and staged plans (`pilot.nix`, `bank.nix`, ...), prompts, sanitized results, and self-tested `check.py` / `score.py`. |
 | `lib/` | Pure-value experiment definitions in `default.nix` and instrumented Inkling runners in `inkling/`. |
 | `system/` | Host configs, Cargo workspace in `crates/` (`rules`, `primitives`, `engine`, `host`, `guest`, `collector`), Verus proofs in `crates/rules/`, and adversarial tests in `tests/`. |
 
@@ -61,8 +63,8 @@ Crash-recovery tests for `lab-host` and `lab-collect`, along with the mutants th
 Requires the Mac and Linux KVM lab:
 
 ```sh
-system/hosts/mac/run.sh NAME        # print plan fingerprint and max cost
-system/hosts/mac/run.sh NAME go     # run on the Linux host
+system/hosts/mac/run.sh NAME[/STAGE]    # print plan fingerprint and max cost
+system/hosts/mac/run.sh NAME[/STAGE] go # run on the Linux host
 cd system && tests/run.sh           # VM breakout and equal-computer checks
 cd system && python3 tests/inkling.py
 ```

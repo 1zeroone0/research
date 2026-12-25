@@ -12,9 +12,9 @@ Collaborator instructions for this repo. Never load in experimental participants
 
 ## Context
 
-- Start from `README.md`, then hydrate from primary state: `git log -n 10 --oneline`, `lib/`, `system/`, `experiments/`.
+- Start from `README.md`, then hydrate from primary state: `git log -n 10 --oneline`, `lib/`, `system/`, and active `experiments/<name>/` (`spec.nix`, staged `.nix` plans, `check.py`, `score.py`).
 - Search prior transcripts, `git log`, and `data/history/` conceptually—not just by keyword—before choosing experiments, graders, or revisiting designs ([Zhang & Khattab](https://alexzhang13.github.io/blog/2026/harness/), [Shao et al.](https://arxiv.org/html/2609.37725v1), [Hatchery](https://hatchery.build/blog/generating-retrieval-algorithms-at-test-time)).
-- Keep working context disposable and theory reconstructable (Naur): current truth in code, tests, and specs; rejected alternatives in commit messages; unstarted ideas in raw transcripts, not summary markdowns.
+- Keep working context disposable and theory reconstructable (Naur): reify active experiment splits, holdouts, and stop rules as pure Nix `spec.nix` plus staged plans (advancing via explicit accepted `snapshot` IDs, never leaking graders or sealed keys into `/work`); keep rejected alternatives in commit messages and unstarted ideas in raw transcripts, not summary markdowns.
 
 ## Principles
 
