@@ -1,17 +1,18 @@
-//! Stateless plan-step decision model and exhaustive state-space test.
+//! Reference model of a plan's steps, for tests only. **Production does not run this.** `lab-host run`
+//! drives `engine::Engine`, which decides what to launch, from `PlanRun::carry_out` in
+//! `host/src/run_plan.rs`, where `ask_next_requests` (with `next_requests`) decides what to ask.
 //!
-//! Each step is decided purely from the plan and the observed state of every computer,
-//! so the stepper can stop anywhere and resume without hidden state.
+//! `next` decides each step from the plan and the observed state of every computer alone, so it can
+//! stop anywhere and resume without hidden state. That makes it small enough to check in every history
+//! of a small plan (below), and it is what the live `Engine` is then held to: `lockstep.rs` runs both
+//! from the same plan and the same computers and requires the same outcome.
+//!
+//! Its policy differs in two ways. A computer that doesn't start is never started again here, while
+//! production launches it once more. And after an ask that fails this gives up the whole computer, while
+//! production gives up that agent only.
 
-use lab_primitives::{
-    io::io_error,
-    schema::{computer_id, validate_definition, RequestState},
-};
-use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io,
-};
+use lab_primitives::schema::RequestState;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct Planned {
     pub id: String,
@@ -104,71 +105,20 @@ pub fn next(
     }
 }
 
-pub fn parse_plan(plan: &Value) -> io::Result<Vec<Planned>> {
-    let computers = plan["computers"]
-        .as_object()
-        .ok_or_else(|| io_error("the plan has no computers"))?;
-    computers
-        .iter()
-        .map(|(name, d)| {
-            validate_definition(d)?;
-            if computer_id(d) != *name {
-                return Err(io_error(format!("{name} is not the id of its definition")));
-            }
-            let parent = d["inherits"]["computer"].as_str().map(str::to_owned);
-            if parent.as_ref().is_some_and(|p| !computers.contains_key(p)) {
-                return Err(io_error(format!(
-                    "{name} inherits from a computer that isn't in the plan"
-                )));
-            }
-            Ok(Planned {
-                id: name.clone(),
-                parent,
-                agents: d["agents"]
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .map(|(a, v)| (a.clone(), v["requests"].as_array().map_or(0, Vec::len)))
-                    .collect(),
-            })
-        })
-        .collect()
-}
-
-pub fn parse_status(bytes: &[u8]) -> io::Result<BTreeMap<String, Seen>> {
-    let v: Vec<Value> = serde_json::from_slice(bytes)?;
-    Ok(v.iter()
-        .map(|c| {
-            (
-                c["id"].as_str().unwrap_or("").to_owned(),
-                Seen {
-                    run: c["run"].as_str().unwrap_or("").to_owned(),
-                    active: c["active"] == true,
-                    agents: c["agents"]
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .map(|(a, v)| {
-                            (
-                                a.clone(),
-                                v["requests"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .map(|r| match r.as_str() {
-                                        Some("running") => RequestState::Running,
-                                        Some("finished") => RequestState::Finished,
-                                        Some(_) => RequestState::Unknown,
-                                        None => RequestState::Failed(r.as_i64().unwrap_or(-1)),
-                                    })
-                                    .collect(),
-                            )
-                        })
-                        .collect(),
-                },
-            )
-        })
-        .collect())
+/// Five computers: a chain of three, one with two agents, and one with none.
+pub fn small_plan() -> Vec<Planned> {
+    let planned = |id: &str, parent: Option<&str>, agents: &[(&str, usize)]| Planned {
+        id: id.into(),
+        parent: parent.map(Into::into),
+        agents: agents.iter().map(|(a, n)| ((*a).into(), *n)).collect(),
+    };
+    vec![
+        planned("a", Some("d"), &[("x", 1)]),
+        planned("b", None, &[("x", 2), ("y", 1)]),
+        planned("c", None, &[]),
+        planned("d", None, &[("x", 2)]),
+        planned("e", Some("a"), &[("x", 1)]),
+    ]
 }
 
 #[cfg(test)]
@@ -181,18 +131,7 @@ mod tests {
     /// computer may die or fail to start at any moment, and there is room for two.
     #[test]
     fn every_history_of_a_small_plan() {
-        let planned = |id: &str, parent: Option<&str>, agents: &[(&str, usize)]| Planned {
-            id: id.into(),
-            parent: parent.map(Into::into),
-            agents: agents.iter().map(|(a, n)| ((*a).into(), *n)).collect(),
-        };
-        let plan = [
-            planned("a", Some("d"), &[("x", 1)]),
-            planned("b", None, &[("x", 2), ("y", 1)]),
-            planned("c", None, &[]),
-            planned("d", None, &[("x", 2)]),
-            planned("e", Some("a"), &[("x", 1)]),
-        ];
+        let plan = small_plan();
         let whole = |p: &Planned, s: &Seen| {
             p.agents
                 .iter()
