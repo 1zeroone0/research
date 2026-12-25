@@ -1182,6 +1182,16 @@ const HOST_MUTANTS: &[Mutant] = &[
         ..PLAIN
     },
     Mutant {
+        id: "M55",
+        desc: "a computer that finished in the old layout counts as failed",
+        file: COMPUTER,
+        test_filter: "run_plan::machine_tests::a_computer_that_finished_in_the_old_layout",
+        expected_reason: "the plan didn't finish 1",
+        real: "    if own.is_dir() { own } else { run_dir.join(\"trace\") }",
+        wrong: "    own",
+        ..PLAIN
+    },
+    Mutant {
         id: "M50",
         desc: "evidence is sealed while its computer is on",
         file: RUN_PLAN,

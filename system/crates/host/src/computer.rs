@@ -300,6 +300,13 @@ fn read_manifest_definition(manifest: &mut File) -> io::Result<Value> {
     Ok(m["definition"].take())
 }
 
+/// Where the trace of an agent is. Runs made before each agent had a folder of its own, which are still
+/// inherited from and reused, have all of it in `trace/`. New ones have the folder from the start.
+fn agent_trace_dir(run_dir: &Path, agent: &str) -> PathBuf {
+    let own = run_dir.join("trace").join(agent);
+    if own.is_dir() { own } else { run_dir.join("trace") }
+}
+
 /// Reads everything about a run that can change after its creation. Never cached.
 fn observe_run(
     dir: &Path,
@@ -314,14 +321,14 @@ fn observe_run(
         .flatten()
         .map(|(a, _)| a)
     {
-        let mut requests = Vec::new();
+        let (mut requests, trace) = (Vec::new(), agent_trace_dir(dir, a));
         while dir
             .join(format!("conversations/{a}/{}-prompt.txt", requests.len() + 1))
             .exists()
         {
             let n = requests.len() + 1;
             let open = active_units.contains(&format!("agent-{run}-{a}-{n}"));
-            let exit_path = dir.join(format!("trace/{a}/{a}-{n}.exit"));
+            let exit_path = trace.join(format!("{a}-{n}.exit"));
             requests.push(
                 match fs::read_to_string(&exit_path).map(|s| s.trim().parse::<i64>()) {
                     Ok(Ok(0)) => RequestState::Finished,
@@ -617,7 +624,7 @@ pub fn collect_runs_status() -> io::Result<Value> {
                 .agents
                 .iter()
                 .map(|(a, reqs)| {
-                    let commands = fs::read_to_string(dir.join(format!("trace/{a}/{a}.jsonl")))
+                    let commands = fs::read_to_string(agent_trace_dir(&dir, a).join(format!("{a}.jsonl")))
                         .map_or(0, |t| t.matches("\"event\":\"invoke\"").count());
                     let said = if reqs.is_empty() {
                         None

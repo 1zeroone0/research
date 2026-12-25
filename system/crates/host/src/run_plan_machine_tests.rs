@@ -350,6 +350,21 @@ fn a_plan_that_no_longer_fits_leaves_nothing_on() {
     is_at_rest(&m);
 }
 
+/// More than 1,500 finished computers have the trace of every agent in one folder.
+#[test]
+fn a_computer_that_finished_in_the_old_layout_is_reused() {
+    let m = machine();
+    does(&m, &format!("run {PLAN}"));
+    let trace = m.path("srv/lab/runs/r0001/trace");
+    for n in 1..=2 {
+        fs::rename(trace.join(format!("a/a-{n}.exit")), trace.join(format!("a-{n}.exit"))).unwrap();
+    }
+    fs::remove_dir(trace.join("a")).unwrap();
+    fs::remove_file(m.path("srv/lab/runs/r0001/evidence.sha256")).unwrap();
+    finishes_in_time(&m, OTHER_PLAN, 1);
+    assert_eq!(m.read("asked"), "r0001-a-1\nr0001-a-2\n");
+}
+
 /// Otherwise the seal would name files that change, or that another process is still writing.
 #[test]
 fn evidence_is_sealed_by_one_at_a_time_and_only_of_a_computer_that_is_off() {
