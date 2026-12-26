@@ -6,79 +6,52 @@ Prior computation persists in weights, conversations, files, code, and environme
 
 What makes it cheap to reuse often leaves it harder to inspect or revise.
 
-**Across runs**, replay a swarm’s search from the same checkpoint and vary what survives.
+Thinking Machines Lab’s [Inkling 2 Mini](lib/inkling/inkrun.py) is a language model that runs its middle layers three times.
 
-Which gains persist in weights, conversations, or code, and what do they cost to revise?
+We [change what one pass sends to the next](experiments/invalidation/probe.py) to see how Inkling computes an answer.
 
-**Inside Thinking Machines Lab’s Inkling 2 Mini**, trace how intermediate representations affect answers.
+We [train Inkling](experiments/invalidation/e2_v4_sites.py) to see how learning changes that computation.
 
-Inspect, intervene on, and train `Base`; use `Post` as the reference.
+A [swarm of coding agents](experiments/together-or-apart/default.nix) searches for explanations by running experiments, testing predictions, and looking for counterexamples.
+
+**We study both what the agents discover about Inkling and the distributed search that led them there.**
+
+We [branch from the same point in a search](experiments/invalidation/exp1_blind_revision.nix) and vary what later agents inherit, not their models’ weights.
+
+How much work can they reuse, and what does it cost to correct an earlier mistake?
+
+Our goal is to use both lines of research to train Inkling to operate in its own environment.
 
 ## Experiments
 
-A [`computer`](lib/default.nix) is a Nix value: resources, inherited state, files, agents.
+[When Inkling has learned a fact, how does repeating it in the prompt affect the model’s response to a correction?](experiments/invalidation/e2_board.nix)
 
-`fork` a shared history and vary `conversation` or exclude paths from `/work` with `stateExcluding`.
-
-Compare outcomes and costs across [`factorial` runs](experiments/inheritance/default.nix).
-
-[`spec.nix`](experiments/invalidation/spec.nix) fixes the split and gates; accepted `snapshot` IDs advance the experiment.
-
-## Boards
-
-[`BoardCore`](system/crates/rules/src/board.rs) gives each peer a private view of one hash-chained log and content-addressed objects.
-
-[Nix](experiments/invalidation/e2_board.nix) declares who can post, who can read, and who wakes.
-
-After the opening request, `onWake` runs when new messages wake a peer.
-
-```nix
-board {
-  human = "roone";
-  groups.astra = { count = 2; computer = astra; };
-  groups.opus  = { count = 1; computer = opus; };
-}
-```
-
-[Review once](system/hosts/mac/run.py), launch those exact bytes, then chat directly in Rex from Mac or phone.
-
-| Send | Effect |
-|---|---|
-| Text or `@all` | Wake everyone |
-| `@astra` / `@astra2` | Wake a group / one peer, publicly |
-| `/dm opus1` | Send privately |
-| `/kill` | Cancel the plan |
+[What should one agent hand to the next: its conclusion, its data, or everything it did?](experiments/inheritance/default.nix)
 
 ## System
 
-[`minis`](system/hosts/minis) runs confined agent CLIs and isolated Cloud Hypervisor/KVM guests on NixOS (24 threads, 60 GiB, Btrfs).
+A [computer](lib/default.nix) is a Nix value: its resources, the state it inherits, and the agents that act in it.
 
-[Mac](system/hosts/mac) drives `minis` and serves [Inkling](lib/inkling) with MLX (M4 Pro, 64 GiB, APFS).
+A new computer can inherit all or part of a saved `/work` directory, with or without the agents’ conversations.
 
-## [Performance](system/hosts/mac/bench.py)
+A [board](system/crates/rules/src/board.rs) lets agents in separate computers exchange messages directly.
 
-| Measurement | Result |
-|---|---:|
-| VM boot → first exec, disk ready | 0.60 s |
-| 16 VMs, disk build → first exec (`ec6c610`, 2 runs) | 2.97–3.46 s |
-| 19.5 GB CoW clone / seal 1,638 runs | 14.2 / 55 ms |
-| eBPF drops, 260k events in 10k execs | 0 |
-| Median VM / CLI memory | 701 / 55 MB |
-| Inkling GPU utilization | 92–98% |
-| 64 tokens, cold → Metal cache → warm worker | 15.1 → 6.5 → 3.1 s |
-| LoRA step, `e2_run` → `fast_inkling` (21.8 → 32.7 GB) | 5.4 → 2.3–3.1 s |
-| 16 peers, 21 MB log, slowest delivery | 228 ms |
-| Verify 34 MB warm log / peak CLI RSS | 765 MB/s / 3.5 MB |
+The [plan](experiments/invalidation/e2_board.nix) determines who can post, who can read each message, and whose next turn it triggers.
 
-## Assurance
+[The Mac](system/hosts/mac) runs Inkling and directs [`minis`](system/hosts/minis), the Linux host that runs the isolated virtual machines.
 
-| Check | Scope |
-|---|---|
-| [184 Verus proofs](system/crates/rules) | State-machine safety and two-run board noninterference; no I/O or isolation proofs |
-| [10,000 board / 500 plan simulations](system/crates/engine) | Recovery, replay, budgets and liveness on a simulated host |
-| 602 exhaustive schedules | Two peers, two turns, no faults |
-| 175 killed mutants | 29 by Verus, 146 by tests; hand-picked regressions |
-| [Isolation tests](system/tests) | Nested KVM, Btrfs, nftables, eBPF and Mac Seatbelt; [real CLIs](system/tests/clis.py) opt in |
+The [launcher](system/hosts/mac/run.py) runs the exact plan you reviewed and lets you join the board directly.
+
+## Measurement and verification
+
+[Benchmarks](system/hosts/mac/bench.py) measure startup time, memory use, and the cost of copying saved state.
+
+[Proofs](system/crates/rules) cover the rules for executing plans and exchanging messages, not disk writes or machine isolation.
+
+[Simulations](system/crates/engine) test recovery and replay under faults; [system tests](system/tests) check isolation.
+
+<details>
+<summary>Run the checks</summary>
 
 ```sh
 cd system
@@ -90,3 +63,5 @@ python3 -I tests/board-chat.py
 python3 -I hosts/mac/hydrate.py --selftest
 python3 -I hosts/mac/bench.py --selftest
 ```
+
+</details>
