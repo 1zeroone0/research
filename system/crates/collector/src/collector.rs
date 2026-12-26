@@ -2410,6 +2410,7 @@ def serve_loop():
     peak_mb = int(mx.get_peak_memory() // (1024 * 1024))
     os.write(ack_fd, f"0 {active_mb} {peak_mb}\n".encode("ascii"))
 
+    baseline_active_mb = None
     prev_resp = None
     while True:
         ready, _, _ = select.select([0], [], [], lease if lease > 0 else None)
@@ -2443,9 +2444,15 @@ def serve_loop():
         prev_resp = resp_path
         peak_mb = int(mx.get_peak_memory() // (1024 * 1024))
         del resp
-        gc.collect()
+        gc.collect(0)
         mx.clear_cache()
         active_mb = int(mx.get_active_memory() // (1024 * 1024))
+        if baseline_active_mb is None:
+            baseline_active_mb = active_mb
+        elif active_mb > baseline_active_mb:
+            gc.collect()
+            mx.clear_cache()
+            active_mb = int(mx.get_active_memory() // (1024 * 1024))
         os.write(ack_fd, f"{seq} {active_mb} {peak_mb}\n".encode("ascii"))
 
 
@@ -3080,8 +3087,13 @@ impl TurnWorker {
 
         let mut last_rusage = self.sample_live_rusage();
         let mut last_gpu_ns = self.prev_gpu_ns;
-        if let Some(g) = self.sample_live_gpu_ns() {
-            last_gpu_ns = last_gpu_ns.max(g);
+        // On warm turns (`seq >= 2`), `prev_gpu_ns` already holds the post-ack GPU counter
+        // from the prior turn while the worker slept in `select()`, avoiding a ~15 ms pre-turn
+        // `ioreg` subprocess spawn on the critical path.
+        if seq == 1 {
+            if let Some(g) = self.sample_live_gpu_ns() {
+                last_gpu_ns = last_gpu_ns.max(g);
+            }
         }
 
         let cmd_line = format!("{seq}\n");
@@ -4138,6 +4150,21 @@ impl InklingCollector {
         used
     }
 
+    fn parked_worker_run(&self) -> Option<String> {
+        let w = self.worker.take()?;
+        let run = w.key.run.clone();
+        self.worker.set(Some(w));
+        Some(run)
+    }
+
+    /// Parses valid `(run, id)` lines from `job-list` and prioritizes jobs whose `run` matches
+    /// the currently parked `TurnWorker` so multi-run sweeps reuse the warm worker before evicting
+    /// it. Preserves relative order within both partitions and answers every job in `listed`.
+    fn order_listed_jobs<'a>(&self, listed: &'a str) -> Vec<(&'a str, &'a str)> {
+        let parked = self.parked_worker_run();
+        order_listed_jobs_for_run(listed, parked.as_deref())
+    }
+
     /// Answers the jobs that `job-list` named, one after another. One that fails stays listed, to be
     /// tried again later, and doesn't hold up the others. Returns how many were answered, and the last
     /// error of the others. It is an error itself if no more can be answered under `epoch`.
@@ -4148,14 +4175,7 @@ impl InklingCollector {
         epoch: &mut u64,
     ) -> io::Result<(usize, Option<io::Error>)> {
         let (mut answered, mut failed) = (0, None);
-        for line in listed.lines() {
-            let mut w = line.split_whitespace();
-            let (Some(run), Some(id)) = (w.next(), w.next()) else {
-                continue;
-            };
-            if !is_valid_hex16(id) || !is_valid_run_name(run) {
-                continue;
-            }
+        for (run, id) in self.order_listed_jobs(listed) {
             while !self.memory_is_healthy() {
                 if let Some(w) = self.worker.take() {
                     drop(w);
@@ -4354,6 +4374,35 @@ impl InklingCollector {
     }
 }
 
+/// Parses valid `(run, id)` lines from `job-list` and puts jobs for `parked_run` first while
+/// preserving relative order within both partitions (zero starvation, zero cross-run sharing).
+fn order_listed_jobs_for_run<'a>(listed: &'a str, parked_run: Option<&str>) -> Vec<(&'a str, &'a str)> {
+    let mut all: Vec<(&'a str, &'a str)> = listed
+        .lines()
+        .filter_map(|line| {
+            let mut w = line.split_whitespace();
+            let (Some(run), Some(id)) = (w.next(), w.next()) else {
+                return None;
+            };
+            (is_valid_hex16(id) && is_valid_run_name(run)).then_some((run, id))
+        })
+        .collect();
+    if let Some(parked) = parked_run {
+        let mut matching = Vec::new();
+        let mut others = Vec::with_capacity(all.len());
+        for item in all.drain(..) {
+            if item.0 == parked {
+                matching.push(item);
+            } else {
+                others.push(item);
+            }
+        }
+        matching.extend(others);
+        return matching;
+    }
+    all
+}
+
 /// Resource accounting parsed from `/usr/bin/time -l` alongside sampled AGX GPU nanoseconds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RusageCost {
@@ -4477,7 +4526,27 @@ pub fn sample_agx_gpu_time_ns(timer: u32) -> Option<u64> {
     sample_agx_gpu_time_ns_for_pid(pid)
 }
 
+/// Checks macOS VM memory pressure level (`1` == normal) directly via `sysctlbyname(3)`
+/// (~2 us vs spawning `/usr/sbin/sysctl` on every job).
+#[cfg(target_os = "macos")]
+pub fn is_mac_memory_healthy() -> bool {
+    let mut level: libc::c_int = 0;
+    let mut len: libc::size_t = std::mem::size_of::<libc::c_int>();
+    // SAFETY: NUL-terminated sysctl MIB name and valid writable `c_int` buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            b"kern.memorystatus_vm_pressure_level\0".as_ptr().cast(),
+            (&mut level as *mut libc::c_int).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0 && len == std::mem::size_of::<libc::c_int>() && level == 1
+}
+
 /// Checks macOS VM memory pressure level (`1` == normal).
+#[cfg(not(target_os = "macos"))]
 pub fn is_mac_memory_healthy() -> bool {
     let level = Command::new("/usr/sbin/sysctl")
         .args(["-n", "kern.memorystatus_vm_pressure_level"])
@@ -6010,5 +6079,54 @@ mod tests {
         mac_os::rename_swap(&a, &b).unwrap();
         assert_eq!(fs::read_to_string(b.join("tag")).unwrap(), "new");
         assert_eq!(fs::read_to_string(a.join("tag")).unwrap(), "old");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn is_mac_memory_healthy_matches_sysctl_cli() {
+        let cli = Command::new("/usr/sbin/sysctl")
+            .args(["-n", "kern.memorystatus_vm_pressure_level"])
+            .output()
+            .expect("sysctl should run on macOS");
+        let cli_healthy = String::from_utf8_lossy(&cli.stdout).trim() == "1";
+        assert_eq!(is_mac_memory_healthy(), cli_healthy);
+    }
+
+    #[test]
+    fn order_listed_jobs_for_run_prioritizes_parked_run_and_preserves_order() {
+        let listed = "\
+r0001 1111111111111111\n\
+invalid-line\n\
+r0002 2222222222222222\n\
+r0003 3333333333333333\n\
+r0002 4444444444444444\n\
+r0001 nothex\n";
+        assert_eq!(
+            order_listed_jobs_for_run(listed, None),
+            vec![
+                ("r0001", "1111111111111111"),
+                ("r0002", "2222222222222222"),
+                ("r0003", "3333333333333333"),
+                ("r0002", "4444444444444444"),
+            ]
+        );
+        assert_eq!(
+            order_listed_jobs_for_run(listed, Some("r0002")),
+            vec![
+                ("r0002", "2222222222222222"),
+                ("r0002", "4444444444444444"),
+                ("r0001", "1111111111111111"),
+                ("r0003", "3333333333333333"),
+            ]
+        );
+        assert_eq!(
+            order_listed_jobs_for_run(listed, Some("r9999")),
+            vec![
+                ("r0001", "1111111111111111"),
+                ("r0002", "2222222222222222"),
+                ("r0003", "3333333333333333"),
+                ("r0002", "4444444444444444"),
+            ]
+        );
     }
 }

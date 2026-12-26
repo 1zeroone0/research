@@ -9,6 +9,7 @@ Modes:
   bench.py --selftest
   bench.py --mode logs [--runs-sample 12] [--out report.json]
   bench.py --mode local [--quick] [--base-weights PATH] [--out report.json]
+  bench.py --mode fanout [--count 16] [--go] [--keep-runs] [--out report.json]
   bench.py --mode markdown [report.json]
   bench.py diff A.json B.json
   bench.py --mode diff A.json B.json
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -28,6 +30,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -919,6 +922,331 @@ def run_mode_local(
     )
 
 
+# --------------------------------------------------------------------------- Mode: fanout (16-VM Fan-Out Harness)
+def canonical_computer_id(defn: dict[str, Any]) -> str:
+    """16-hex content-addressed ID matching `lab_primitives::schema::computer_id` and `lib/default.nix`."""
+    raw = json.dumps(defn, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def build_fanout_plan(
+    count: int = 16,
+    *,
+    tag: str | None = None,
+    memory_gb: int = 1,
+    processors: int = 2,
+    disk_gb: int = 1,
+    minutes: int = 5,
+) -> dict[str, Any]:
+    """Construct a reproducible N-VM shell fan-out plan (apples-to-apples with the README 8.6 s row).
+
+    Each computer gets a distinct `sample` (1..count) and a shared unique `work.bench_tag` so every
+    benchmark run builds fresh disks via `make@` rather than reusing cached runs.
+    """
+    if count < 1 or count > 64:
+        raise ValueError(f"fanout count must be in 1..=64, got {count}")
+    bench_tag = tag or f"fanout-{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    computers: dict[str, dict[str, Any]] = {}
+    for sample in range(1, count + 1):
+        defn = {
+            "agents": {
+                "main": {
+                    "cli": "shell",
+                    "effort": "none",
+                    "model": "none",
+                    "requests": ["true"],
+                }
+            },
+            "conversation": False,
+            "disk": int(disk_gb),
+            "inherits": None,
+            "inkling": 0,
+            "memory": int(memory_gb),
+            "minutes": int(minutes),
+            "network": "none",
+            "processors": int(processors),
+            "sample": sample,
+            "work": {"bench_tag": bench_tag},
+        }
+        cid = canonical_computer_id(defn)
+        computers[cid] = defn
+    assert len(computers) == count, "duplicate computer IDs in fan-out plan"
+    plan_id = canonical_computer_id(computers)
+    return {
+        "name": f"bench-fanout-{count}",
+        "id": plan_id,
+        "computers": computers,
+        "bench_tag": bench_tag,
+        "vm_memory_budget_mb_total": count * (int(memory_gb) * 1024 + 512),
+    }
+
+
+def summarize_fanout_observations(raw: dict[str, Any]) -> dict[str, Any]:
+    """Aggregate per-VM fan-out observations into apples-to-apples timing milestones."""
+    count = int(raw["count"])
+    vms = list(raw.get("vms") or [])
+    created_s = sorted(float(v["created_s"]) for v in vms if v.get("created_s") is not None)
+    first_ask_s = sorted(float(v["first_ask_s"]) for v in vms if v.get("first_ask_s") is not None)
+    finished_s = sorted(float(v["finished_s"]) for v in vms if v.get("finished_s") is not None)
+    create_to_ask_s = [
+        max(0.0, float(v["first_ask_s"]) - float(v["created_s"]))
+        for v in vms
+        if v.get("created_s") is not None and v.get("first_ask_s") is not None
+    ]
+    boot_to_exec_s = [
+        float(v["boot_to_exec_s"])
+        for v in vms
+        if v.get("boot_to_exec_s") is not None and 0.0 <= float(v["boot_to_exec_s"]) <= 3600.0
+    ]
+    wave1_idx = min(8, len(first_ask_s)) - 1
+    return dict(
+        ok=bool(raw.get("ok", False)) and len(first_ask_s) == count,
+        count=count,
+        plan_id=raw.get("plan_id"),
+        bench_tag=raw.get("bench_tag"),
+        pre_existing_active_computers=raw.get("pre_existing_active_computers"),
+        lab_slice_memory_max_mb=raw.get("lab_slice_memory_max_mb"),
+        observed_created=len(created_s),
+        observed_first_ask=len(first_ask_s),
+        observed_finished=len(finished_s),
+        to_first_ask_first_s=round(first_ask_s[0], 3) if first_ask_s else None,
+        to_first_ask_wave1_s=round(first_ask_s[wave1_idx], 3) if first_ask_s and wave1_idx >= 0 else None,
+        to_first_ask_p50_s=round(float(quantile(first_ask_s, 0.5)), 3) if first_ask_s else None,
+        to_first_ask_all_s=round(first_ask_s[-1], 3) if len(first_ask_s) == count else None,
+        to_all_created_s=round(created_s[-1], 3) if len(created_s) == count else None,
+        to_all_finished_s=round(finished_s[-1], 3) if len(finished_s) == count else None,
+        to_plan_complete_s=round(float(raw["plan_complete_s"]), 3) if raw.get("plan_complete_s") is not None else None,
+        per_vm_create_to_ask_s=summarize_series(create_to_ask_s, digits=3),
+        per_vm_boot_to_exec_s=summarize_series(boot_to_exec_s, digits=3),
+        discarded_runs=bool(raw.get("discarded_runs", False)),
+        runs=sorted(str(v["run"]) for v in vms if v.get("run")),
+        error=raw.get("error"),
+    )
+
+
+_REMOTE_FANOUT_SCRIPT = r"""import json, os, subprocess, sys, time
+from pathlib import Path
+
+payload = json.loads(sys.stdin.read())
+plan_json = json.dumps({"name": payload["name"], "id": payload["id"], "computers": payload["computers"]})
+target_ids = set(payload["computers"].keys())
+plan_id = payload["id"]
+count = len(target_ids)
+keep_runs = bool(payload.get("keep_runs", False))
+timeout_s = float(payload.get("timeout_s", 180.0))
+lab_bin = payload.get("lab_bin", "/run/current-system/sw/bin/lab")
+runs_root = Path("/srv/lab/runs")
+plans_root = Path("/srv/lab/plans")
+
+def sh(cmd, inp=None):
+    return subprocess.run(cmd, input=inp, capture_output=True, text=True)
+
+sl = sh(["systemctl", "show", "-P", "MemoryMax", "lab.slice"])
+lab_slice_mb = (int(sl.stdout.strip()) >> 20) if sl.returncode == 0 and sl.stdout.strip().isdigit() else None
+pre_active = len([p for p in Path("/run/lab").iterdir() if p.is_dir()]) if Path("/run/lab").is_dir() else 0
+
+t0_wall = time.time()
+t0 = time.monotonic()
+vms = {}
+seen_dirs = set()
+for ent in runs_root.iterdir():
+    if ent.name.startswith("r"):
+        seen_dirs.add(ent.name)
+
+error = None
+plan_complete_s = None
+discarded = False
+try:
+    sub = sh([lab_bin, "run"], inp=plan_json)
+    if sub.returncode != 0:
+        raise RuntimeError(f"lab run failed ({sub.returncode}): {sub.stderr.strip()}")
+    deadline = t0 + timeout_s
+    while time.monotonic() < deadline:
+        now = time.monotonic() - t0
+        for ent in runs_root.iterdir():
+            name = ent.name
+            if not name.startswith("r") or name in seen_dirs:
+                continue
+            mf = ent / "manifest.json"
+            if not mf.is_file():
+                continue
+            try:
+                m = json.loads(mf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            seen_dirs.add(name)
+            cid = m.get("id")
+            if cid in target_ids and cid not in vms:
+                st_m = mf.stat()
+                vms[cid] = {
+                    "cid": cid,
+                    "run": name,
+                    "dir": str(ent),
+                    "created_epoch": float(m.get("created") or st_m.st_mtime),
+                    "created_s": max(0.0, st_m.st_mtime - t0_wall),
+                    "first_ask_s": None,
+                    "finished_s": None,
+                    "boot_to_exec_s": None,
+                }
+        for v in vms.values():
+            ent = Path(v["dir"])
+            if v["first_ask_s"] is None:
+                pr = ent / "conversations" / "main" / "1-prompt.txt"
+                if pr.is_file():
+                    v["first_ask_s"] = max(0.0, pr.stat().st_mtime - t0_wall)
+            if v["finished_s"] is None:
+                ex = ent / "trace" / "main" / "main-1.exit"
+                if ex.is_file():
+                    v["finished_s"] = max(0.0, ex.stat().st_mtime - t0_wall)
+        plan_on = (plans_root / f"{plan_id}.on").exists()
+        if not plan_on and len(vms) == count and all(v["finished_s"] is not None for v in vms.values()):
+            st = sh(["systemctl", "-q", "is-active", f"plan@{plan_id}"])
+            if st.returncode != 0:
+                plan_complete_s = time.monotonic() - t0
+                break
+        time.sleep(0.025)
+    else:
+        error = f"timeout after {timeout_s}s ({len(vms)}/{count} created)"
+
+    # Parse exact first kernel exec timestamp per VM after completion.
+    for v in vms.values():
+        kf = Path(v["dir"]) / "trace" / "kernel.txt"
+        if kf.is_file():
+            for line in kf.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line and line[0].isdigit():
+                    tok = line.split(" ", 1)[0]
+                    if tok.isdigit() and len(tok) >= 18:
+                        v["boot_to_exec_s"] = round(int(tok) / 1e9 - v["created_epoch"], 3)
+                        break
+except Exception as exc:
+    error = str(exc)
+finally:
+    if not keep_runs:
+        if (plans_root / f"{plan_id}.on").exists():
+            sh([lab_bin, "cancel", plan_id])
+        all_ok = True
+        for v in vms.values():
+            r = sh([lab_bin, "discard", v["run"]])
+            if r.returncode != 0:
+                all_ok = False
+        discarded = all_ok and bool(vms)
+
+out = {
+    "ok": error is None and plan_complete_s is not None,
+    "count": count,
+    "plan_id": plan_id,
+    "bench_tag": payload.get("bench_tag"),
+    "pre_existing_active_computers": pre_active,
+    "lab_slice_memory_max_mb": lab_slice_mb,
+    "plan_complete_s": plan_complete_s,
+    "discarded_runs": discarded,
+    "error": error,
+    "vms": [{k: v[k] for k in ("cid", "run", "created_s", "first_ask_s", "finished_s", "boot_to_exec_s")} for v in vms.values()],
+}
+print(json.dumps(out))
+"""
+
+
+def run_mode_fanout(
+    repo: Path,
+    *,
+    count: int = 16,
+    go: bool = False,
+    remote: str = "minis",
+    keep_runs: bool = False,
+    tag: str | None = None,
+    timeout_s: float = 180.0,
+    from_raw: Path | None = None,
+) -> dict[str, Any]:
+    """Preview (default) or run (`--go`) a reproducible N-VM fan-out benchmark on `minis`."""
+    t0 = time.perf_counter()
+    if from_raw is not None:
+        raw = json.loads(from_raw.read_text(encoding="utf-8"))
+        summary = summarize_fanout_observations(raw)
+        return dict(
+            **collect_meta(repo),
+            mode="fanout",
+            dry_run=False,
+            remote=str(from_raw),
+            elapsed_sec=round(time.perf_counter() - t0, 3),
+            fanout=summary,
+        )
+
+    plan = build_fanout_plan(count=count, tag=tag)
+    if not go:
+        return dict(
+            **collect_meta(repo),
+            mode="fanout",
+            dry_run=True,
+            remote=remote,
+            elapsed_sec=round(time.perf_counter() - t0, 3),
+            fanout_preview=dict(
+                count=count,
+                plan_id=plan["id"],
+                bench_tag=plan["bench_tag"],
+                vm_memory_budget_mb_total=plan["vm_memory_budget_mb_total"],
+                keep_runs=keep_runs,
+                computer_ids=sorted(plan["computers"].keys()),
+                command=f"python3 system/hosts/mac/bench.py --mode fanout --count {count} --go --out fanout.json",
+            ),
+        )
+
+    wire_payload = dict(
+        name=plan["name"],
+        id=plan["id"],
+        computers=plan["computers"],
+        bench_tag=plan["bench_tag"],
+        keep_runs=keep_runs,
+        timeout_s=timeout_s,
+    )
+    proc = subprocess.run(
+        ["/usr/bin/ssh", "-o", "BatchMode=yes", remote, "sudo", "-n", "python3", "-c", _REMOTE_FANOUT_SCRIPT],
+        input=json.dumps(wire_payload),
+        capture_output=True,
+        text=True,
+        timeout=timeout_s + 60.0,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"remote fan-out benchmark failed ({proc.returncode}): {proc.stderr.strip()}")
+    last_json = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.strip().startswith("{")), None)
+    if last_json is None:
+        raise RuntimeError(f"remote fan-out benchmark emitted no JSON: {proc.stdout[-500:]}")
+    raw = json.loads(last_json)
+    summary = summarize_fanout_observations(raw)
+    return dict(
+        **collect_meta(repo),
+        mode="fanout",
+        dry_run=False,
+        remote=remote,
+        elapsed_sec=round(time.perf_counter() - t0, 3),
+        fanout=summary,
+    )
+
+
+def format_fanout_summary(rep: dict[str, Any]) -> str:
+    if rep.get("dry_run"):
+        pv = rep["fanout_preview"]
+        return "\n".join([
+            f"=== rsc bench --mode fanout (DRY RUN — pass --go to execute on {rep['remote']}) | HEAD={rep['git_head']} ===",
+            f"  plan_id            : {pv['plan_id']} ({pv['count']} shell VMs, bench_tag={pv['bench_tag']})",
+            f"  lab.slice budget   : {pv['vm_memory_budget_mb_total']} MiB ({pv['vm_memory_budget_mb_total']/1024:.1f} GiB), agents.slice=0 MiB",
+            f"  cleanup            : {'keep runs' if pv['keep_runs'] else 'auto lab discard on exit'}",
+            f"  run command        : {pv['command']}",
+        ])
+    fo = rep["fanout"]
+    c2a = fo.get("per_vm_create_to_ask_s") or {}
+    b2e = fo.get("per_vm_boot_to_exec_s") or {}
+    return "\n".join([
+        f"=== rsc bench --mode fanout ({fo['count']} VMs on {rep['remote']}) | HEAD={rep['git_head']} | ok={fo['ok']} ===",
+        f"  plan_id            : {fo['plan_id']} (pre-existing active VMs={fo['pre_existing_active_computers']}, lab.slice={fo['lab_slice_memory_max_mb']} MiB)",
+        f"  to first ask (all) : {_fmt_num(fo['to_first_ask_all_s'], ' s', 2)}  [1st={_fmt_num(fo['to_first_ask_first_s'], 's', 2)}, wave1(8th)={_fmt_num(fo['to_first_ask_wave1_s'], 's', 2)}, p50={_fmt_num(fo['to_first_ask_p50_s'], 's', 2)}]",
+        f"  all disks created  : {_fmt_num(fo['to_all_created_s'], ' s', 2)} | all finished: {_fmt_num(fo['to_all_finished_s'], ' s', 2)} | plan complete: {_fmt_num(fo['to_plan_complete_s'], ' s', 2)}",
+        f"  create -> ask / VM : med {_fmt_num(c2a.get('median'), ' s', 3)} | p90 {_fmt_num(c2a.get('p90'), ' s', 3)} | max {_fmt_num(c2a.get('max'), ' s', 3)}",
+        f"  boot -> exec / VM  : med {_fmt_num(b2e.get('median'), ' s', 3)} | p90 {_fmt_num(b2e.get('p90'), ' s', 3)} | max {_fmt_num(b2e.get('max'), ' s', 3)}",
+        f"  discarded runs     : {fo['discarded_runs']}",
+    ])
+
+
 # --------------------------------------------------------------------------- Mode: markdown (6-row README table)
 def _fmt_num(val: Any, suffix: str = "", digits: int = 1) -> str:
     if val is None:
@@ -938,17 +1266,20 @@ def render_markdown_table(report: dict[str, Any]) -> str:
     r1580 = report.get("r1580") or {}
 
     # Row 1: VM fan-out & boot-to-exec
+    fanout = report.get("fanout") or {}
     r1580_boot = ((r1580.get("archive") or {}).get("boot_to_exec_s"))
     sample_boot = (runs.get("recent_sample_shell_boot_to_exec_s") or {}).get("median")
-    if r1580_boot is not None or sample_boot is not None:
-        r1_parts = []
-        if r1580_boot is not None:
-            r1_parts.append(f"`r1580` boot-to-exec **{r1580_boot:.2f} s**")
-        if sample_boot is not None:
-            r1_parts.append(f"recent shell VM median **{sample_boot:.2f} s**")
-        row1 = "; ".join(r1_parts)
-    else:
-        row1 = "— (run `--mode logs` / minis)"
+    r1_parts = []
+    if fanout.get("to_first_ask_all_s") is not None:
+        r1_parts.append(
+            f"{fanout.get('count', 16)}-VM fan-out to first ask **{fanout['to_first_ask_all_s']:.2f} s**"
+            + (f" (wave 1 **{fanout['to_first_ask_wave1_s']:.2f} s**)" if fanout.get("to_first_ask_wave1_s") is not None else "")
+        )
+    if r1580_boot is not None:
+        r1_parts.append(f"`r1580` boot-to-exec **{r1580_boot:.2f} s**")
+    if sample_boot is not None:
+        r1_parts.append(f"recent shell VM median **{sample_boot:.2f} s**")
+    row1 = "; ".join(r1_parts) if r1_parts else "— (run `--mode logs` / `--mode fanout --go`)"
 
     # Row 2: State branching & APFS CoW
     cow_w = local.get("apfs_cow_base_weights") or {}
@@ -1355,12 +1686,64 @@ def selftest() -> dict[str, Any]:
         sb_ids = SANDBOX_SAFE_MUTANTS.split(",")
         assert len(sb_ids) == 31 and len(set(sb_ids)) == 31, f"expected 31 unique sandbox-safe mutants, got {len(sb_ids)}"
 
+        # 7. 16-VM fan-out plan builder (dry-run, zero SSH), observation summarizer, markdown, & diff speedup
+        fo_plan = build_fanout_plan(count=16, tag="selftest-tag")
+        assert len(fo_plan["computers"]) == 16 and len(fo_plan["id"]) == 16
+        assert fo_plan["vm_memory_budget_mb_total"] == 16 * 1536
+        fo_dry = run_mode_fanout(root, count=16, go=False, tag="selftest-tag")
+        assert fo_dry["dry_run"] is True and fo_dry["fanout_preview"]["count"] == 16
+        assert "DRY RUN" in format_fanout_summary(fo_dry)
+
+        raw_before = {
+            "ok": True,
+            "count": 16,
+            "plan_id": fo_plan["id"],
+            "bench_tag": "before",
+            "pre_existing_active_computers": 0,
+            "lab_slice_memory_max_mb": 36864,
+            "plan_complete_s": 10.2,
+            "discarded_runs": True,
+            "vms": [
+                {
+                    "cid": cid,
+                    "run": f"r{2000 + i}",
+                    "created_s": 1.2 if i < 8 else 5.2,
+                    "first_ask_s": 4.7 if i < 8 else 8.6,
+                    "finished_s": 5.0 if i < 8 else 9.0,
+                    "boot_to_exec_s": 0.60,
+                }
+                for i, cid in enumerate(sorted(fo_plan["computers"].keys()))
+            ],
+        }
+        raw_after = json.loads(json.dumps(raw_before))
+        raw_after["plan_complete_s"] = 6.0
+        for i, vm in enumerate(raw_after["vms"]):
+            vm["created_s"] = 1.2 if i < 8 else 2.6
+            vm["first_ask_s"] = 3.2 if i < 8 else 4.3
+            vm["finished_s"] = 3.5 if i < 8 else 4.7
+
+        fo_before_path = root / "fo_before.json"
+        fo_before_path.write_text(json.dumps(raw_before))
+        rep_fo_a = run_mode_fanout(root, from_raw=fo_before_path)
+        assert rep_fo_a["fanout"]["ok"] is True
+        assert abs(rep_fo_a["fanout"]["to_first_ask_wave1_s"] - 4.7) < 1e-6
+        assert abs(rep_fo_a["fanout"]["to_first_ask_all_s"] - 8.6) < 1e-6
+        assert "8.60 s" in render_markdown_table(rep_fo_a)
+
+        fo_after_path = root / "fo_after.json"
+        fo_after_path.write_text(json.dumps(raw_after))
+        rep_fo_b = run_mode_fanout(root, from_raw=fo_after_path)
+        fo_diff_rows, _ = diff_reports(rep_fo_a, rep_fo_b)
+        fo_by_m = {r["metric"]: r for r in fo_diff_rows}
+        assert abs(fo_by_m["fanout.to_first_ask_all_s"]["speedup"] - 2.0) < 1e-6
+
     return dict(
         ok=True,
         logs_overhead_med_ms=rep_a["jobs"]["collector_overhead_ms"]["median"],
         logs_gap_med_ms=rep_a["jobs"]["inter_job_gap_back_to_back_ms"]["median"],
         markdown_rows=6,
         diff_speedup_verified=2.0,
+        fanout_speedup_verified=fo_by_m["fanout.to_first_ask_all_s"]["speedup"],
         apfs_cow_16mb_med_ms=cow["clone_ms"]["median"],
     )
 
@@ -1388,13 +1771,20 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description="Reproducible read-only & local CPU benchmark harness for rsc.")
     parser.add_argument("--selftest", action="store_true", help="Run fast self-test and exit.")
-    parser.add_argument("--mode", choices=("logs", "local", "markdown", "diff"), help="Benchmark mode.")
+    parser.add_argument("--mode", choices=("logs", "local", "fanout", "markdown", "diff"), help="Benchmark mode.")
     parser.add_argument("--out", type=Path, help="Optional JSON output path.")
     parser.add_argument("--runs-sample", type=int, default=12, help="Recent .tar.zst runs to stream-sample in --mode logs (default: 12).")
     parser.add_argument("--quick", action="store_true", help="In --mode local, skip cargo verus & mutants suite.")
     parser.add_argument("--no-gpu", action="store_true", help="In --mode local, skip system/tests/inkling.py (avoids touching Mac GPU).")
     parser.add_argument("--sandbox-safe", action="store_true", help="In --mode local, run sandbox-safe cargo tests + 31 non-pgrep host+collector mutants (auto-enabled if pgrep is sandbox-blocked).")
     parser.add_argument("--base-weights", type=Path, default=None, help="Optional path to Base safetensors file for APFS CoW clone timing in --mode local.")
+    parser.add_argument("--count", type=int, default=16, help="Number of shell VMs in --mode fanout (default: 16).")
+    parser.add_argument("--go", action="store_true", help="In --mode fanout, actually submit and time the benchmark on --remote (default is dry-run preview).")
+    parser.add_argument("--remote", default="minis", help="SSH host for --mode fanout --go (default: minis).")
+    parser.add_argument("--keep-runs", action="store_true", help="In --mode fanout --go, keep the throwaway bench runs instead of calling lab discard.")
+    parser.add_argument("--tag", default=None, help="Optional explicit bench_tag for --mode fanout.")
+    parser.add_argument("--timeout", type=float, default=180.0, help="Timeout seconds for --mode fanout --go (default: 180).")
+    parser.add_argument("--from-raw", type=Path, default=None, help="In --mode fanout, summarize an offline raw observation JSON instead of running SSH.")
     parser.add_argument("--in", dest="in_file", type=Path, default=None, help="Input JSON report for --mode markdown.")
     parser.add_argument("positional", nargs="*", help="Positional JSON file(s) for --mode markdown or --mode diff.")
     args = parser.parse_args(raw_argv)
@@ -1421,6 +1811,23 @@ def main(argv: list[str] | None = None) -> int:
             sandbox_safe=args.sandbox_safe,
         )
         print(format_local_summary(rep))
+        if args.out:
+            _write_json_atomic(args.out, rep)
+            print(f"\nWrote JSON report: {args.out}")
+        return 0
+
+    if args.mode == "fanout":
+        rep = run_mode_fanout(
+            REPO,
+            count=args.count,
+            go=args.go,
+            remote=args.remote,
+            keep_runs=args.keep_runs,
+            tag=args.tag,
+            timeout_s=args.timeout,
+            from_raw=args.from_raw,
+        )
+        print(format_fanout_summary(rep))
         if args.out:
             _write_json_atomic(args.out, rep)
             print(f"\nWrote JSON report: {args.out}")

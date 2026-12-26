@@ -22,18 +22,21 @@
 //! counts the plan's launches, so several attempts at a node can have one `run_name`.
 
 use crate::{
-    computer::{self, ComputerRun, RunIndex, Started},
+    board_host::exec_board_op,
+    computer::{self, BoardPortSpec, ComputerRun, RunIndex, Started},
     evidence, lab,
     owner::PlanOwner,
     roots::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT},
 };
 use lab_engine::engine::{
-    CostModel, Engine, EngineConfig, ExitManifestDigest, FileMetricsSink, FileWalStore,
-    HostAdapter, HostSnapshot, Launch, Launched, LiveUnit, PlanIndex, PlanWal, TerminalFailure,
-    BUSY,
+    BoardPlanSpec, CostModel, Engine, EngineConfig, ExitManifestDigest, FileMetricsSink,
+    FileWalStore, HostAdapter, HostSnapshot, Launch, Launched, LiveUnit, MetricsSink, NodeKind,
+    PlanIndex, PlanWal, TerminalFailure, BUSY,
 };
 use lab_primitives::{
-    io::{exec_checked, io_error, open_regular_nofollow, unix_timestamp_ms},
+    board::{AgentExitObs, AgentExitStatus, AgentSlotConfig, BoardBindings, BoardWalEvent, TrustDomain},
+    hash::{encode_hex, sha256_length_prefixed},
+    io::{exec_checked, fsync_dir, io_error, open_regular_nofollow, path_to_str, unix_timestamp_ms},
     schema::{agent_cli_memory_budget_mb, vm_memory_budget_mb, RequestState},
     validate::is_valid_run_name,
 };
@@ -44,6 +47,7 @@ use std::{
     ffi::CString,
     fs::{self, File},
     io::{self, Cursor, Read},
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     panic::{self, AssertUnwindSafe},
     path::Path,
     sync::{mpsc, Arc, Mutex, PoisonError},
@@ -51,9 +55,11 @@ use std::{
     time::Duration,
 };
 
-/// Computers one plan launches side by side, so that its launches never wait for each other's build
-/// slots. The machine's memory is not promised here but in `computer::start_run`, for all plans.
-const LAUNCH_WIDTH: usize = computer::BUILD_SLOTS;
+/// Computers one plan launches side by side: twice `BUILD_SLOTS` so a second wave of `make@`
+/// disk builds (still strictly bounded to `BUILD_SLOTS` by `BuildSlot` for `make.slice`) overlaps
+/// cleanly with the first wave's `computer@` boots, `share@` starts, and agent launches.
+/// The machine's memory is not promised here but in `computer::start_run`, for all plans.
+const LAUNCH_WIDTH: usize = computer::BUILD_SLOTS * 2;
 const POLL: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 200 });
 const BUSY_RETRY_MS: u64 = if cfg!(test) { 50 } else { 5_000 };
 
@@ -97,6 +103,14 @@ pub fn computers_on(runtime_root: &Path, state_root: &Path, plan_id: &str) -> io
         }
     }
     Ok(on)
+}
+
+fn ensure_board_port_socket_active(run_name: &str) -> io::Result<()> {
+    let unit = format!("board-port@{run_name}.socket");
+    if !lab::is_systemd_unit_active(&unit)? {
+        exec_checked("systemctl", ["start", &unit])?;
+    }
+    Ok(())
 }
 
 /// Ensures that `run_name` can be used and `share@{run_name}` is running, before any agent ask or
@@ -176,6 +190,106 @@ fn detect_rate_limited_pools(
     limited
 }
 
+/// Summary of a Claude agent request whose recorded `exit.json` observed served model(s)
+/// mismatching its requested model (e.g. silent safeguard fallback from Opus 5.6 to an earlier model).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeModelMismatch {
+    pub agent: String,
+    pub request_index: usize,
+    pub requested_model: String,
+    pub served_models: Vec<String>,
+    pub mismatched_models: Vec<String>,
+}
+
+/// Scans per-agent `{agent}-{n}.exit.json` files (falling back to raw `conversations/{agent}/{n}.jsonl`
+/// when `exit.json` is absent or predates served-model tracking) for Claude turns that served a model
+/// mismatching the requested model.
+pub fn detect_claude_model_mismatches(
+    state_root: &Path,
+    run_name: &str,
+    c: &ComputerRun,
+) -> Vec<ClaudeModelMismatch> {
+    let mut mismatches = Vec::new();
+    let run_dir = state_root.join("runs").join(run_name);
+    let trace_dir = run_dir.join("trace");
+    for (agent, reqs) in &c.agents {
+        if c.definition["agents"][agent]["cli"].as_str() != Some("claude") {
+            continue;
+        }
+        let default_req = c.definition["agents"][agent]["model"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let own = trace_dir.join(agent);
+        let agent_dir = if own.is_dir() { own } else { trace_dir.clone() };
+        for n in 1..=reqs.len() {
+            let exit_path = agent_dir.join(format!("{agent}-{n}.exit.json"));
+            let mut parsed_exit = None;
+            if let Ok(mut f) = open_regular_nofollow(&exit_path) {
+                let mut bytes = Vec::new();
+                if f.read_to_end(&mut bytes).is_ok() {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                        if v.get("model_downgraded").and_then(Value::as_bool).is_some() {
+                            parsed_exit = Some(v);
+                        }
+                    }
+                }
+            }
+            if let Some(v) = parsed_exit {
+                if v["model_downgraded"] != Value::Bool(true) {
+                    continue;
+                }
+                let str_vec = |key: &str| -> Vec<String> {
+                    v[key]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                let requested_model = v["requested_model"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| default_req.clone());
+                mismatches.push(ClaudeModelMismatch {
+                    agent: agent.clone(),
+                    request_index: n,
+                    requested_model,
+                    served_models: str_vec("served_models"),
+                    mismatched_models: str_vec("mismatched_models"),
+                });
+            } else {
+                let conv_path = run_dir
+                    .join("conversations")
+                    .join(agent)
+                    .join(format!("{n}.jsonl"));
+                let Ok(mut f) = open_regular_nofollow(&conv_path) else {
+                    continue;
+                };
+                let mut bytes = Vec::new();
+                if f.read_to_end(&mut bytes).is_err() {
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&bytes);
+                let report = crate::agent::check_claude_served_models(&default_req, &text);
+                if report.downgraded {
+                    mismatches.push(ClaudeModelMismatch {
+                        agent: agent.clone(),
+                        request_index: n,
+                        requested_model: report.requested_model,
+                        served_models: report.observed_models.into_iter().collect(),
+                        mismatched_models: report.mismatched_models.into_iter().collect(),
+                    });
+                }
+            }
+        }
+    }
+    mismatches
+}
+
 /// Computes conservative measured/reserved cost in micro-dollars so `budget_spent` accurately
 /// reflects executed requests, guest Inkling jobs, and VM usage.
 pub fn estimate_attempt_cost_micros(
@@ -237,18 +351,39 @@ pub fn validate_plan_schedulable(
     capacity: PoolCounts,
     budget_cap: u64,
 ) -> io::Result<()> {
-    for (idx, (def, spec)) in plan.definitions.iter().zip(plan.specs.iter()).enumerate() {
+    for (idx, (kind, spec)) in plan.node_kinds.iter().zip(plan.specs.iter()).enumerate() {
         let cid = &plan.computer_ids[idx];
-        let vm_mb = vm_memory_budget_mb(def);
+        let (vm_mb, cli_mb, label) = match kind {
+            NodeKind::Computer => {
+                let def = &plan.definitions[idx];
+                (
+                    vm_memory_budget_mb(def),
+                    agent_cli_memory_budget_mb(def),
+                    "computer",
+                )
+            }
+            NodeKind::Board(board_spec) => {
+                let vm = board_spec
+                    .member_definitions
+                    .values()
+                    .map(vm_memory_budget_mb)
+                    .fold(0u64, u64::saturating_add);
+                let cli = board_spec
+                    .member_definitions
+                    .values()
+                    .map(agent_cli_memory_budget_mb)
+                    .fold(0u64, u64::saturating_add);
+                (vm, cli, "board")
+            }
+        };
         if vm_mb > lab_slice_max_mb {
             return Err(config_error(format!(
-                "computer {cid} needs {vm_mb} MiB VM memory, exceeding lab.slice MemoryMax ({lab_slice_max_mb} MiB)"
+                "{label} {cid} needs {vm_mb} MiB VM memory, exceeding lab.slice MemoryMax ({lab_slice_max_mb} MiB)"
             )));
         }
-        let cli_mb = agent_cli_memory_budget_mb(def);
         if cli_mb > agents_slice_max_mb {
             return Err(config_error(format!(
-                "computer {cid} needs {cli_mb} MiB agent CLI memory, exceeding agents.slice MemoryMax ({agents_slice_max_mb} MiB)"
+                "{label} {cid} needs {cli_mb} MiB agent CLI memory, exceeding agents.slice MemoryMax ({agents_slice_max_mb} MiB)"
             )));
         }
         if spec.demands.vm_ram > capacity.vm_ram
@@ -258,15 +393,362 @@ pub fn validate_plan_schedulable(
             || spec.demands.inkling > capacity.inkling
         {
             return Err(config_error(format!(
-                "computer {cid} pool demands exceed configured plan capacity"
+                "{label} {cid} pool demands exceed configured plan capacity"
             )));
         }
         if spec.max_cost_micros > budget_cap {
             return Err(config_error(format!(
-                "computer {cid} max_cost_micros ({}) exceeds budget_cap ({budget_cap})",
+                "{label} {cid} max_cost_micros ({}) exceeds budget_cap ({budget_cap})",
                 spec.max_cost_micros
             )));
         }
+    }
+    Ok(())
+}
+
+fn board_agent_pools(board_spec: &BoardPlanSpec) -> BTreeSet<Pool> {
+    let mut pools = BTreeSet::new();
+    for def in board_spec.member_definitions.values() {
+        pools.extend(agent_pools_for(def));
+    }
+    pools
+}
+
+fn detect_board_rate_limited_pools(
+    state_root: &Path,
+    member_runs: &BTreeMap<String, ComputerRun>,
+) -> BTreeSet<Pool> {
+    let mut limited = BTreeSet::new();
+    for c in member_runs.values() {
+        limited.extend(detect_rate_limited_pools(state_root, &c.run, c));
+    }
+    limited
+}
+
+fn estimate_board_attempt_cost_micros(
+    state_root: &Path,
+    member_runs: &BTreeMap<String, ComputerRun>,
+    spec: &NodeSpec,
+    cost_model: &CostModel,
+    closed_normal: bool,
+) -> u64 {
+    let zero_spec = NodeSpec {
+        parent: None,
+        demands: PoolCounts::zero(),
+        max_cost_micros: 0,
+    };
+    let mut total = 0u64;
+    for c in member_runs.values() {
+        total = total.saturating_add(estimate_attempt_cost_micros(
+            state_root,
+            &c.run,
+            c,
+            &zero_spec,
+            cost_model,
+        ));
+    }
+    if total == 0 && closed_normal {
+        total = spec.max_cost_micros;
+    }
+    total
+}
+
+fn compute_board_artifact_hash(
+    board_root_hex: &str,
+    member_seals: &BTreeMap<String, String>,
+) -> String {
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + member_seals.len());
+    parts.push(board_root_hex.as_bytes());
+    for seal_hex in member_seals.values() {
+        parts.push(seal_hex.as_bytes());
+    }
+    encode_hex(&sha256_length_prefixed(&parts))
+}
+
+/// Probes `board-op inspect` ONLY when `board.wal` exists and is non-empty (lstat-only check on
+/// root). Returns `Ok(None)` if `board.wal` is missing, empty, or contains only an incomplete
+/// seq-0 fragment (interrupted `open`), so root never reads or parses WAL bytes in-process.
+fn try_inspect_board_if_opened(board_dir: &Path) -> io::Result<Option<Value>> {
+    let wal_path = board_dir.join("board.wal");
+    match fs::symlink_metadata(&wal_path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        Ok(meta) if meta.is_file() => return Ok(None),
+        Ok(_) => {
+            return Err(io_error(format!(
+                "board WAL path is not a regular file: {}",
+                wal_path.display()
+            )));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let dir_str = path_to_str(board_dir)?;
+    match exec_board_op(&["inspect", dir_str], None) {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.to_string().contains("no complete records") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn wal_file_stat(wal_path: &Path) -> io::Result<(u64, i64, i64)> {
+    let meta = fs::symlink_metadata(wal_path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(io_error(format!(
+            "board WAL path is not a regular file: {}",
+            wal_path.display()
+        )));
+    }
+    Ok((meta.len(), meta.mtime(), meta.mtime_nsec()))
+}
+
+fn create_board_dir(board_dir: &Path) -> io::Result<()> {
+    let parent = board_dir
+        .parent()
+        .ok_or_else(|| io_error("board dir missing parent"))?;
+    fs::create_dir_all(parent)?;
+    match fs::symlink_metadata(board_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io_error(format!(
+                    "board path is not a directory: {}",
+                    board_dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new().mode(0o700).create(board_dir)?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::{chown, PermissionsExt};
+                // SAFETY: geteuid is always safe.
+                if unsafe { libc::geteuid() } == 0 {
+                    chown(
+                        board_dir,
+                        Some(lab::lookup_uid("boards")?),
+                        Some(lab::lookup_gid("boards")?),
+                    )?;
+                    fs::set_permissions(board_dir, fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            fsync_dir(parent)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn exits_to_json(exits: &[AgentExitObs]) -> String {
+    let list: Vec<Value> = exits
+        .iter()
+        .map(|e| {
+            let mut m = serde_json::Map::new();
+            m.insert("agent".into(), Value::String(e.agent.clone()));
+            m.insert("status".into(), Value::String(e.status.as_str().into()));
+            if let Some(ev) = &e.evidence {
+                m.insert("evidence".into(), Value::String(ev.clone()));
+            }
+            Value::Object(m)
+        })
+        .collect();
+    Value::Array(list).to_string()
+}
+
+fn build_member_turn_exits(
+    agents: &[AgentSlotConfig],
+    turn: u64,
+    issued_mask: u32,
+    run: Option<&ComputerRun>,
+) -> Vec<AgentExitObs> {
+    let mut exits = Vec::new();
+    let req_idx = (turn as usize).saturating_sub(1);
+    for (a_idx, a_cfg) in agents.iter().enumerate() {
+        if a_cfg.max_requests < turn {
+            continue;
+        }
+        let was_issued = a_idx < 32 && ((issued_mask >> (a_idx as u32)) & 1) != 0;
+        if !was_issued {
+            exits.push(AgentExitObs {
+                agent: a_cfg.name.clone(),
+                status: AgentExitStatus::NotIssued,
+                evidence: None,
+            });
+            continue;
+        }
+        let state = run
+            .and_then(|r| r.agents.get(&a_cfg.name))
+            .and_then(|reqs| reqs.get(req_idx));
+        match state {
+            Some(RequestState::Finished) => exits.push(AgentExitObs {
+                agent: a_cfg.name.clone(),
+                status: AgentExitStatus::Ok,
+                evidence: Some(format!("{}-{turn}.exit:0", a_cfg.name)),
+            }),
+            Some(RequestState::Failed(code)) => exits.push(AgentExitObs {
+                agent: a_cfg.name.clone(),
+                status: AgentExitStatus::Failed,
+                evidence: Some(format!("{}-{turn}.exit:{code}", a_cfg.name)),
+            }),
+            Some(RequestState::Running) | Some(RequestState::Unknown) | None => {
+                exits.push(AgentExitObs {
+                    agent: a_cfg.name.clone(),
+                    status: AgentExitStatus::Unknown,
+                    evidence: None,
+                });
+            }
+        }
+    }
+    exits
+}
+
+fn extract_bound_member_runs(
+    insp: &Value,
+    board_spec: &BoardPlanSpec,
+) -> io::Result<BTreeMap<String, String>> {
+    let members = insp["members"]
+        .as_object()
+        .ok_or_else(|| io_error("board inspect missing members map"))?;
+    let mut out = BTreeMap::new();
+    for m_name in board_spec.members.keys() {
+        let run = members
+            .get(m_name)
+            .and_then(|mv| mv["run"].as_str())
+            .filter(|r| is_valid_run_name(r))
+            .ok_or_else(|| io_error(format!("board inspect missing run binding for '{m_name}'")))?;
+        out.insert(m_name.clone(), run.to_owned());
+    }
+    Ok(out)
+}
+
+/// Settles any remaining active turns (`active_turn > 0`) on a board whose member VMs +
+/// `board-port@` daemons have ALREADY been stopped. Returns the fresh post-settle `inspect` JSON.
+fn settle_remaining_active_turns(
+    board_dir: &Path,
+    attempt: u64,
+    group_hex: &str,
+    board_spec: &BoardPlanSpec,
+    member_runs: &BTreeMap<String, String>,
+) -> io::Result<Value> {
+    let dir_str = path_to_str(board_dir)?;
+    let attempt_s = attempt.to_string();
+    let mut insp = exec_board_op(&["inspect", dir_str], None)?;
+    if insp["closed"] == Value::Bool(true) {
+        return Ok(insp);
+    }
+    let no_active = BTreeSet::new();
+    let mut settled_any = false;
+    for m_cfg in &board_spec.open_config.members {
+        let mv = &insp["members"][&m_cfg.name];
+        let active_turn = mv["active_turn"].as_u64().unwrap_or(0);
+        if active_turn == 0 {
+            continue;
+        }
+        let issued_mask = mv["issued_mask"].as_u64().unwrap_or(0) as u32;
+        let run_opt = member_runs
+            .get(&m_cfg.name)
+            .and_then(|r| computer::inspect_run_with_units(r, &no_active).ok());
+        let exits = build_member_turn_exits(
+            &m_cfg.agents,
+            active_turn,
+            issued_mask,
+            run_opt.as_ref(),
+        );
+        let exits_json = exits_to_json(&exits);
+        let turn_s = active_turn.to_string();
+        exec_board_op(
+            &["finish", dir_str, &attempt_s, group_hex, &m_cfg.name, &turn_s],
+            Some(exits_json.as_bytes()),
+        )?;
+        settled_any = true;
+    }
+    if settled_any {
+        insp = exec_board_op(&["inspect", dir_str], None)?;
+    }
+    Ok(insp)
+}
+
+/// Called by `lab cancel <plan>` after `plan@<plan>` and all active member VMs owned by `plan`
+/// have been stopped: settles any remaining active turns and commits `Close(Cancelled)` on every
+/// active board owned by `plan`.
+pub(crate) fn cancel_active_plan_boards(plan_id: &str) -> io::Result<()> {
+    let state_root = Path::new(LAB_STATE_ROOT);
+    let plans_dir = state_root.join("plans");
+    let plan_path = plans_dir.join(format!("{plan_id}.json"));
+    let wal_path = plans_dir.join(format!("{plan_id}.wal"));
+    if !wal_path.exists() {
+        return Ok(());
+    }
+    let raw_plan = fs::read(&plan_path)?;
+    let plan_val: Value = serde_json::from_slice(&raw_plan)?;
+    let plan = PlanIndex::from_plan_value(&plan_val, &CostModel::default())?;
+    if !plan
+        .node_kinds
+        .iter()
+        .any(|k| matches!(k, NodeKind::Board(_)))
+    {
+        return Ok(());
+    }
+    let store = FileWalStore::try_open_nonblocking(&wal_path)?;
+    let Some(existing) = PlanWal::inspect_existing_locked(&store, &plan)? else {
+        return Ok(());
+    };
+    let runs_dir = state_root.join("runs");
+    let boards_dir = state_root.join("boards");
+    for (node, meta) in existing.active_meta {
+        let NodeKind::Board(board_spec) = &plan.node_kinds[node] else {
+            continue;
+        };
+        if meta.run_name.as_deref() != Some(board_spec.group16.as_str()) {
+            continue;
+        }
+        let board_dir = boards_dir.join(&board_spec.group16);
+        let Some(insp) = try_inspect_board_if_opened(&board_dir)? else {
+            continue;
+        };
+        let dir_str = path_to_str(&board_dir)?;
+        let expected_group_hex = encode_hex(&board_spec.group);
+        if insp["closed"] == Value::Bool(true) {
+            continue;
+        }
+        if insp["group"].as_str() != Some(expected_group_hex.as_str())
+            || insp["attempt"].as_u64() != Some(meta.attempt)
+        {
+            continue;
+        }
+        let member_runs = extract_bound_member_runs(&insp, board_spec)?;
+        // Verify ownership of every bound member run so we never cancel another plan's board.
+        let mut all_owned_by_plan = true;
+        for run_name in member_runs.values() {
+            let owner = PlanOwner::read(&runs_dir.join(run_name))?;
+            if owner.as_ref().is_none_or(|o| {
+                o.plan_id != plan_id || o.node != node || o.attempt != meta.attempt
+            }) {
+                all_owned_by_plan = false;
+                break;
+            }
+        }
+        if !all_owned_by_plan {
+            continue;
+        }
+        // Defense in depth: ensure every bound member run is stopped before Finish/Close.
+        // Note: any torn tail on our live board is automatically quarantined & repaired by the
+        // `boards:boards` `board-op finish` / `board-op close` calls below (never by root).
+        for run_name in member_runs.values() {
+            if lab::has_runtime_dir(run_name) {
+                lab::stop_run(run_name, Some(plan_id))?;
+            }
+        }
+        let _ = settle_remaining_active_turns(
+            &board_dir,
+            meta.attempt,
+            &expected_group_hex,
+            board_spec,
+            &member_runs,
+        )?;
+        let attempt_s = meta.attempt.to_string();
+        exec_board_op(
+            &["close", dir_str, &attempt_s, &expected_group_hex, "cancelled"],
+            None,
+        )?;
     }
     Ok(())
 }
@@ -276,6 +758,7 @@ pub struct SystemdHost {
     plan: PlanIndex,
     cost_model: CostModel,
     known_attempts: BTreeMap<usize, (u64, u64)>,
+    known_bound_runs: BTreeMap<usize, String>,
     last_terminal_failures: BTreeMap<(usize, u64), TerminalFailure>,
     /// By node and attempt.
     failed_asks: BTreeSet<(usize, u64, String)>,
@@ -285,10 +768,15 @@ pub struct SystemdHost {
     reported: Vec<LaunchReport>,
 }
 
+enum LaunchTarget {
+    Computer(Value),
+    Board(BoardPlanSpec),
+}
+
 /// One launch, with all its thread needs.
 struct LaunchJob {
     owner: PlanOwner,
-    definition: Value,
+    target: LaunchTarget,
     index: Arc<Mutex<RunIndex>>,
 }
 
@@ -302,12 +790,17 @@ struct LaunchReport {
 }
 
 impl LaunchJob {
-    /// Makes, starts and first asks the computer. A panic counts as a failed launch, so that it
-    /// uses up retries: in the plan's thread it would come back each time the plan is started.
+    /// Makes, starts and first asks the computer (or starts all members of a board before `Open`).
+    /// A panic counts as a failed launch, so that it uses up retries: in the plan's thread it
+    /// would come back each time the plan is started.
     fn carry_out(&self) -> LaunchReport {
         let mut failed_asks = Vec::new();
         let run = panic::catch_unwind(AssertUnwindSafe(|| {
-            self.launch(&mut failed_asks).inspect_err(|_| {
+            match &self.target {
+                LaunchTarget::Computer(def) => self.launch(def, &mut failed_asks),
+                LaunchTarget::Board(board_spec) => self.launch_board(board_spec),
+            }
+            .inspect_err(|_| {
                 // Here it holds up nobody. If it fails, the engine tries again.
                 let PlanOwner { plan_id, node, .. } = &self.owner;
                 if let Err(e) = stop_computer_of(plan_id, *node) {
@@ -319,28 +812,160 @@ impl LaunchJob {
         LaunchReport { node: self.owner.node, attempt: self.owner.attempt, run, failed_asks }
     }
 
-    fn launch(&self, failed_asks: &mut Vec<String>) -> io::Result<String> {
+    fn launch(&self, definition: &Value, failed_asks: &mut Vec<String>) -> io::Result<String> {
         let run_name = computer::create_run_indexed(
-            Cursor::new(self.definition.to_string().into_bytes()),
+            Cursor::new(definition.to_string().into_bytes()),
             &self.index,
         )?;
-        match computer::start_run(&run_name, Some(&self.owner))? {
+        match computer::start_run_indexed(&run_name, Some(&self.owner), &self.index)? {
             Started::On => {}
             Started::Over => return Ok(run_name),
             Started::NoRoom => return Err(io::Error::new(io::ErrorKind::WouldBlock, "no room")),
         }
         ensure_share_active(&run_name)?;
-        for (agent, agent_def) in self.definition["agents"].as_object().into_iter().flatten() {
+        for (agent, agent_def) in definition["agents"].as_object().into_iter().flatten() {
             if agent_def["requests"].as_array().is_none_or(Vec::is_empty) {
                 continue;
             }
-            let asked = lab::launch_agent_request(&run_name, agent, 1, Some(&self.owner.plan_id));
+            let asked = lab::launch_agent_request_indexed(
+                &run_name,
+                agent,
+                1,
+                Some(&self.owner.plan_id),
+                Some(&self.index),
+                None,
+            );
             if let Err(e) = asked {
                 eprintln!("{run_name} ask {agent} 1: {e}");
                 failed_asks.push(agent.clone());
             }
         }
         Ok(run_name)
+    }
+
+    /// Launches a `KvmLive` board node, stopping strictly BEFORE `BoardWal::Open` (so `PlanRun`
+    /// commits `PlanWal::BindRun` first and drives `BoardWal` single-threaded):
+    /// (a) Read-only reuse check on `/srv/lab/boards/<group16>`:
+    ///     - `Closed(Normal)` matching `group` with intact off member runs -> `Ok(group16)` without booting VMs.
+    ///     - `Closed(Failure|Cancelled)` matching `group` with off member runs -> `Ok(group16)` without booting VMs.
+    ///     - Foreign `LiveOpen` (or unclosed `TornTail`) or active member run -> `ResourceBusy`.
+    /// (b) Fresh launch: `create_run_indexed` (side by side) -> `start_runs_batch` -> `ensure_share_active` -> `Ok(group16)`.
+    fn launch_board(&self, board_spec: &BoardPlanSpec) -> io::Result<String> {
+        let state_root = Path::new(LAB_STATE_ROOT);
+        let board_dir = state_root.join("boards").join(&board_spec.group16);
+        let expected_group_hex = encode_hex(&board_spec.group);
+
+        if let Some(insp) = try_inspect_board_if_opened(&board_dir)? {
+            let dir_str = path_to_str(&board_dir)?;
+            if insp["group"].as_str() != Some(expected_group_hex.as_str()) {
+                return Err(io_error(format!(
+                    "board {} group digest mismatch",
+                    board_spec.group16
+                )));
+            }
+            if insp["closed"] != Value::Bool(true) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!("board {} is live for another plan", board_spec.group16),
+                ));
+            }
+            let member_runs = extract_bound_member_runs(&insp, board_spec)?;
+            let runs_dir = state_root.join("runs");
+            for (member, run_name) in &member_runs {
+                if lab::has_runtime_dir(run_name) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ResourceBusy,
+                        format!("board {} member {member} ({run_name}) is on", board_spec.group16),
+                    ));
+                }
+                let run_dir = runs_dir.join(run_name);
+                if !run_dir.is_dir() || run_dir.join("discarded").exists() {
+                    return Err(io_error(format!(
+                        "board {} member {member} ({run_name}) is missing or discarded",
+                        board_spec.group16
+                    )));
+                }
+            }
+            let verified = exec_board_op(&["verify", dir_str], None)?;
+            if verified["ok"] == Value::Bool(true)
+                && verified["status"].as_str() == Some("closed")
+                && verified["close_reason"].as_str() == Some("normal")
+            {
+                // Verify each member run matches its expected computer_id and has no tampered seal.
+                for (member, run_name) in &member_runs {
+                    let expected_cid = &board_spec.members[member];
+                    let Some((actual_cid, _)) = self
+                        .index
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .inspect_one(run_name, &BTreeSet::new())?
+                    else {
+                        return Err(io_error(format!(
+                            "board {} member {member} ({run_name}) is missing or discarded",
+                            board_spec.group16
+                        )));
+                    };
+                    if &actual_cid != expected_cid {
+                        return Err(io_error(format!(
+                            "board {} member {member} ({run_name}) computer_id mismatch",
+                            board_spec.group16
+                        )));
+                    }
+                    let _ = evidence::is_as_sealed(&runs_dir.join(run_name))?;
+                }
+            }
+            return Ok(board_spec.group16.clone());
+        }
+
+        // Fresh launch: create all M member runs side-by-side.
+        let members_vec: Vec<(&String, &Value)> = board_spec.member_definitions.iter().collect();
+        let created_results: Vec<io::Result<(String, String)>> =
+            side_by_side(&members_vec, |&(member, def)| {
+                let run_name = computer::create_run_indexed(
+                    Cursor::new(def.to_string().into_bytes()),
+                    &self.index,
+                )?;
+                Ok((member.clone(), run_name))
+            });
+        let mut member_runs: Vec<(String, String)> = Vec::with_capacity(created_results.len());
+        for res in created_results {
+            member_runs.push(res?);
+        }
+
+        let port_specs: Vec<BoardPortSpec> = member_runs
+            .iter()
+            .map(|(member, _)| BoardPortSpec {
+                group16: board_spec.group16.clone(),
+                group_hex: expected_group_hex.clone(),
+                member: member.clone(),
+                attempt: self.owner.attempt,
+                mode: "live".to_owned(),
+            })
+            .collect();
+        let batch_args: Vec<(&str, Option<&BoardPortSpec>)> = member_runs
+            .iter()
+            .zip(port_specs.iter())
+            .map(|((_, run), spec)| (run.as_str(), Some(spec)))
+            .collect();
+
+        match computer::start_runs_batch(&batch_args, Some(&self.owner), Some(&self.index))? {
+            Started::On => {}
+            Started::NoRoom => return Err(io::Error::new(io::ErrorKind::WouldBlock, "no room")),
+            Started::Over => {
+                return Err(io_error(format!(
+                    "board {} member run was already used without a board WAL",
+                    board_spec.group16
+                )));
+            }
+        }
+
+        let share_results: Vec<io::Result<()>> =
+            side_by_side(&member_runs, |(_, run_name)| ensure_share_active(run_name));
+        for res in share_results {
+            res?;
+        }
+
+        Ok(board_spec.group16.clone())
     }
 }
 
@@ -355,11 +980,16 @@ fn stop_computer_of(plan_id: &str, node: usize) -> io::Result<()> {
 }
 
 impl SystemdHost {
-    pub fn for_plan(plan: PlanIndex, known_attempts: BTreeMap<usize, (u64, u64)>) -> Self {
+    pub fn for_plan(
+        plan: PlanIndex,
+        known_attempts: BTreeMap<usize, (u64, u64)>,
+        known_bound_runs: BTreeMap<usize, String>,
+    ) -> Self {
         Self {
             plan,
             cost_model: CostModel::default(),
             known_attempts,
+            known_bound_runs,
             last_terminal_failures: BTreeMap::new(),
             failed_asks: BTreeSet::new(),
             index: Arc::default(),
@@ -376,17 +1006,17 @@ impl SystemdHost {
             .scan()
     }
 
-    /// Inspects only the named active runs (`(run_name, expected_computer_id)`), never scanning
-    /// historical runs in `runs/`.
-    pub fn inspect_runs(
+    /// Inspects only the named active runs (`(run_name, expected_computer_id)`) using a caller-supplied
+    /// `active_units` snapshot, never scanning historical runs in `runs/`.
+    pub fn inspect_runs_with_units(
         &self,
         targets: &[(&str, &str)],
+        active_units: &BTreeSet<String>,
     ) -> io::Result<BTreeMap<String, ComputerRun>> {
-        let active_units = computer::list_active_systemd_units()?;
         let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
         let mut found = BTreeMap::new();
         for &(run_name, expected_cid) in targets {
-            if let Some((cid, c)) = index.inspect_one(run_name, &active_units)? {
+            if let Some((cid, c)) = index.inspect_one(run_name, active_units)? {
                 if cid == expected_cid {
                     found.insert(run_name.to_owned(), c);
                 }
@@ -400,10 +1030,19 @@ impl SystemdHost {
     pub fn take_up_starts(&self, plan_id: &str) -> io::Result<()> {
         let mut ours = computers_on(Path::new(LAB_RUNTIME_ROOT), Path::new(LAB_STATE_ROOT), plan_id)?;
         ours.retain(|on| self.known_attempts.contains_key(&on.node));
+        let node_kinds = &self.plan.node_kinds;
         side_by_side(&ours, |on| {
             let run = &on.run_name;
+            let is_board = matches!(node_kinds.get(on.node), Some(NodeKind::Board(_)));
             let ready = lab::is_systemd_unit_active(&format!("computer@{run}")).and_then(|is_on| {
-                if is_on { ensure_share_active(run) } else { Ok(()) }
+                if is_on {
+                    if is_board {
+                        ensure_board_port_socket_active(run)?;
+                    }
+                    ensure_share_active(run)
+                } else {
+                    Ok(())
+                }
             });
             let Err(e) = ready else { return };
             eprintln!("{run}: {e}");
@@ -427,6 +1066,201 @@ impl SystemdHost {
         // It can't be disconnected: this host holds a sender.
         self.reported.extend(self.reports.1.recv_timeout(at_most));
     }
+
+    fn probe_board_node(
+        &mut self,
+        plan_id: &str,
+        node: usize,
+        board_spec: &BoardPlanSpec,
+        runs: &BTreeMap<String, ComputerRun>,
+        snap: &mut HostSnapshot,
+    ) -> io::Result<()> {
+        let Some(&(attempt, worker_epoch)) = self.known_attempts.get(&node) else {
+            return Ok(());
+        };
+        let state_root = Path::new(LAB_STATE_ROOT);
+        let board_dir = state_root.join("boards").join(&board_spec.group16);
+        let expected_group_hex = encode_hex(&board_spec.group);
+
+        let inspect_res = match try_inspect_board_if_opened(&board_dir) {
+            Ok(Some(v)) => Some(Ok(v)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        };
+        if let Some(insp_result) = inspect_res {
+            let dir_str = path_to_str(&board_dir)?;
+            let insp = match insp_result {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("board {} inspect: {e}", board_spec.group16);
+                    self.last_terminal_failures.insert(
+                        (node, attempt),
+                        TerminalFailure {
+                            reason: "board_corrupt".to_owned(),
+                            cost_micros: 0,
+                        },
+                    );
+                    return Ok(());
+                }
+            };
+            if insp["group"].as_str() != Some(expected_group_hex.as_str()) {
+                self.last_terminal_failures.insert(
+                    (node, attempt),
+                    TerminalFailure {
+                        reason: "board_group_mismatch".to_owned(),
+                        cost_micros: 0,
+                    },
+                );
+                return Ok(());
+            }
+            if insp["closed"] != Value::Bool(true) {
+                if insp["attempt"].as_u64() == Some(attempt) {
+                    snap.live_units.push(LiveUnit {
+                        node,
+                        attempt,
+                        worker_epoch,
+                        run_name: board_spec.group16.clone(),
+                    });
+                } else {
+                    snap.taken.insert((node, attempt));
+                }
+                return Ok(());
+            }
+
+            // Board is already closed: ensure all member VMs are stopped, seal members, and report
+            // Completed or TerminalFailure.
+            let member_run_names = extract_bound_member_runs(&insp, board_spec)?;
+            for run_name in member_run_names.values() {
+                if lab::has_runtime_dir(run_name) {
+                    if !is_on_for(run_name, plan_id)? {
+                        snap.taken.insert((node, attempt));
+                        return Ok(());
+                    }
+                    if let Err(e) = lab::stop_run(run_name, Some(plan_id)) {
+                        eprintln!("{run_name} stop: {e}");
+                        snap.live_units.push(LiveUnit {
+                            node,
+                            attempt,
+                            worker_epoch,
+                            run_name: board_spec.group16.clone(),
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+            if member_run_names.values().any(|r| lab::has_runtime_dir(r)) {
+                snap.live_units.push(LiveUnit {
+                    node,
+                    attempt,
+                    worker_epoch,
+                    run_name: board_spec.group16.clone(),
+                });
+                return Ok(());
+            }
+
+            let verified_summary = exec_board_op(&["verify", dir_str], None)?;
+            let close_reason = verified_summary["close_reason"].as_str();
+            let closed_normal = verified_summary["ok"] == Value::Bool(true)
+                && verified_summary["status"].as_str() == Some("closed")
+                && close_reason == Some("normal");
+            let mut member_cruns = BTreeMap::new();
+            let mut member_seals = BTreeMap::new();
+            let mut any_tampered = false;
+            for (member, run_name) in &member_run_names {
+                let cid = &board_spec.members[member];
+                if let Some(c) = runs.get(cid).filter(|c| &c.run == run_name) {
+                    for mm in detect_claude_model_mismatches(state_root, &c.run, c) {
+                        eprintln!(
+                            "warning: {} {}-{} claude served model mismatch: requested={} served={:?} mismatched={:?}",
+                            c.run, mm.agent, mm.request_index, mm.requested_model, mm.served_models, mm.mismatched_models
+                        );
+                    }
+                    member_cruns.insert(member.clone(), c.clone());
+                }
+                match seal(run_name) {
+                    Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                        snap.taken.insert((node, attempt));
+                        return Ok(());
+                    }
+                    Ok(Some(hash)) => {
+                        member_seals.insert(member.clone(), hash);
+                    }
+                    Ok(None) => {
+                        any_tampered = true;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            let cost_micros = estimate_board_attempt_cost_micros(
+                state_root,
+                &member_cruns,
+                &self.plan.specs[node],
+                &self.cost_model,
+                closed_normal,
+            );
+            if closed_normal && !any_tampered {
+                if let Some(root_hex) = verified_summary["root"].as_str() {
+                    let verified = exec_board_op(&["verify", dir_str, "--root", root_hex], None)?;
+                    if verified["ok"] == Value::Bool(true) {
+                        let artifact_hash = compute_board_artifact_hash(root_hex, &member_seals);
+                        snap.completed_artifacts.insert(
+                            (node, attempt),
+                            ExitManifestDigest {
+                                cost_micros,
+                                artifact_hash,
+                            },
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+            let reason = if any_tampered {
+                "evidence_changed"
+            } else if close_reason == Some("cancelled") {
+                "board_cancelled"
+            } else {
+                "board_failed"
+            };
+            self.last_terminal_failures.insert(
+                (node, attempt),
+                TerminalFailure {
+                    reason: reason.to_owned(),
+                    cost_micros,
+                },
+            );
+            return Ok(());
+        }
+
+        // Pre-Open recovery: check whether any member is owned by another plan, or whether
+        // BindRun already committed and ALL M member VMs are active for us.
+        let mut all_active_for_us =
+            self.known_bound_runs.get(&node).map(String::as_str) == Some(board_spec.group16.as_str());
+        for cid in board_spec.members.values() {
+            let Some(c) = runs.get(cid) else {
+                all_active_for_us = false;
+                continue;
+            };
+            let has_rt = lab::has_runtime_dir(&c.run);
+            if has_rt && !is_on_for(&c.run, plan_id)? {
+                snap.taken.insert((node, attempt));
+                return Ok(());
+            }
+            if !c.active || !has_rt || !is_on_for(&c.run, plan_id)? {
+                all_active_for_us = false;
+            }
+        }
+        if all_active_for_us {
+            snap.live_units.push(LiveUnit {
+                node,
+                attempt,
+                worker_epoch,
+                run_name: board_spec.group16.clone(),
+            });
+        }
+        // Partial pre-Open (or pre-BindRun) is intentionally omitted from `snap.live_units` so
+        // `reconcile_on_startup` stops any surviving member VMs via `stop_computer_of` and reaps cleanly.
+        Ok(())
+    }
 }
 
 impl HostAdapter for SystemdHost {
@@ -435,7 +1269,13 @@ impl HostAdapter for SystemdHost {
         self.last_terminal_failures.clear();
         let runs = self.list_runs()?;
 
-        for (node, cid) in self.plan.computer_ids.iter().enumerate() {
+        for node in 0..self.plan.computer_ids.len() {
+            if let NodeKind::Board(board_spec) = &self.plan.node_kinds[node] {
+                let board_spec = board_spec.clone();
+                self.probe_board_node(plan_id, node, &board_spec, &runs, &mut snap)?;
+                continue;
+            }
+            let cid = &self.plan.computer_ids[node];
             let Some(c) = runs.get(cid) else { continue };
             let Some(&(attempt, worker_epoch)) = self.known_attempts.get(&node) else {
                 continue;
@@ -483,6 +1323,12 @@ impl HostAdapter for SystemdHost {
                 }
                 sealed => sealed?,
             };
+            for mm in detect_claude_model_mismatches(Path::new(LAB_STATE_ROOT), &c.run, c) {
+                eprintln!(
+                    "warning: {} {}-{} claude served model mismatch: requested={} served={:?} mismatched={:?}",
+                    c.run, mm.agent, mm.request_index, mm.requested_model, mm.served_models, mm.mismatched_models
+                );
+            }
             let reason = if sealed.is_none() { "evidence_changed" } else { "agent_failed_or_unknown" };
             if let (true, Some(artifact_hash)) = (c.is_complete(), sealed) {
                 snap.completed_artifacts.insert(
@@ -511,9 +1357,13 @@ impl HostAdapter for SystemdHost {
     fn begin_launch(&mut self, launch: Launch<'_>) {
         let (node, attempt) = (launch.node, launch.attempt);
         self.known_attempts.insert(node, (attempt, launch.worker_epoch));
+        let target = match &self.plan.node_kinds[node] {
+            NodeKind::Computer => LaunchTarget::Computer(launch.definition.clone()),
+            NodeKind::Board(board_spec) => LaunchTarget::Board(board_spec.clone()),
+        };
         let job = LaunchJob {
             owner: PlanOwner { plan_id: launch.plan_id.to_owned(), node, attempt },
-            definition: launch.definition.clone(),
+            target,
             index: Arc::clone(&self.index),
         };
         let report = self.reports.0.clone();
@@ -599,6 +1449,15 @@ pub fn run_plan(plan_path: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct BoardDriveState {
+    last_wal_stat: Option<(u64, i64, i64)>,
+    last_inspect: Option<Value>,
+    member_runs: BTreeMap<String, String>,
+    draining_failure: bool,
+    launch_failed_agents: BTreeSet<(String, u64, String)>,
+}
+
 /// A plan being carried out: the engine that decides, and what this process learned on the way.
 struct PlanRun {
     engine: HostEngine,
@@ -606,6 +1465,8 @@ struct PlanRun {
     cost_model: CostModel,
     /// Agents that could not be asked, by node and attempt. They are not asked again in that attempt.
     unaskable: BTreeSet<(usize, u64, String)>,
+    /// Single-threaded per-attempt `KvmLive` board driver state (stat-gated WAL polling + drain).
+    board_states: BTreeMap<(usize, u64), BoardDriveState>,
 }
 
 /// An active attempt whose launch has ended.
@@ -659,11 +1520,15 @@ impl PlanRun {
         // strictly under the acquired lock.
         let store = FileWalStore::try_open_nonblocking(&plans_dir.join(format!("{plan_id}.wal")))?;
         let mut known_attempts: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+        let mut known_bound_runs: BTreeMap<usize, String> = BTreeMap::new();
         if let Some(existing) = PlanWal::inspect_existing_locked(&store, &plan)? {
             capacity = existing.capacity;
             budget_cap = existing.budget_cap;
             for (node, meta) in existing.active_meta {
                 known_attempts.insert(node, (meta.attempt, meta.worker_epoch));
+                if let Some(rn) = meta.run_name {
+                    known_bound_runs.insert(node, rn);
+                }
             }
         }
         let (lab_mb, agents_mb) = (lab_slice_max_mb, agents_slice_max_mb);
@@ -690,13 +1555,14 @@ impl PlanRun {
             busy_retry_ms: BUSY_RETRY_MS,
         };
         let metrics = FileMetricsSink::open(&plans_dir.join(format!("{plan_id}.metrics.jsonl")))?;
-        let host = SystemdHost::for_plan(plan.clone(), known_attempts);
+        let host = SystemdHost::for_plan(plan.clone(), known_attempts, known_bound_runs);
         host.take_up_starts(&plan_id)?;
         Ok(Self {
             engine: Engine::open(plan, store, host, metrics, cfg, unix_timestamp_ms())?,
             plan_id,
             cost_model,
             unaskable: BTreeSet::new(),
+            board_states: BTreeMap::new(),
         })
     }
 
@@ -740,17 +1606,140 @@ impl PlanRun {
         if active.is_empty() {
             return Ok(false);
         }
-        let targets: Vec<(&str, &str)> = active
-            .iter()
-            .map(|at| (at.run_name.as_str(), at.computer_id.as_str()))
-            .collect();
-        let runs = self.engine.host().inspect_runs(&targets)?;
+        let active_units = computer::list_active_systemd_units()?;
+        let mut solo_attempts = Vec::new();
+        let mut board_attempts = Vec::new();
+        for at in active {
+            match &self.engine.plan().node_kinds[at.node] {
+                NodeKind::Computer => solo_attempts.push(at),
+                NodeKind::Board(spec) => board_attempts.push((at, spec.clone())),
+            }
+        }
+
         let mut any_settled = false;
-        let mut ended = Vec::new();
-        for at in &active {
-            // The computer may since have been discarded, and even made again under another name.
-            let Some(run) = runs.get(&at.run_name) else {
-                any_settled |= self.engine.on_attempt_failed(
+
+        if !solo_attempts.is_empty() {
+            let targets: Vec<(&str, &str)> = solo_attempts
+                .iter()
+                .map(|at| (at.run_name.as_str(), at.computer_id.as_str()))
+                .collect();
+            let runs = self
+                .engine
+                .host()
+                .inspect_runs_with_units(&targets, &active_units)?;
+            let mut ended = Vec::new();
+            for at in &solo_attempts {
+                // The computer may since have been discarded, and even made again under another name.
+                let Some(run) = runs.get(&at.run_name) else {
+                    any_settled |= self.engine.on_attempt_failed(
+                        at.node,
+                        at.attempt,
+                        at.worker_epoch,
+                        0,
+                        false,
+                        "run_missing_or_discarded",
+                        unix_timestamp_ms(),
+                    )?;
+                    continue;
+                };
+                if lab::has_runtime_dir(&run.run) && !is_on_for(&run.run, &self.plan_id)? {
+                    // It went off, and someone else turned it on since. Its node waits for it like any other.
+                    let (epoch, now_ms) = (at.worker_epoch, unix_timestamp_ms());
+                    any_settled |= self
+                        .engine
+                        .on_attempt_failed(at.node, at.attempt, epoch, 0, true, BUSY, now_ms)?;
+                    continue;
+                }
+                let asked = self.ask_next_requests(at, run);
+                if asked == Asked::WaitForShare {
+                    continue;
+                }
+                if asked == Asked::More || is_any_request_running(run) {
+                    continue;
+                }
+                ended.push(EndedAttempt { at, run });
+            }
+            any_settled |= self.settle(&ended)?;
+        }
+
+        for (at, board_spec) in &board_attempts {
+            if self.poll_board_attempt(at, board_spec, &active_units)? {
+                self.board_states.remove(&(at.node, at.attempt));
+                any_settled = true;
+            }
+        }
+
+        Ok(any_settled)
+    }
+
+    /// Drives one active `KvmLive` board attempt single-threaded from `Open` -> `grant-opening` ->
+    /// `issue`-before-launch -> `finish` -> `grant` -> unified stop-before-`Close` teardown ->
+    /// `evidence::seal` -> `board-op verify` -> `PlanWal::Publish`.
+    /// Gates `board-op inspect` on `board.wal` `stat (len, mtime)` change or agent exit/VM death
+    /// so idle ticks spawn zero subprocesses.
+    fn poll_board_attempt(
+        &mut self,
+        at: &ActiveAttempt,
+        board_spec: &BoardPlanSpec,
+        initial_active_units: &BTreeSet<String>,
+    ) -> io::Result<bool> {
+        let state_root = Path::new(LAB_STATE_ROOT);
+        let board_dir = state_root.join("boards").join(&board_spec.group16);
+        let wal_path = board_dir.join("board.wal");
+        let dir_str = path_to_str(&board_dir)?.to_owned();
+        let group_hex = encode_hex(&board_spec.group);
+        let attempt_s = at.attempt.to_string();
+
+        // Phase 1: If `board.wal` has not yet committed `Open`, create the board dir, open, and
+        // grant the opening batch right here on the main PlanRun thread (after BindRun).
+        let needs_open = match fs::symlink_metadata(&wal_path) {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => {
+                // Only probe inspect on first sight (when state has no cached inspect yet).
+                if self
+                    .board_states
+                    .get(&(at.node, at.attempt))
+                    .is_none_or(|s| s.last_inspect.is_none())
+                {
+                    try_inspect_board_if_opened(&board_dir)?.is_none()
+                } else {
+                    false
+                }
+            }
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => {
+                return Err(io_error(format!(
+                    "board WAL path is not a regular file: {}",
+                    wal_path.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(e) => return Err(e),
+        };
+        if needs_open {
+            let resolved_runs = {
+                let mut map = BTreeMap::new();
+                let mut missing = false;
+                let mut idx = self
+                    .engine
+                    .host()
+                    .index
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for (member, cid) in &board_spec.members {
+                    match idx.find(cid, None)? {
+                        Some(run_name) => {
+                            map.insert(member.clone(), run_name);
+                        }
+                        None => {
+                            missing = true;
+                            break;
+                        }
+                    }
+                }
+                if missing { None } else { Some(map) }
+            };
+            let Some(resolved_runs) = resolved_runs else {
+                return self.engine.on_attempt_failed(
                     at.node,
                     at.attempt,
                     at.worker_epoch,
@@ -758,27 +1747,751 @@ impl PlanRun {
                     false,
                     "run_missing_or_discarded",
                     unix_timestamp_ms(),
-                )?;
-                continue;
+                );
             };
-            if lab::has_runtime_dir(&run.run) && !is_on_for(&run.run, &self.plan_id)? {
-                // It went off, and someone else turned it on since. Its node waits for it like any other.
-                let (epoch, now_ms) = (at.worker_epoch, unix_timestamp_ms());
-                any_settled |= self
-                    .engine
-                    .on_attempt_failed(at.node, at.attempt, epoch, 0, true, BUSY, now_ms)?;
-                continue;
+            let targets: Vec<(&str, &str)> = board_spec
+                .members
+                .iter()
+                .map(|(m, cid)| (resolved_runs[m].as_str(), cid.as_str()))
+                .collect();
+            let member_cruns = self
+                .engine
+                .host()
+                .inspect_runs_with_units(&targets, initial_active_units)?;
+            for (member, run_name) in &resolved_runs {
+                let Some(c) = member_cruns.get(run_name) else {
+                    return self.engine.on_attempt_failed(
+                        at.node,
+                        at.attempt,
+                        at.worker_epoch,
+                        0,
+                        false,
+                        "run_missing_or_discarded",
+                        unix_timestamp_ms(),
+                    );
+                };
+                if lab::has_runtime_dir(&c.run) && !is_on_for(&c.run, &self.plan_id)? {
+                    return self.engine.on_attempt_failed(
+                        at.node,
+                        at.attempt,
+                        at.worker_epoch,
+                        0,
+                        true,
+                        BUSY,
+                        unix_timestamp_ms(),
+                    );
+                }
+                if !c.active {
+                    let _ = stop_computer_of(&self.plan_id, at.node);
+                    if resolved_runs.values().any(|r| lab::has_runtime_dir(r)) {
+                        return Ok(false);
+                    }
+                    return self.engine.on_attempt_failed(
+                        at.node,
+                        at.attempt,
+                        at.worker_epoch,
+                        0,
+                        true,
+                        &format!("board_member_{member}_vm_died_before_open"),
+                        unix_timestamp_ms(),
+                    );
+                }
             }
-            let asked = self.ask_next_requests(at, run);
-            if asked == Asked::WaitForShare {
-                continue;
+
+            create_board_dir(&board_dir)?;
+            let bindings = BoardBindings {
+                group: Some(board_spec.group),
+                runs: resolved_runs.clone(),
+            };
+            let open_ev = BoardWalEvent::Open {
+                trust: TrustDomain::KvmComputer,
+                attempt: at.attempt,
+                config: board_spec.open_config.clone(),
+                bindings,
             }
-            if asked == Asked::More || is_any_request_running(run) {
-                continue;
-            }
-            ended.push(EndedAttempt { at, run });
+            .to_value();
+            let open_stdin = json!({
+                "config": open_ev["config"],
+                "bindings": open_ev["bindings"],
+                "attempt": open_ev["attempt"],
+            })
+            .to_string();
+            exec_board_op(&["open", &dir_str], Some(open_stdin.as_bytes()))?;
+            exec_board_op(
+                &["grant-opening", &dir_str, &attempt_s, &group_hex],
+                None,
+            )?;
+            let st = self.board_states.entry((at.node, at.attempt)).or_default();
+            st.member_runs = resolved_runs;
+            st.last_wal_stat = None;
+            st.last_inspect = None;
         }
-        Ok(self.settle(&ended)? || any_settled)
+
+        // Phase 2: Stat-gated `board-op inspect`.
+        let cur_stat = wal_file_stat(&wal_path)?;
+        let st = self.board_states.entry((at.node, at.attempt)).or_default();
+        let mut active_units = initial_active_units.clone();
+
+        let inspect_member_runs = |host: &SystemdHost,
+                                   member_runs: &BTreeMap<String, String>,
+                                   units: &BTreeSet<String>|
+         -> io::Result<BTreeMap<String, ComputerRun>> {
+            let targets: Vec<(&str, &str)> = board_spec
+                .members
+                .iter()
+                .filter_map(|(m, cid)| Some((member_runs.get(m)?.as_str(), cid.as_str())))
+                .collect();
+            let by_run = host.inspect_runs_with_units(&targets, units)?;
+            let mut by_member = BTreeMap::new();
+            for (m, run_name) in member_runs {
+                if let Some(c) = by_run.get(run_name) {
+                    by_member.insert(m.clone(), c.clone());
+                }
+            }
+            Ok(by_member)
+        };
+
+        let mut member_cruns = if !st.member_runs.is_empty() {
+            inspect_member_runs(self.engine.host(), &st.member_runs, &active_units)?
+        } else {
+            BTreeMap::new()
+        };
+
+        // Decide whether we can skip `board-op inspect` entirely on this idle tick.
+        let needs_inspect = if st.last_inspect.is_none()
+            || st.last_wal_stat != Some(cur_stat)
+            || st.draining_failure
+            || st.member_runs.len() != board_spec.members.len()
+        {
+            true
+        } else {
+            let cached = st.last_inspect.as_ref().unwrap();
+            let mut need = cached["closed"] == Value::Bool(true)
+                || cached["had_failure"] == Value::Bool(true)
+                || cached["ready_members"]
+                    .as_array()
+                    .is_some_and(|r| !r.is_empty());
+            if !need {
+                let mut any_active_turn = false;
+                for m_cfg in &board_spec.open_config.members {
+                    let Some(c) = member_cruns.get(&m_cfg.name) else {
+                        need = true;
+                        break;
+                    };
+                    if !c.active
+                        || (lab::has_runtime_dir(&c.run) && !is_on_for(&c.run, &self.plan_id)?)
+                    {
+                        need = true;
+                        break;
+                    }
+                    let mv = &cached["members"][&m_cfg.name];
+                    let active_turn = mv["active_turn"].as_u64().unwrap_or(0);
+                    let granted_turn = mv["granted_turn"].as_u64().unwrap_or(0);
+                    if granted_turn == 0 {
+                        need = true;
+                        break;
+                    }
+                    if active_turn > 0 {
+                        any_active_turn = true;
+                        let issued_mask = mv["issued_mask"].as_u64().unwrap_or(0) as u32;
+                        let req_idx = (active_turn as usize).saturating_sub(1);
+                        let mut any_running = false;
+                        for (a_idx, a_cfg) in m_cfg.agents.iter().enumerate() {
+                            if a_cfg.max_requests < active_turn {
+                                continue;
+                            }
+                            let was_issued = a_idx < 32 && ((issued_mask >> (a_idx as u32)) & 1) != 0;
+                            if !was_issued {
+                                need = true;
+                                break;
+                            }
+                            match c.agents.get(&a_cfg.name).and_then(|reqs| reqs.get(req_idx)) {
+                                Some(RequestState::Running) => any_running = true,
+                                _ => {}
+                            }
+                        }
+                        if !any_running {
+                            need = true;
+                            break;
+                        }
+                    }
+                }
+                if !any_active_turn {
+                    need = true;
+                }
+            }
+            need
+        };
+
+        if !needs_inspect {
+            return Ok(false);
+        }
+
+        let mut insp = exec_board_op(&["inspect", &dir_str], None)?;
+        let fresh_stat = wal_file_stat(&wal_path)?;
+        if insp["group"].as_str() != Some(group_hex.as_str()) {
+            return self.engine.on_attempt_failed(
+                at.node,
+                at.attempt,
+                at.worker_epoch,
+                0,
+                false,
+                "board_group_mismatch",
+                unix_timestamp_ms(),
+            );
+        }
+        if insp["status"].as_str() == Some("torn_tail") {
+            if insp["closed"] == Value::Bool(true) {
+                return self.engine.on_attempt_failed(
+                    at.node,
+                    at.attempt,
+                    at.worker_epoch,
+                    0,
+                    false,
+                    "board_sealed_tail",
+                    unix_timestamp_ms(),
+                );
+            }
+            if insp["attempt"].as_u64() != Some(at.attempt) {
+                return self.engine.on_attempt_failed(
+                    at.node,
+                    at.attempt,
+                    at.worker_epoch,
+                    0,
+                    true,
+                    BUSY,
+                    unix_timestamp_ms(),
+                );
+            }
+            // Any torn tail on our own live board is read-only folded by `board-op inspect` and
+            // quarantined/repaired under `boards:boards` by the next mutating `board-op` call.
+        }
+
+        let member_runs = extract_bound_member_runs(&insp, board_spec)?;
+        if insp["closed"] == Value::Bool(true) {
+            return self.finalize_closed_board(at, board_spec, &board_dir, &member_runs);
+        }
+        if insp["attempt"].as_u64() != Some(at.attempt) {
+            return self.engine.on_attempt_failed(
+                at.node,
+                at.attempt,
+                at.worker_epoch,
+                0,
+                true,
+                BUSY,
+                unix_timestamp_ms(),
+            );
+        }
+
+        // Recover crash between `open` and `grant-opening`.
+        let opening_not_granted = board_spec.open_config.members.iter().all(|m_cfg| {
+            insp["members"][&m_cfg.name]["granted_turn"]
+                .as_u64()
+                .unwrap_or(0)
+                == 0
+        });
+        if opening_not_granted {
+            exec_board_op(&["grant-opening", &dir_str, &attempt_s, &group_hex], None)?;
+            insp = exec_board_op(&["inspect", &dir_str], None)?;
+        }
+
+        {
+            let st = self.board_states.entry((at.node, at.attempt)).or_default();
+            st.member_runs = member_runs.clone();
+            st.last_wal_stat = Some(fresh_stat);
+            st.last_inspect = Some(insp.clone());
+        }
+
+        member_cruns = inspect_member_runs(self.engine.host(), &member_runs, &active_units)?;
+
+        // Phase 3: Inner progression loop (issue -> launch -> finish -> grant).
+        for _step in 0..1024 {
+            let mut draining_failure = self
+                .board_states
+                .get(&(at.node, at.attempt))
+                .is_some_and(|s| s.draining_failure);
+            if insp["had_failure"] == Value::Bool(true) {
+                draining_failure = true;
+            }
+            // If `board.wal` has ALREADY cleanly converged (opening batch granted, zero active
+            // turns, zero ready members, `!had_failure`), do NOT treat already-stopped VMs (e.g.,
+            // after a crash between `stop_run` and `Close(Normal)`) as a VM-death failure!
+            let any_active_now = board_spec.open_config.members.iter().any(|m_cfg| {
+                insp["members"][&m_cfg.name]["active_turn"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 0
+            });
+            let any_ready_now = insp["ready_members"]
+                .as_array()
+                .is_some_and(|r| !r.is_empty());
+            let already_converged = !draining_failure
+                && insp["had_failure"] != Value::Bool(true)
+                && !any_active_now
+                && !any_ready_now;
+            if !already_converged {
+                for (member, run_name) in &member_runs {
+                    match member_cruns.get(member) {
+                        None => draining_failure = true,
+                        Some(c) => {
+                            let has_rt = lab::has_runtime_dir(run_name);
+                            if !c.active || (has_rt && !is_on_for(run_name, &self.plan_id)?) {
+                                draining_failure = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(st) = self.board_states.get_mut(&(at.node, at.attempt)) {
+                st.draining_failure = draining_failure;
+            }
+
+            let mut wal_mutated = false;
+            for m_cfg in &board_spec.open_config.members {
+                let mv = &insp["members"][&m_cfg.name];
+                let active_turn = mv["active_turn"].as_u64().unwrap_or(0);
+                if active_turn == 0 {
+                    continue;
+                }
+                let mut issued_mask = mv["issued_mask"].as_u64().unwrap_or(0) as u32;
+                let run_name = &member_runs[&m_cfg.name];
+                let c_opt = member_cruns.get(&m_cfg.name);
+                let vm_alive = c_opt.is_some_and(|c| c.active);
+                let turn_s = active_turn.to_string();
+                let mut waiting_for_share = false;
+                let mut launched_now = false;
+
+                // Issue-before-launch + crash recovery via `{n}-prompt.txt` (`O_CREAT|O_EXCL`).
+                if !draining_failure && vm_alive {
+                    let mut agents_to_launch = Vec::new();
+                    for (a_idx, a_cfg) in m_cfg.agents.iter().enumerate() {
+                        if a_cfg.max_requests < active_turn {
+                            continue;
+                        }
+                        let already_failed = self
+                            .board_states
+                            .get(&(at.node, at.attempt))
+                            .is_some_and(|s| {
+                                s.launch_failed_agents.contains(&(
+                                    m_cfg.name.clone(),
+                                    active_turn,
+                                    a_cfg.name.clone(),
+                                ))
+                            });
+                        if already_failed {
+                            continue;
+                        }
+                        let was_issued = a_idx < 32 && ((issued_mask >> (a_idx as u32)) & 1) != 0;
+                        let prompt_path = state_root
+                            .join("runs")
+                            .join(run_name)
+                            .join("conversations")
+                            .join(&a_cfg.name)
+                            .join(format!("{active_turn}-prompt.txt"));
+                        if !was_issued || !prompt_path.exists() {
+                            agents_to_launch.push((a_idx, a_cfg.name.clone(), was_issued, prompt_path));
+                        }
+                    }
+
+                    if !agents_to_launch.is_empty() {
+                        if let Err(e) = ensure_share_active(run_name) {
+                            eprintln!("{run_name} share@{run_name} not active: {e}");
+                            waiting_for_share = true;
+                        } else {
+                            for (a_idx, agent_name, was_issued, prompt_path) in agents_to_launch {
+                                if !was_issued {
+                                    if prompt_path.exists() {
+                                        eprintln!(
+                                            "{run_name} {agent_name} turn {active_turn}: unexpected pre-existing prompt before Issue"
+                                        );
+                                        if let Some(st) =
+                                            self.board_states.get_mut(&(at.node, at.attempt))
+                                        {
+                                            st.launch_failed_agents.insert((
+                                                m_cfg.name.clone(),
+                                                active_turn,
+                                                agent_name,
+                                            ));
+                                            st.draining_failure = true;
+                                        }
+                                        draining_failure = true;
+                                        continue;
+                                    }
+                                    exec_board_op(
+                                        &[
+                                            "issue",
+                                            &dir_str,
+                                            &attempt_s,
+                                            &group_hex,
+                                            &m_cfg.name,
+                                            &turn_s,
+                                            &agent_name,
+                                        ],
+                                        None,
+                                    )?;
+                                    issued_mask |= 1u32 << (a_idx as u32);
+                                    wal_mutated = true;
+                                }
+                                if !prompt_path.exists() {
+                                    match lab::launch_agent_request_indexed(
+                                        run_name,
+                                        &agent_name,
+                                        active_turn as usize,
+                                        Some(&self.plan_id),
+                                        Some(&self.engine.host().index),
+                                        Some(active_turn),
+                                    ) {
+                                        Ok(()) => {
+                                            launched_now = true;
+                                        }
+                                        Err(e) => {
+                                            eprintln!(
+                                                "{run_name} ask {agent_name} {active_turn} (board): {e}"
+                                            );
+                                            if let Some(st) =
+                                                self.board_states.get_mut(&(at.node, at.attempt))
+                                            {
+                                                st.launch_failed_agents.insert((
+                                                    m_cfg.name.clone(),
+                                                    active_turn,
+                                                    agent_name,
+                                                ));
+                                                st.draining_failure = true;
+                                            }
+                                            draining_failure = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if waiting_for_share || launched_now {
+                    if launched_now {
+                        wal_mutated = true;
+                    }
+                    continue;
+                }
+
+                // Check whether all expected agents of `(m, active_turn)` have completed.
+                let req_idx = (active_turn as usize).saturating_sub(1);
+                let mut any_running = false;
+                let mut any_pending_launch = false;
+                for (a_idx, a_cfg) in m_cfg.agents.iter().enumerate() {
+                    if a_cfg.max_requests < active_turn {
+                        continue;
+                    }
+                    let was_issued = a_idx < 32 && ((issued_mask >> (a_idx as u32)) & 1) != 0;
+                    if !was_issued {
+                        if !draining_failure && vm_alive {
+                            any_pending_launch = true;
+                        }
+                        continue;
+                    }
+                    if c_opt
+                        .and_then(|c| c.agents.get(&a_cfg.name))
+                        .and_then(|reqs| reqs.get(req_idx))
+                        == Some(&RequestState::Running)
+                    {
+                        any_running = true;
+                    }
+                }
+
+                if !any_running && !any_pending_launch {
+                    let exits = build_member_turn_exits(
+                        &m_cfg.agents,
+                        active_turn,
+                        issued_mask,
+                        c_opt,
+                    );
+                    let any_not_ok = exits.iter().any(|e| e.status != AgentExitStatus::Ok);
+                    let exits_json = exits_to_json(&exits);
+                    exec_board_op(
+                        &[
+                            "finish",
+                            &dir_str,
+                            &attempt_s,
+                            &group_hex,
+                            &m_cfg.name,
+                            &turn_s,
+                        ],
+                        Some(exits_json.as_bytes()),
+                    )?;
+                    wal_mutated = true;
+                    if any_not_ok {
+                        draining_failure = true;
+                        if let Some(st) = self.board_states.get_mut(&(at.node, at.attempt)) {
+                            st.draining_failure = true;
+                        }
+                    }
+                }
+            }
+
+            if wal_mutated {
+                insp = exec_board_op(&["inspect", &dir_str], None)?;
+                let stat_now = wal_file_stat(&wal_path)?;
+                if let Some(st) = self.board_states.get_mut(&(at.node, at.attempt)) {
+                    st.last_wal_stat = Some(stat_now);
+                    st.last_inspect = Some(insp.clone());
+                }
+                active_units = computer::list_active_systemd_units()?;
+                member_cruns = inspect_member_runs(self.engine.host(), &member_runs, &active_units)?;
+                continue;
+            }
+
+            // Grant ready members ONLY when healthy (zero VM deaths and `!had_failure`).
+            if !draining_failure && insp["had_failure"] != Value::Bool(true) {
+                let ready: Vec<String> = insp["ready_members"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !ready.is_empty() {
+                    let all_vms_alive = member_runs
+                        .keys()
+                        .all(|m| member_cruns.get(m).is_some_and(|c| c.active));
+                    if !all_vms_alive {
+                        if let Some(st) = self.board_states.get_mut(&(at.node, at.attempt)) {
+                            st.draining_failure = true;
+                        }
+                    } else {
+                        for m in &ready {
+                            exec_board_op(&["grant", &dir_str, &attempt_s, &group_hex, m], None)?;
+                        }
+                        insp = exec_board_op(&["inspect", &dir_str], None)?;
+                        let stat_now = wal_file_stat(&wal_path)?;
+                        if let Some(st) = self.board_states.get_mut(&(at.node, at.attempt)) {
+                            st.last_wal_stat = Some(stat_now);
+                            st.last_inspect = Some(insp.clone());
+                        }
+                        active_units = computer::list_active_systemd_units()?;
+                        member_cruns =
+                            inspect_member_runs(self.engine.host(), &member_runs, &active_units)?;
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+
+        // Phase 4: Check whether any turns are still running / draining, or enter unified teardown.
+        let draining_failure = self
+            .board_states
+            .get(&(at.node, at.attempt))
+            .is_some_and(|s| s.draining_failure)
+            || insp["had_failure"] == Value::Bool(true);
+        let any_active_turn = board_spec.open_config.members.iter().any(|m_cfg| {
+            insp["members"][&m_cfg.name]["active_turn"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        });
+        if any_active_turn {
+            if !draining_failure {
+                return Ok(false);
+            }
+            let any_agent_running = member_cruns.values().any(is_any_request_running);
+            if any_agent_running {
+                return Ok(false);
+            }
+        }
+
+        // Phase 5: Unified stop-before-Close teardown.
+        // 1. Stop ALL member VMs + `board-port@` side-by-side FIRST.
+        let run_names: Vec<String> = member_runs.values().cloned().collect();
+        let stops = side_by_side(&run_names, |r| lab::stop_run(r, Some(&self.plan_id)));
+        for (r, stopped) in run_names.iter().zip(stops) {
+            if let Err(err) = stopped {
+                eprintln!("{r} stop: {err}");
+            }
+        }
+        if run_names.iter().any(|r| lab::has_runtime_dir(r)) {
+            return Ok(false);
+        }
+
+        // 2. Settle any remaining active turns now that zero guests or `board-port@` daemons are on.
+        insp = settle_remaining_active_turns(
+            &board_dir,
+            at.attempt,
+            &group_hex,
+            board_spec,
+            &member_runs,
+        )?;
+
+        // 3. Close(Normal | Failure) cleanly.
+        if insp["closed"] != Value::Bool(true) {
+            let ready_empty = insp["ready_members"]
+                .as_array()
+                .is_some_and(Vec::is_empty);
+            let close_reason = if !draining_failure
+                && insp["had_failure"] != Value::Bool(true)
+                && ready_empty
+            {
+                "normal"
+            } else {
+                "failure"
+            };
+            exec_board_op(
+                &["close", &dir_str, &attempt_s, &group_hex, close_reason],
+                None,
+            )?;
+        }
+
+        // 4. Seal members, verify board, and Publish / Fail in PlanWal.
+        self.finalize_closed_board(at, board_spec, &board_dir, &member_runs)
+    }
+
+    /// Seals every member run, runs `board-op verify`, emits rate-limit / served-model telemetry,
+    /// and commits `PlanWal::Publish` (on verified `Closed(Normal)`) or `on_attempt_failed`.
+    fn finalize_closed_board(
+        &mut self,
+        at: &ActiveAttempt,
+        board_spec: &BoardPlanSpec,
+        board_dir: &Path,
+        member_runs: &BTreeMap<String, String>,
+    ) -> io::Result<bool> {
+        let state_root = Path::new(LAB_STATE_ROOT);
+        let now_ms = unix_timestamp_ms();
+        let run_names: Vec<String> = member_runs.values().cloned().collect();
+
+        // Ensure every member VM is off (if owned by us, stop; if owned by someone else, yield BUSY).
+        for r in &run_names {
+            if lab::has_runtime_dir(r) {
+                if !is_on_for(r, &self.plan_id)? {
+                    return self.engine.on_attempt_failed(
+                        at.node,
+                        at.attempt,
+                        at.worker_epoch,
+                        0,
+                        true,
+                        BUSY,
+                        now_ms,
+                    );
+                }
+                if let Err(err) = lab::stop_run(r, Some(&self.plan_id)) {
+                    eprintln!("{r} stop: {err}");
+                }
+            }
+        }
+        if run_names.iter().any(|r| lab::has_runtime_dir(r)) {
+            return Ok(false);
+        }
+
+        let no_active = BTreeSet::new();
+        let targets: Vec<(&str, &str)> = board_spec
+            .members
+            .iter()
+            .map(|(m, cid)| (member_runs[m].as_str(), cid.as_str()))
+            .collect();
+        let by_run = self
+            .engine
+            .host()
+            .inspect_runs_with_units(&targets, &no_active)?;
+        let mut member_cruns = BTreeMap::new();
+        for (m, r) in member_runs {
+            if let Some(c) = by_run.get(r) {
+                member_cruns.insert(m.clone(), c.clone());
+            }
+        }
+
+        for pool in detect_board_rate_limited_pools(state_root, &member_cruns) {
+            self.engine.on_provider_rate_limit(pool, 0, now_ms);
+        }
+        for c in member_cruns.values() {
+            for mm in detect_claude_model_mismatches(state_root, &c.run, c) {
+                eprintln!(
+                    "warning: {} {}-{} claude served model mismatch: requested={} served={:?} mismatched={:?}",
+                    c.run, mm.agent, mm.request_index, mm.requested_model, mm.served_models, mm.mismatched_models
+                );
+                self.engine.metrics_mut().emit(json!({
+                    "kind": "guard",
+                    "guard": "claude_model_mismatch",
+                    "plan_id": self.plan_id,
+                    "ts_ms": now_ms,
+                    "node": at.node,
+                    "attempt": at.attempt,
+                    "run": c.run,
+                    "agent": mm.agent,
+                    "request": mm.request_index,
+                    "requested_model": mm.requested_model,
+                    "served_models": mm.served_models,
+                    "mismatched_models": mm.mismatched_models,
+                }));
+            }
+        }
+
+        let dir_str = path_to_str(board_dir)?;
+        let verified_summary = exec_board_op(&["verify", dir_str], None)?;
+        let close_reason = verified_summary["close_reason"].as_str();
+        let closed_normal = verified_summary["ok"] == Value::Bool(true)
+            && verified_summary["status"].as_str() == Some("closed")
+            && close_reason == Some("normal");
+        let cost_micros = estimate_board_attempt_cost_micros(
+            state_root,
+            &member_cruns,
+            &self.engine.plan().specs[at.node],
+            &self.cost_model,
+            closed_normal,
+        );
+
+        let mut member_seals = BTreeMap::new();
+        let mut any_tampered = false;
+        for (member, run_name) in member_runs {
+            match seal(run_name) {
+                Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Ok(false),
+                Ok(Some(hash)) => {
+                    member_seals.insert(member.clone(), hash);
+                }
+                Ok(None) => {
+                    any_tampered = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if closed_normal && !any_tampered {
+            if let Some(root_hex) = verified_summary["root"].as_str() {
+                let verified = exec_board_op(&["verify", dir_str, "--root", root_hex], None)?;
+                if verified["ok"] == Value::Bool(true) {
+                    let artifact_hash = compute_board_artifact_hash(root_hex, &member_seals);
+                    for pool in board_agent_pools(board_spec) {
+                        self.engine.on_provider_success(pool);
+                    }
+                    return self.engine.on_completion(
+                        at.node,
+                        at.attempt,
+                        at.worker_epoch,
+                        cost_micros,
+                        artifact_hash,
+                        now_ms,
+                    );
+                }
+            }
+        }
+
+        let reason = if any_tampered {
+            "evidence_changed"
+        } else if close_reason == Some("cancelled") {
+            "board_cancelled"
+        } else if closed_normal {
+            "board_verify_failed"
+        } else {
+            "board_failed"
+        };
+        self.engine.on_attempt_failed(
+            at.node,
+            at.attempt,
+            at.worker_epoch,
+            cost_micros,
+            false,
+            reason,
+            now_ms,
+        )
     }
 
     /// Gives every agent that has finished what it was asked its next request.
@@ -805,7 +2518,14 @@ impl PlanRun {
         }
         let mut asked = Asked::Nothing;
         for (agent, n) in next {
-            match lab::launch_agent_request(run_name, &agent, n, Some(&self.plan_id)) {
+            match lab::launch_agent_request_indexed(
+                run_name,
+                &agent,
+                n,
+                Some(&self.plan_id),
+                Some(&self.engine.host().index),
+                None,
+            ) {
                 Ok(()) => asked = Asked::More,
                 Err(e) => {
                     eprintln!("{run_name} ask {agent} {n}: {e}");
@@ -853,6 +2573,26 @@ impl PlanRun {
             Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Ok(false),
             sealed => sealed?,
         };
+        for mm in detect_claude_model_mismatches(Path::new(LAB_STATE_ROOT), run_name, c) {
+            eprintln!(
+                "warning: {run_name} {}-{} claude served model mismatch: requested={} served={:?} mismatched={:?}",
+                mm.agent, mm.request_index, mm.requested_model, mm.served_models, mm.mismatched_models
+            );
+            self.engine.metrics_mut().emit(json!({
+                "kind": "guard",
+                "guard": "claude_model_mismatch",
+                "plan_id": self.plan_id,
+                "ts_ms": now_ms,
+                "node": at.node,
+                "attempt": at.attempt,
+                "run": run_name,
+                "agent": mm.agent,
+                "request": mm.request_index,
+                "requested_model": mm.requested_model,
+                "served_models": mm.served_models,
+                "mismatched_models": mm.mismatched_models,
+            }));
+        }
         let reason = if sealed.is_none() { "evidence_changed" } else { "agent_failed_or_unknown" };
         if let (true, Some(artifact_hash)) = (c.is_complete(), sealed) {
             for pool in agent_pools_for(&c.definition) {
@@ -1161,5 +2901,174 @@ mod tests {
         // Actual cost overruns must not be clipped to max_cost_micros (`PlanCore` tracks overruns).
         let tight_spec = NodeSpec { max_cost_micros: 1, ..spec };
         assert_eq!(estimate_attempt_cost_micros(&dir.0, "r0001", &c, &tight_spec, &cm), cost);
+    }
+
+    #[test]
+    fn detect_claude_model_mismatches_reads_exit_json_and_ignores_clean_or_other_clis() {
+        let dir = TempDir::new("claude-mismatch");
+        let run_dir = dir.0.join("runs/r0001");
+        fs::create_dir_all(run_dir.join("trace/a")).unwrap();
+        fs::create_dir_all(run_dir.join("trace/b")).unwrap();
+        fs::create_dir_all(run_dir.join("conversations/a")).unwrap();
+
+        let def = sample_computer(
+            2,
+            json!({
+                "a": {"cli": "claude", "model": "claude-opus-5-6", "effort": "high", "requests": ["r1", "r2", "r3"]},
+                "b": {"cli": "codex", "model": "gpt-6.3-astra", "effort": "high", "requests": ["r1"]}
+            }),
+        );
+        // Request 1: clean exit.json.
+        fs::write(
+            run_dir.join("trace/a/a-1.exit.json"),
+            json!({
+                "code": 0,
+                "rate_limited": false,
+                "provider_error": null,
+                "requested_model": "claude-opus-5-6",
+                "served_models": ["claude-opus-5-6"],
+                "mismatched_models": [],
+                "model_downgraded": false
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Request 2: downgraded exit.json fast path.
+        fs::write(
+            run_dir.join("trace/a/a-2.exit.json"),
+            json!({
+                "code": 0,
+                "rate_limited": false,
+                "provider_error": null,
+                "requested_model": "claude-opus-5-6",
+                "served_models": ["claude-opus-5-5", "claude-opus-5-6"],
+                "mismatched_models": ["claude-opus-5-5"],
+                "model_downgraded": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Request 3: legacy exit.json without served-model fields -> falls back to raw 3.jsonl evidence.
+        fs::write(
+            run_dir.join("trace/a/a-3.exit.json"),
+            json!({"code": 0, "rate_limited": false, "provider_error": null}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            run_dir.join("conversations/a/3.jsonl"),
+            format!(
+                "{}\n{}\n",
+                json!({"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": []}}),
+                json!({"type": "result", "modelUsage": {"claude-sonnet-5-6": {}}}),
+            ),
+        )
+        .unwrap();
+        // Non-Claude agent ignored.
+        fs::write(
+            run_dir.join("trace/b/b-1.exit.json"),
+            json!({
+                "code": 0,
+                "rate_limited": false,
+                "provider_error": null,
+                "model_downgraded": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let c = ComputerRun {
+            run: "r0001".to_owned(),
+            active: false,
+            share_active: false,
+            definition: def.into(),
+            agents: BTreeMap::from([
+                (
+                    "a".to_owned(),
+                    vec![RequestState::Finished, RequestState::Finished, RequestState::Finished],
+                ),
+                ("b".to_owned(), vec![RequestState::Finished]),
+            ]),
+        };
+
+        let mismatches = detect_claude_model_mismatches(&dir.0, "r0001", &c);
+        assert_eq!(
+            mismatches,
+            vec![
+                ClaudeModelMismatch {
+                    agent: "a".to_owned(),
+                    request_index: 2,
+                    requested_model: "claude-opus-5-6".to_owned(),
+                    served_models: vec!["claude-opus-5-5".to_owned(), "claude-opus-5-6".to_owned()],
+                    mismatched_models: vec!["claude-opus-5-5".to_owned()],
+                },
+                ClaudeModelMismatch {
+                    agent: "a".to_owned(),
+                    request_index: 3,
+                    requested_model: "claude-opus-5-6".to_owned(),
+                    served_models: vec!["claude-sonnet-5-6".to_owned()],
+                    mismatched_models: vec!["claude-sonnet-5-6".to_owned()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn validate_plan_schedulable_aggregates_board_member_vm_and_cli_memory() {
+        let group_hex = "a".repeat(64);
+        let group16 = "a".repeat(16);
+        let make_member = |member: &str, sample: u64| {
+            let mut d = sample_computer(
+                4,
+                json!({
+                    "a": {"cli": "claude", "model": "m1", "effort": "high", "requests": ["r1"]},
+                    "b": {"cli": "claude", "model": "m1", "effort": "high", "requests": ["r1"]},
+                }),
+            );
+            d["sample"] = json!(sample);
+            d["board"] = json!({"group": group_hex, "member": member, "mode": "live"});
+            d
+        };
+        let alice = make_member("alice", 1);
+        let bob = make_member("bob", 2);
+        let alice_id = computer_id(&alice);
+        let bob_id = computer_id(&bob);
+        let plan_json = json!({
+            "name": "board-sched",
+            "id": "0123456789abcdef",
+            "computers": { &alice_id: alice, &bob_id: bob },
+            "boards": {
+                &group16: {
+                    "group": group_hex,
+                    "members": { "alice": alice_id, "bob": bob_id },
+                    "channels": [
+                        {"name": "alice", "from": "alice", "to": ["bob"], "wake": ["bob"]},
+                        {"name": "bob", "from": "bob", "to": ["alice"], "wake": ["alice"]}
+                    ],
+                    "limits": {
+                        "max_posts_per_member": 16,
+                        "max_calls_per_member": 256,
+                        "max_body_bytes": 65536
+                    }
+                }
+            }
+        });
+        let plan = PlanIndex::from_plan_value(&plan_json, &CostModel::default()).unwrap();
+        let cap = PoolCounts {
+            vm_ram: 16 * 1024,
+            claude: 8,
+            codex: 8,
+            agy: 8,
+            inkling: 8,
+        };
+        // Aggregate: 2 * (4*1024 + 512) = 9216 MiB VM RAM, 4 * 512 = 2048 MiB agent CLI RAM.
+        validate_plan_schedulable(&plan, 10_000, 4096, cap, 100_000_000).unwrap();
+
+        // Each member alone fits in 8192 MiB, but aggregate 9216 MiB > 8192 MiB -> EX_CONFIG!
+        let err_vm = validate_plan_schedulable(&plan, 8192, 4096, cap, 100_000_000).unwrap_err();
+        assert!(is_config_error(&err_vm), "{err_vm}");
+
+        // Each member alone fits in 1536 MiB CLI RAM, but aggregate 2048 MiB > 1536 MiB -> EX_CONFIG!
+        let err_cli = validate_plan_schedulable(&plan, 10_000, 1536, cap, 100_000_000).unwrap_err();
+        assert!(is_config_error(&err_cli), "{err_cli}");
     }
 }

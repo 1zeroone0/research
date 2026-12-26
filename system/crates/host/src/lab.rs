@@ -2,12 +2,13 @@
 //! Runs as root on the Linux host with zero shell string interpolation on any security boundary.
 
 use crate::{
+    board_host::exec_board_op,
     computer::{self, AgentRequestSpec},
     daemons::copy_quiesced_run,
     evidence,
     owner::PlanOwner,
     roots::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT},
-    run_plan::computers_on,
+    run_plan::{cancel_active_plan_boards, computers_on},
 };
 use lab_engine::engine::persist_plan_json;
 use lab_primitives::{
@@ -16,9 +17,10 @@ use lab_primitives::{
         MAX_JSON_LINE_BYTES,
     },
     frame::read_frame_bounded_exact,
+    hash::decode_hex_32,
     io::{
         create_new_nofollow, exec_checked, fsync_dir, invalid_data_error, io_error,
-        open_regular_nofollow, path_to_str, write_file_atomic, PollBackoff,
+        open_regular_nofollow, path_to_str, unix_timestamp_ms, write_file_atomic, PollBackoff,
     },
     schema::computer_id,
     validate::{
@@ -39,7 +41,10 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock, RwLock,
+    },
     thread,
     time::{Duration, Instant, UNIX_EPOCH},
 };
@@ -49,7 +54,7 @@ const JOB_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const USAGE: &str = "usage: lab run | resume | cancel PLAN | status | plans | machine | stop RUN | record-used RUN | discard RUN | snapshot RUN | changes | archive RUN | login CLI | create | start RUN | ask RUN AGENT N | job-list [wait] | job-get RUN JOB | job-put RUN JOB | job-fence WORKER_ID | id | net up|down RUN";
+const USAGE: &str = "usage: lab run | resume | cancel PLAN | status | plans | machine | stop RUN | record-used RUN | discard RUN | snapshot RUN | changes | archive RUN | board-verify GROUP [--root HASH] | board-changes | board-archive GROUP | discard-board GROUP | login CLI | create | start RUN | ask RUN AGENT N | job-list [wait] | job-get RUN JOB | job-put RUN JOB | job-fence WORKER_ID | id | net up|down RUN";
 
 /// Per-provider Linux user and home directory for agent isolation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +127,13 @@ pub(crate) fn lookup_uid(user: &str) -> io::Result<u32> {
         // SAFETY: always succeeds. The made-up machine has no users of its own.
         return Ok(unsafe { libc::geteuid() });
     }
+    static UID_CACHE: OnceLock<RwLock<BTreeMap<String, u32>>> = OnceLock::new();
+    let cache = UID_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(&uid) = guard.get(user) {
+            return Ok(uid);
+        }
+    }
     let c_user = CString::new(user).map_err(|_| io_error("user name contains NUL"))?;
     let mut buf_len = 4096usize;
     loop {
@@ -148,6 +160,9 @@ pub(crate) fn lookup_uid(user: &str) -> io::Result<u32> {
         if result.is_null() {
             return Err(io_error(format!("unknown system user: {user}")));
         }
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(user.to_owned(), pwd.pw_uid);
+        }
         return Ok(pwd.pw_uid);
     }
 }
@@ -156,6 +171,13 @@ pub(crate) fn lookup_gid(group: &str) -> io::Result<u32> {
     if cfg!(all(test, target_os = "macos")) {
         // SAFETY: always succeeds.
         return Ok(unsafe { libc::getegid() });
+    }
+    static GID_CACHE: OnceLock<RwLock<BTreeMap<String, u32>>> = OnceLock::new();
+    let cache = GID_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()));
+    if let Ok(guard) = cache.read() {
+        if let Some(&gid) = guard.get(group) {
+            return Ok(gid);
+        }
     }
     let c_group = CString::new(group).map_err(|_| io_error("group name contains NUL"))?;
     let mut buf_len = 4096usize;
@@ -182,6 +204,9 @@ pub(crate) fn lookup_gid(group: &str) -> io::Result<u32> {
         }
         if result.is_null() {
             return Err(io_error(format!("unknown system group: {group}")));
+        }
+        if let Ok(mut guard) = cache.write() {
+            guard.insert(group.to_owned(), grp.gr_gid);
         }
         return Ok(grp.gr_gid);
     }
@@ -496,6 +521,29 @@ impl Drop for UnlinkAtGuard {
     }
 }
 
+/// RAII guard that removes a newly created staging file unless disarmed before launching.
+struct UnlinkFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl UnlinkFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for UnlinkFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 /// Parameters for constructing a confined transient systemd unit in `lab ask`.
 #[derive(Clone, Debug)]
 pub struct AgentUnitParams<'a> {
@@ -507,6 +555,7 @@ pub struct AgentUnitParams<'a> {
     pub numeric_uid: u32,
     pub core_bin: &'a str,
     pub resolv_path: &'a str,
+    pub board_turn: Option<u64>,
 }
 
 /// Builds exact typed `systemd-run` arguments for an isolated agent invocation:
@@ -633,6 +682,9 @@ pub fn build_agent_systemd_args(p: &AgentUnitParams<'_>) -> Vec<String> {
     }
     if let Some(seed) = p.spec.seed {
         args.push(format!("--setenv=INKLING_SEED={seed}"));
+    }
+    if let Some(turn) = p.board_turn {
+        args.push(format!("--setenv=BOARD_TURN={turn}"));
     }
     args.extend([
         "--setenv=DISABLE_AUTOUPDATER=1".to_owned(),
@@ -877,6 +929,15 @@ pub fn stop_run(run: &str, only_for: Option<&str>) -> io::Result<()> {
             &format!("net@{run}"),
         ],
     )?;
+    exec_checked(
+        "systemctl",
+        [
+            "stop",
+            &format!("board-port@{run}.socket"),
+            &format!("board-port@{run}.service"),
+        ],
+    )?;
+    computer::remove_board_port_dropin(run)?;
     let run_dir = Path::new(LAB_RUNTIME_ROOT).join(run);
     match fs::remove_dir_all(&run_dir) {
         Ok(()) => Ok(()),
@@ -939,6 +1000,7 @@ fn cmd_cancel(plan: &str) -> io::Result<()> {
     for on in computers_on(Path::new(LAB_RUNTIME_ROOT), Path::new(LAB_STATE_ROOT), plan)? {
         stop_run(&on.run_name, Some(plan))?;
     }
+    cancel_active_plan_boards(plan)?;
     Ok(())
 }
 
@@ -1004,6 +1066,17 @@ fn cmd_start(run: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Provider-specific `conversations/{agent}/native/*` directories bound into a transient unit.
+fn native_subdirs_for_cli(cli: &str) -> &'static [&'static str] {
+    match cli {
+        "claude" => &["claude"],
+        "codex" => &["codex"],
+        "agy" => &["agy", "agy-brain"],
+        "inkling" => &["inkling"],
+        _ => &[],
+    }
+}
+
 /// Prepares per-agent directories without following symlinks and launches a confined
 /// `agent-{run}-{agent}-{n}` transient systemd unit.
 ///
@@ -1014,11 +1087,40 @@ pub fn launch_agent_request(
     n: usize,
     only_for: Option<&str>,
 ) -> io::Result<()> {
+    launch_agent_request_indexed(run, agent, n, only_for, None, None)
+}
+
+/// Indexed variant of `launch_agent_request`.
+///
+/// Holds `/srv/lab/.lock` in shared mode (`LOCK_SH`) followed by the per-run lock (`LOCK_EX` on
+/// `runs/{run}`), obeying the global `lab_lock < run_lock` lock order:
+/// - Independent computers launch their agents in parallel across threads.
+/// - Concurrent requests, stops, and seals on the same computer are strictly serialized.
+/// - Exclusive lab-wide operations (`start`, `create`, `status`, `snapshot`, `archive`, `discard`)
+///   remain mutually exclusive with in-flight request preparation and `systemd-run`.
+pub(crate) fn launch_agent_request_indexed(
+    run: &str,
+    agent: &str,
+    n: usize,
+    only_for: Option<&str>,
+    index: Option<&Mutex<computer::RunIndex>>,
+    board_turn: Option<u64>,
+) -> io::Result<()> {
     require_run_exists(run)?;
     if !is_valid_agent_name(agent) || n == 0 || n > 999 {
         return Err(io_error("not a request"));
     }
-    let _lock = computer::acquire_lab_lock()?;
+    // Acquire `lab_lock (LOCK_SH) -> run_lock (LOCK_EX)` without starving exclusive lab writers:
+    // if `run_lock` is contended (e.g., long stop/seal), release `LOCK_SH`, back off, and retry.
+    let mut lock_poll = PollBackoff::new(5, 50);
+    let (_lab_shared, _run_lock) = loop {
+        let lab_sh = computer::acquire_lab_shared_lock()?;
+        if let Some(run_ex) = computer::try_acquire_run_lock(run)? {
+            break (lab_sh, run_ex);
+        }
+        drop(lab_sh);
+        thread::sleep(lock_poll.next_delay());
+    };
     if let Some(plan_id) = only_for {
         let owner = PlanOwner::read(&Path::new(LAB_STATE_ROOT).join("runs").join(run))?;
         if owner.is_none_or(|o| o.plan_id != plan_id) {
@@ -1057,25 +1159,34 @@ pub fn launch_agent_request(
         require_real_dir(&agent_trace_dir)?;
     }
 
-    let spec = computer::prepare_agent_request(run, agent, n)?;
+    let spec = computer::prepare_agent_request_indexed(run, agent, n, index, false)?;
+    // Roll back `{n}-prompt.txt` (and `{n}.jsonl` below) if pre-launch directory/file setup fails
+    // BEFORE `systemd-run` is invoked, so setup errors never poison request `n` into `Unknown`.
+    let mut prompt_guard = UnlinkFileGuard::new(conv_dir.join(format!("{n}-prompt.txt")));
     let identity = cli_identity(&spec.cli)?;
     let numeric_uid = lookup_uid(identity.user)?;
     let agents_gid = lookup_gid("agents")?;
 
     require_real_dir(&conv_dir)?;
     let native_root = conv_dir.join("native");
-    if native_root.symlink_metadata().is_err() {
-        fs::create_dir(&native_root)?;
-    }
-    require_real_dir(&native_root)?;
-    for sub in ["claude", "codex", "agy", "agy-brain", "inkling"] {
-        let sub_path = native_root.join(sub);
-        if sub_path.symlink_metadata().is_err() {
-            fs::create_dir(&sub_path)?;
+    let needed_native = native_subdirs_for_cli(&spec.cli);
+    if !needed_native.is_empty() {
+        if native_root.symlink_metadata().is_err() {
+            fs::create_dir(&native_root)?;
         }
-        require_real_dir(&sub_path)?;
+        require_real_dir(&native_root)?;
+        for sub in needed_native {
+            let sub_path = native_root.join(sub);
+            if sub_path.symlink_metadata().is_err() {
+                fs::create_dir(&sub_path)?;
+            }
+            require_real_dir(&sub_path)?;
+        }
     }
-    chown_tree_nofollow_reject_symlinks(&native_root, numeric_uid, agents_gid, 0o770)?;
+    if native_root.symlink_metadata().is_ok() {
+        require_real_dir(&native_root)?;
+        chown_tree_nofollow_reject_symlinks(&native_root, numeric_uid, agents_gid, 0o770)?;
+    }
 
     if agent_trace_dir.symlink_metadata().is_err() {
         fs::create_dir(&agent_trace_dir)?;
@@ -1085,6 +1196,7 @@ pub fn launch_agent_request(
 
     let jsonl = conv_dir.join(format!("{n}.jsonl"));
     let f = create_new_nofollow(&jsonl, 0o660)?;
+    let mut jsonl_guard = UnlinkFileGuard::new(jsonl);
     fchown_fchmod(f.as_raw_fd(), numeric_uid, agents_gid, 0o660)?;
     f.sync_all()?;
     fsync_dir(&conv_dir)?;
@@ -1107,7 +1219,12 @@ pub fn launch_agent_request(
         numeric_uid,
         core_bin: &core_bin,
         resolv_path: &resolv_path,
+        board_turn,
     });
+    // Disarm BEFORE invoking `systemd-run`: once systemd is asked to start the unit, a crash or
+    // timeout cannot tell whether the agent ran, so `{n}-prompt.txt` must remain durable on disk.
+    prompt_guard.disarm();
+    jsonl_guard.disarm();
     exec_checked("systemd-run", &args)
 }
 
@@ -1122,8 +1239,19 @@ fn cmd_discard(run: &str) -> io::Result<()> {
     require_run_exists(run)?;
     // Or a plan could start it between its stop and the marker, after which nobody looks at it.
     let _lock = computer::acquire_lab_lock()?;
-    stop_run(run, None)?;
     let run_dir = Path::new(LAB_STATE_ROOT).join("runs").join(run);
+    let mut manifest_bytes = Vec::new();
+    open_regular_nofollow(&run_dir.join("manifest.json"))?.read_to_end(&mut manifest_bytes)?;
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)?;
+    if manifest["definition"].get("board").is_some() {
+        let group16 = computer::board_member_binding(&manifest["definition"])
+            .map(|(g16, _, _)| g16)
+            .unwrap_or_else(|| "<group16>".to_owned());
+        return Err(io_error(format!(
+            "{run} is a board member; use `lab discard-board {group16}` instead"
+        )));
+    }
+    stop_run(run, None)?;
     let marker = run_dir.join("discarded");
     let f = OpenOptions::new()
         .write(true)
@@ -1133,6 +1261,254 @@ fn cmd_discard(run: &str) -> io::Result<()> {
         .open(&marker)?;
     f.sync_all()?;
     fsync_dir(&run_dir)
+}
+
+/// Verifies a board directory (`board.wal` + CAS `objects/`, optionally pinning `--root <64-hex>`)
+/// and prints the verification JSON summary.
+pub fn cmd_board_verify(group16: &str, root_opt: Option<&str>) -> io::Result<()> {
+    if !is_valid_hex16(group16) {
+        return Err(io_error(format!("not a board: {group16}")));
+    }
+    if let Some(root) = root_opt {
+        if decode_hex_32(root).is_none() {
+            return Err(io_error(format!("invalid --root digest: {root}")));
+        }
+    }
+    let board_dir = Path::new(LAB_STATE_ROOT).join("boards").join(group16);
+    require_real_dir(&board_dir)?;
+    let dir_str = path_to_str(&board_dir)?;
+    let summary = match root_opt {
+        Some(root) => exec_board_op(&["verify", dir_str, "--root", root], None)?,
+        None => exec_board_op(&["verify", dir_str], None)?,
+    };
+    println!("{summary}");
+    if summary["ok"] != Value::Bool(true) {
+        return Err(io_error(format!("board {group16} verification failed")));
+    }
+    Ok(())
+}
+
+/// Prints `<group16> <stamp> <on|off>` for every non-discarded board under `/srv/lab/boards/`.
+pub fn cmd_board_changes() -> io::Result<()> {
+    let boards_dir = Path::new(LAB_STATE_ROOT).join("boards");
+    let entries = match fs::read_dir(&boards_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut boards = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        if !is_valid_hex16(name) {
+            continue;
+        }
+        let is_dir = match entry.file_type() {
+            Ok(ft) => ft.is_dir(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if is_dir {
+            boards.push((name.to_owned(), entry.path()));
+        }
+    }
+    boards.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (group16, board_dir) in boards {
+        let stamp = newest_mtime_secs(&board_dir)?;
+        let is_closed_and_idle = if board_dir.join("board.wal").exists() {
+            let dir_str = path_to_str(&board_dir)?;
+            match exec_board_op(&["verify", dir_str], None) {
+                Ok(v)
+                    if v["ok"] == Value::Bool(true)
+                        && v["status"].as_str() == Some("closed") =>
+                {
+                    match exec_board_op(&["inspect", dir_str], None) {
+                        Ok(insp) => !insp["members"]
+                            .as_object()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|(_, mv)| mv["run"].as_str())
+                            .any(has_runtime_dir),
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let state = if is_closed_and_idle { "off" } else { "on" };
+        println!("{group16} {stamp} {state}");
+    }
+    Ok(())
+}
+
+/// Verifies a cleanly closed board before streaming its `.tar.zst` archive to stdout.
+pub fn cmd_board_archive(group16: &str) -> io::Result<()> {
+    if !is_valid_hex16(group16) {
+        return Err(io_error(format!("not a board: {group16}")));
+    }
+    let board_dir = Path::new(LAB_STATE_ROOT).join("boards").join(group16);
+    require_real_dir(&board_dir)?;
+    let dir_str = path_to_str(&board_dir)?;
+    {
+        let _lock = computer::acquire_lab_lock()?;
+        let verified = exec_board_op(&["verify", dir_str], None)?;
+        if verified["ok"] != Value::Bool(true)
+            || verified["status"].as_str() != Some("closed")
+            || verified["root"].as_str().is_none()
+        {
+            return Err(io_error(format!("board {group16} is not cleanly closed")));
+        }
+    }
+    let status = Command::new("tar")
+        .args(["-C", dir_str, "--zstd", "-cf", "-", "."])
+        .stdout(Stdio::inherit())
+        .status()?;
+    if !status.success() {
+        return Err(io_error("tar board archive failed"));
+    }
+    Ok(())
+}
+
+/// Discards a board and all its member runs under `/srv/lab/.lock`, refusing with `ResourceBusy`
+/// if any member run is currently active for a plan or being sealed, stopping and marking every
+/// matching member run `discarded`, and atomically renaming `/srv/lab/boards/<group16>` to
+/// `.discarded-<group16>-<unix_ms>` with `fsync_dir`.
+pub fn cmd_discard_board(group16: &str) -> io::Result<()> {
+    if !is_valid_hex16(group16) {
+        return Err(io_error(format!("not a board: {group16}")));
+    }
+    let _lock = computer::acquire_lab_lock()?;
+    let boards_dir = Path::new(LAB_STATE_ROOT).join("boards");
+    let board_dir = boards_dir.join(group16);
+    let board_dir_exists = match fs::symlink_metadata(&board_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(invalid_data_error(format!(
+                    "expected real board directory: {}",
+                    board_dir.display()
+                )));
+            }
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+
+    let mut full_group_hex: Option<String> = None;
+    let mut member_runs = std::collections::BTreeSet::new();
+    if board_dir_exists && board_dir.join("board.wal").exists() {
+        if let Ok(insp) = exec_board_op(&["inspect", path_to_str(&board_dir)?], None) {
+            if let Some(g) = insp["group"].as_str().filter(|g| decode_hex_32(g).is_some()) {
+                full_group_hex = Some(g.to_owned());
+            }
+            if let Some(members) = insp["members"].as_object() {
+                for mv in members.values() {
+                    if let Some(r) = mv["run"].as_str().filter(|r| is_valid_run_name(r)) {
+                        let r_dir = Path::new(LAB_STATE_ROOT).join("runs").join(r);
+                        if r_dir.is_dir() && !r_dir.join("discarded").exists() {
+                            member_runs.insert(r.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let runs_dir = Path::new(LAB_STATE_ROOT).join("runs");
+    if let Ok(entries) = fs::read_dir(&runs_dir) {
+        for entry in entries {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let Some(name) = fname.to_str() else { continue };
+            if !is_valid_run_name(name) {
+                continue;
+            }
+            let r_dir = entry.path();
+            if r_dir.join("discarded").exists() {
+                continue;
+            }
+            let Ok(mut mf) = open_regular_nofollow(&r_dir.join("manifest.json")) else {
+                continue;
+            };
+            let mut bytes = Vec::new();
+            if mf.read_to_end(&mut bytes).is_err() {
+                continue;
+            }
+            let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            if let Some((g16, ghex, _)) = computer::board_member_binding(&manifest["definition"]) {
+                let matches = g16 == group16
+                    && full_group_hex
+                        .as_deref()
+                        .is_none_or(|want| want == ghex.as_str());
+                if matches {
+                    member_runs.insert(name.to_owned());
+                }
+            }
+        }
+    }
+
+    if !board_dir_exists && member_runs.is_empty() {
+        return Err(io_error(format!("no board {group16}")));
+    }
+
+    // Refuse with ResourceBusy BEFORE mutating anything if any member is active for a plan
+    // or currently locked by stop/seal.
+    for run in &member_runs {
+        let r_dir = runs_dir.join(run);
+        if has_runtime_dir(run) {
+            if let Some(owner) = PlanOwner::read(&r_dir)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!(
+                        "board {group16} ({run}) is active for plan {}",
+                        owner.plan_id
+                    ),
+                ));
+            }
+        }
+        if computer::try_acquire_run_lock(run)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("board {group16} ({run}) is being stopped or sealed"),
+            ));
+        }
+    }
+
+    for run in &member_runs {
+        stop_run(run, None)?;
+        let r_dir = runs_dir.join(run);
+        let marker = r_dir.join("discarded");
+        let f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&marker)?;
+        f.sync_all()?;
+        fsync_dir(&r_dir)?;
+    }
+
+    if board_dir_exists {
+        let ts = unix_timestamp_ms();
+        let mut target = boards_dir.join(format!(".discarded-{group16}-{ts}"));
+        if target.symlink_metadata().is_ok() {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            target = boards_dir.join(format!(".discarded-{group16}-{ts}-{seq}"));
+        }
+        fs::rename(&board_dir, &target)?;
+        fsync_dir(&boards_dir)?;
+    }
+    Ok(())
 }
 
 /// Copies a run, held still if it is on. Caller holds the lab lock, so it can't be started meanwhile,
@@ -1770,6 +2146,7 @@ fn cmd_machine() -> io::Result<()> {
             "net@*",
             "queue@*",
             "trace@*",
+            "board-port@*",
             "share@*",
             "plan@*",
             "make@*",
@@ -1861,6 +2238,11 @@ pub fn dispatch_lab_cli(args: &[String]) -> io::Result<()> {
         ["snapshot", run] => cmd_snapshot(run),
         ["changes"] => cmd_changes(),
         ["archive", run] => cmd_archive(run),
+        ["board-verify", group16] => cmd_board_verify(group16, None),
+        ["board-verify", group16, "--root", root] => cmd_board_verify(group16, Some(root)),
+        ["board-changes"] => cmd_board_changes(),
+        ["board-archive", group16] => cmd_board_archive(group16),
+        ["discard-board", group16] => cmd_discard_board(group16),
         ["login", cli] => cmd_login(cli),
         ["job-list"] => cmd_job_list(false),
         ["job-list", "wait"] => cmd_job_list(true),
@@ -1927,6 +2309,7 @@ mod tests {
             numeric_uid: 991,
             core_bin: DEFAULT_CORE_BIN,
             resolv_path: DEFAULT_RESOLV_CONF,
+            board_turn: None,
         });
 
         assert!(args.contains(&"--uid=agent-claude".to_owned()));
@@ -1963,9 +2346,24 @@ mod tests {
             numeric_uid: 990,
             core_bin: DEFAULT_CORE_BIN,
             resolv_path: DEFAULT_RESOLV_CONF,
+            board_turn: None,
         });
         assert!(sh_args.contains(&"--property=PrivateNetwork=yes".to_owned()));
         assert!(sh_args.contains(&"--property=RestrictAddressFamilies=AF_UNIX".to_owned()));
+        assert!(!sh_args.iter().any(|a| a.starts_with("--setenv=BOARD_TURN=")));
+
+        let sh_board_args = build_agent_systemd_args(&AgentUnitParams {
+            run: "r0007",
+            agent: "s",
+            n: 2,
+            spec: &shell_spec,
+            identity: cli_identity("shell").unwrap(),
+            numeric_uid: 990,
+            core_bin: DEFAULT_CORE_BIN,
+            resolv_path: DEFAULT_RESOLV_CONF,
+            board_turn: Some(2),
+        });
+        assert!(sh_board_args.contains(&"--setenv=BOARD_TURN=2".to_owned()));
 
         let mut inkling_spec = test_spec("inkling", false, None);
         let ink_args = build_agent_systemd_args(&AgentUnitParams {
@@ -1977,6 +2375,7 @@ mod tests {
             numeric_uid: 990,
             core_bin: DEFAULT_CORE_BIN,
             resolv_path: DEFAULT_RESOLV_CONF,
+            board_turn: None,
         });
         assert!(ink_args.contains(&"--property=PrivateNetwork=yes".to_owned()));
         assert!(ink_args.contains(&"--property=BindPaths=/srv/lab/jobs/r0007:/srv/lab/jobs/r0007".to_owned()));
@@ -1998,6 +2397,7 @@ mod tests {
             numeric_uid: 990,
             core_bin: DEFAULT_CORE_BIN,
             resolv_path: DEFAULT_RESOLV_CONF,
+            board_turn: None,
         });
         assert!(sampled_args.contains(&"--setenv=SAMPLE=4".to_owned()));
         assert!(sampled_args.contains(&"--setenv=INKLING_TEMPERATURE=0.7".to_owned()));
@@ -2404,5 +2804,30 @@ mod tests {
         let found = wait_for_pending_jobs(&root.0, true, Duration::from_secs(5)).unwrap();
         producer.join().unwrap();
         assert_eq!(found, vec![("r0001".to_owned(), job_id.to_owned())]);
+    }
+
+    #[test]
+    fn native_subdirs_for_cli_only_includes_bound_providers() {
+        assert_eq!(native_subdirs_for_cli("claude"), &["claude"]);
+        assert_eq!(native_subdirs_for_cli("codex"), &["codex"]);
+        assert_eq!(native_subdirs_for_cli("agy"), &["agy", "agy-brain"]);
+        assert_eq!(native_subdirs_for_cli("inkling"), &["inkling"]);
+        assert!(native_subdirs_for_cli("shell").is_empty());
+    }
+
+    #[test]
+    fn unlink_file_guard_removes_on_drop_and_preserves_when_disarmed() {
+        let dir = TempDir::new("unlink-guard");
+        let a = dir.0.join("prompt.txt");
+        let b = dir.0.join("kept.txt");
+        fs::write(&a, "temp").unwrap();
+        fs::write(&b, "keep").unwrap();
+        {
+            let _g_drop = UnlinkFileGuard::new(a.clone());
+            let mut g_keep = UnlinkFileGuard::new(b.clone());
+            g_keep.disarm();
+        }
+        assert!(!a.exists(), "armed UnlinkFileGuard must remove file on drop");
+        assert!(b.exists(), "disarmed UnlinkFileGuard must preserve file");
     }
 }

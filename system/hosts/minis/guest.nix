@@ -25,9 +25,10 @@ let
     ln -s ${traceBpf} $out/lib/trace.bpf.o
   '';
   guestModelCliWrapper = pkgs.writeShellScriptBin "model" "exec ${labGuestPkg}/bin/lab-guest model \"$@\"";
+  guestBoardCliWrapper = pkgs.writeShellScriptBin "board" "exec ${labGuestPkg}/bin/lab-guest board \"$@\"";
   guestToolsEnv = pkgs.buildEnv {
     name = "computer-tools";
-    paths = [ guestModelCliWrapper traceBpfLib ] ++ (with pkgs; [
+    paths = [ guestModelCliWrapper guestBoardCliWrapper traceBpfLib ] ++ (with pkgs; [
       bashInteractive coreutils findutils gnugrep gnused gawk gnutar gzip xz zstd diffutils patch
       procps util-linux e2fsprogs iproute2 iputils which file less tree ripgrep fd jq git curl cacert
       (python3.withPackages (p: [ p.numpy p.scipy p.matplotlib ])) uv nodejs

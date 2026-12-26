@@ -10,9 +10,12 @@
 //! - `run_inkling_agent_loop` strictly validates reply headers, multi-tool-call payloads,
 //!   `finish_reason`, turn caps, and continuation history (fail-closed on corrupt JSON).
 
-use crate::daemons::{invoke_guest_command, sync_guest_work_disk};
+use crate::daemons::{invoke_guest_command_with_mode, sync_guest_work_disk};
 use lab_primitives::{
-    constants::{DEFAULT_CORE_BIN, LAB_RUNTIME_ROOT, LAB_STATE_ROOT, MAX_JOB_RESULT_BYTES},
+    constants::{
+        DEFAULT_CORE_BIN, LAB_RUNTIME_ROOT, LAB_STATE_ROOT, MAX_JOB_RESULT_BYTES,
+        MAX_REQUESTS_PER_AGENT,
+    },
     frame::{job_content_hash, read_frame_bounded, write_frame},
     hash::{encode_hex, sha256_length_prefixed},
     io::{
@@ -24,6 +27,7 @@ use lab_primitives::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     env,
     fs,
     io::{self, BufRead, BufReader, Read, Write},
@@ -32,7 +36,6 @@ use std::{
     process::{Command, ExitStatus, Stdio},
     sync::Mutex,
     thread,
-    time::Duration,
 };
 
 const DEFAULT_MAX_INKLING_TURNS: usize = 64;
@@ -76,6 +79,22 @@ pub struct AgentConfig {
     pub top_p: Option<f64>,
     pub max_tokens: Option<u64>,
     pub seed: Option<u64>,
+    pub board_turn: Option<u64>,
+}
+
+fn parse_board_turn_env(raw: Option<&str>) -> io::Result<Option<u64>> {
+    match raw {
+        None | Some("") => Ok(None),
+        Some(s) => {
+            let parsed = s
+                .parse::<u64>()
+                .map_err(|_| io_error(format!("invalid BOARD_TURN: {s}")))?;
+            if !(1..=MAX_REQUESTS_PER_AGENT as u64).contains(&parsed) {
+                return Err(io_error(format!("BOARD_TURN out of range: {s}")));
+            }
+            Ok(Some(parsed))
+        }
+    }
 }
 
 impl AgentConfig {
@@ -187,6 +206,7 @@ impl AgentConfig {
             ),
             _ => None,
         };
+        let board_turn = parse_board_turn_env(env::var("BOARD_TURN").ok().as_deref())?;
 
         Ok(Self {
             run,
@@ -207,6 +227,7 @@ impl AgentConfig {
             top_p,
             max_tokens,
             seed,
+            board_turn,
         })
     }
 
@@ -258,14 +279,19 @@ impl AgentConfig {
     }
 
     fn execute_args(&self) -> Vec<String> {
-        vec![
+        let mut args = vec![
             "execute".to_owned(),
             self.run.clone(),
             self.agent_name.clone(),
             self.vsock_path.clone(),
             self.trace_log_path().to_string_lossy().into_owned(),
             self.about.clone(),
-        ]
+        ];
+        if let Some(turn) = self.board_turn {
+            args.push("--board-turn".to_owned());
+            args.push(turn.to_string());
+        }
+        args
     }
 
     fn shell_execute_args(&self) -> Vec<String> {
@@ -298,6 +324,7 @@ pub struct AgentExitGuard {
     code: i32,
     rate_limited: bool,
     provider_error: Option<String>,
+    served_models: Option<ClaudeServedModelReport>,
     finished: bool,
 }
 
@@ -312,6 +339,7 @@ impl AgentExitGuard {
             code: 1,
             rate_limited: false,
             provider_error: None,
+            served_models: None,
             finished: false,
         }
     }
@@ -320,6 +348,10 @@ impl AgentExitGuard {
         self.code = code;
         self.rate_limited = rate_limited;
         self.provider_error = provider_error;
+    }
+
+    pub fn set_served_models(&mut self, report: ClaudeServedModelReport) {
+        self.served_models = Some(report);
     }
 
     pub fn finalize_with(&mut self, sync_fn: impl FnOnce(&str) -> io::Result<()>) -> io::Result<i32> {
@@ -363,14 +395,40 @@ impl AgentExitGuard {
         let _ = io::stderr().flush();
         fsync_dir(&self.trace_dir)?;
 
-        let exit_json = format!(
-            "{}\n",
-            json!({
-                "code": self.code,
-                "rate_limited": self.rate_limited,
-                "provider_error": self.provider_error,
-            })
-        );
+        let mut exit_obj = json!({
+            "code": self.code,
+            "rate_limited": self.rate_limited,
+            "provider_error": self.provider_error,
+        });
+        if let Some(report) = &self.served_models {
+            let map = exit_obj
+                .as_object_mut()
+                .expect("exit_json root must be a JSON object");
+            map.insert("requested_model".to_owned(), json!(report.requested_model));
+            map.insert(
+                "served_models".to_owned(),
+                json!(report.observed_models.iter().collect::<Vec<_>>()),
+            );
+            map.insert(
+                "mismatched_models".to_owned(),
+                json!(report.mismatched_models.iter().collect::<Vec<_>>()),
+            );
+            map.insert("model_downgraded".to_owned(), json!(report.downgraded));
+            map.insert(
+                "assistant_model_counts".to_owned(),
+                json!(report.assistant_model_counts),
+            );
+            map.insert(
+                "synthetic_assistant_events".to_owned(),
+                json!(report.synthetic_assistant_events),
+            );
+            map.insert(
+                "refusal_fallback_events".to_owned(),
+                json!(report.refusal_fallback_events),
+            );
+            map.insert("malformed_jsonl_lines".to_owned(), json!(report.malformed_lines));
+        }
+        let exit_json = format!("{exit_obj}\n");
         write_file_atomic(&self.exit_json_path, exit_json.as_bytes())?;
         write_file_atomic(&self.exit_path, format!("{}\n", self.code).as_bytes())?;
         Ok(self.code)
@@ -579,6 +637,183 @@ impl ProviderErrorClassifier {
         });
         (rate_limited, provider_error)
     }
+}
+
+/// Returns true iff an observed Claude served model ID matches `requested_model`
+/// (exact case-insensitive match, or `requested_model` followed by a `-YYYYMMDD` dated snapshot suffix).
+pub fn claude_model_matches_requested(requested_model: &str, served_model: &str) -> bool {
+    let req = requested_model.trim().to_ascii_lowercase();
+    let obs = served_model.trim().to_ascii_lowercase();
+    if req.is_empty() || req == "none" {
+        return true;
+    }
+    if obs.is_empty() {
+        return false;
+    }
+    if obs == req {
+        return true;
+    }
+    if let Some(suffix) = obs
+        .strip_prefix(&req)
+        .and_then(|rest| rest.strip_prefix('-'))
+    {
+        return suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_synthetic_claude_model(model: &str) -> bool {
+    model.eq_ignore_ascii_case("<synthetic>")
+}
+
+/// Structural per-turn served-model audit derived from a Claude `stream-json` transcript.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeServedModelReport {
+    pub requested_model: String,
+    /// Distinct non-synthetic served model IDs observed across `assistant` (`message.model`),
+    /// `result` (`modelUsage` / `model_usage_since_last_result` keys and `canonicalModel`),
+    /// and `system` (`subtype == "model_refusal_fallback"` `fallback_model`).
+    pub observed_models: BTreeSet<String>,
+    /// Subset of `observed_models` that do not match `requested_model`.
+    pub mismatched_models: BTreeSet<String>,
+    /// Per-model count of `assistant` events carrying a non-synthetic `message.model`.
+    pub assistant_model_counts: BTreeMap<String, usize>,
+    /// Count of `assistant` events carrying `<synthetic>` (CLI-generated local error notices).
+    pub synthetic_assistant_events: usize,
+    /// Count of `system` events with `subtype == "model_refusal_fallback"`.
+    pub refusal_fallback_events: usize,
+    /// Count of non-empty lines that failed JSON object parsing.
+    pub malformed_lines: usize,
+    /// True iff `mismatched_models` is non-empty (at least one served model differed from `requested_model`).
+    pub downgraded: bool,
+}
+
+/// Streaming tracker shared by `run_streaming_cli` and `check_claude_served_models`.
+#[derive(Clone, Debug, Default)]
+pub struct ClaudeServedModelTracker {
+    observed_models: BTreeSet<String>,
+    assistant_model_counts: BTreeMap<String, usize>,
+    synthetic_assistant_events: usize,
+    refusal_fallback_events: usize,
+    malformed_lines: usize,
+}
+
+impl ClaudeServedModelTracker {
+    fn record_served_model(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || is_synthetic_claude_model(trimmed) {
+            return;
+        }
+        self.observed_models.insert(trimmed.to_owned());
+    }
+
+    fn record_model_usage_map(&mut self, map: &serde_json::Map<String, Value>) {
+        for (model_key, entry) in map {
+            self.record_served_model(model_key);
+            if let Some(canonical) = entry
+                .as_object()
+                .and_then(|o| o.get("canonicalModel"))
+                .and_then(Value::as_str)
+            {
+                self.record_served_model(canonical);
+            }
+        }
+    }
+
+    pub fn observe_json(&mut self, v: &Value) {
+        let Some(obj) = v.as_object() else {
+            self.malformed_lines += 1;
+            return;
+        };
+        let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "assistant" => {
+                if let Some(model) = obj
+                    .get("message")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("model"))
+                    .and_then(Value::as_str)
+                {
+                    let trimmed = model.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    if is_synthetic_claude_model(trimmed) {
+                        self.synthetic_assistant_events += 1;
+                    } else {
+                        self.observed_models.insert(trimmed.to_owned());
+                        *self
+                            .assistant_model_counts
+                            .entry(trimmed.to_owned())
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            "result" => {
+                for key in ["modelUsage", "model_usage_since_last_result"] {
+                    if let Some(map) = obj.get(key).and_then(Value::as_object) {
+                        self.record_model_usage_map(map);
+                    }
+                }
+            }
+            "system"
+                if obj.get("subtype").and_then(Value::as_str) == Some("model_refusal_fallback") =>
+            {
+                self.refusal_fallback_events += 1;
+                if let Some(fallback) = obj.get("fallback_model").and_then(Value::as_str) {
+                    self.record_served_model(fallback);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn observe_malformed_line(&mut self) {
+        self.malformed_lines += 1;
+    }
+
+    pub fn observe_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(v) => self.observe_json(&v),
+            Err(_) => self.observe_malformed_line(),
+        }
+    }
+
+    pub fn finish(self, requested_model: &str) -> ClaudeServedModelReport {
+        let mismatched_models: BTreeSet<String> = self
+            .observed_models
+            .iter()
+            .filter(|m| !claude_model_matches_requested(requested_model, m))
+            .cloned()
+            .collect();
+        let downgraded = !mismatched_models.is_empty();
+        debug_assert_eq!(downgraded, !mismatched_models.is_empty());
+        ClaudeServedModelReport {
+            requested_model: requested_model.to_owned(),
+            observed_models: self.observed_models,
+            mismatched_models,
+            assistant_model_counts: self.assistant_model_counts,
+            synthetic_assistant_events: self.synthetic_assistant_events,
+            refusal_fallback_events: self.refusal_fallback_events,
+            malformed_lines: self.malformed_lines,
+            downgraded,
+        }
+    }
+}
+
+/// Inspects every `assistant` (`message.model`), `result` (`modelUsage` / `model_usage_since_last_result`
+/// keys and `canonicalModel`), and `system` (`model_refusal_fallback`) event across a Claude `stream-json`
+/// turn without mutating raw evidence, returning observed served models and silent-downgrade status.
+pub fn check_claude_served_models(requested_model: &str, jsonl: &str) -> ClaudeServedModelReport {
+    let mut tracker = ClaudeServedModelTracker::default();
+    for line in jsonl.lines() {
+        tracker.observe_line(line);
+    }
+    tracker.finish(requested_model)
 }
 
 pub fn build_shell_request_json(prompt: &str) -> Value {
@@ -823,14 +1058,57 @@ pub fn build_inkling_turn_job(
     Ok((job_id, head, body))
 }
 
+fn stream_cli_stdout<R: BufRead, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    claude_requested_model: Option<&str>,
+) -> io::Result<(ProviderErrorClassifier, Option<ClaudeServedModelReport>)> {
+    let mut out_cls = ProviderErrorClassifier::default();
+    let mut model_tracker = claude_requested_model.map(|_| ClaudeServedModelTracker::default());
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf)?;
+        writer.flush()?;
+
+        let trimmed = buf.trim_ascii();
+        if trimmed.is_empty() || buf.len() > MAX_CLASSIFY_LINE_BYTES {
+            continue;
+        }
+        match serde_json::from_slice::<Value>(trimmed) {
+            Ok(v) => {
+                out_cls.observe_stdout_json(&v);
+                if let Some(tracker) = model_tracker.as_mut() {
+                    tracker.observe_json(&v);
+                }
+            }
+            Err(_) => {
+                if let Some(tracker) = model_tracker.as_mut() {
+                    tracker.observe_malformed_line();
+                }
+            }
+        }
+    }
+    let report = match (claude_requested_model, model_tracker) {
+        (Some(req), Some(tracker)) => Some(tracker.finish(req)),
+        _ => None,
+    };
+    Ok((out_cls, report))
+}
+
 /// Runs a CLI child process, writing stdin on a dedicated thread (preventing pipe deadlocks),
-/// forwarding stdout/stderr byte-for-byte with fail-closed error propagation, and classifying
-/// structured provider errors.
+/// forwarding stdout/stderr byte-for-byte with fail-closed error propagation, classifying
+/// structured provider errors, and (for Claude) auditing per-turn served models.
 fn run_streaming_cli(
     program: &str,
     args: &[String],
     stdin_prompt: Option<&str>,
-) -> io::Result<(i32, bool, Option<String>)> {
+    claude_requested_model: Option<&str>,
+) -> io::Result<(i32, bool, Option<String>, Option<ClaudeServedModelReport>)> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(if stdin_prompt.is_some() {
@@ -893,27 +1171,11 @@ fn run_streaming_cli(
         Ok(cls)
     });
 
-    let mut out_cls = ProviderErrorClassifier::default();
-    let mut out_reader = BufReader::new(child_out);
-    let mut buf = Vec::new();
-    let stdout = io::stdout();
-    loop {
-        buf.clear();
-        let n = out_reader.read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        {
-            let mut out_lock = stdout.lock();
-            out_lock.write_all(&buf)?;
-            out_lock.flush()?;
-        }
-        if buf.len() <= MAX_CLASSIFY_LINE_BYTES && buf.first() == Some(&b'{') {
-            if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
-                out_cls.observe_stdout_json(&v);
-            }
-        }
-    }
+    let (mut out_cls, served_models) = stream_cli_stdout(
+        BufReader::new(child_out),
+        io::stdout(),
+        claude_requested_model,
+    )?;
 
     if let Some(handle) = stdin_thread {
         match handle.join() {
@@ -932,7 +1194,7 @@ fn run_streaming_cli(
     out_cls.stderr_rate_limit = err_cls.stderr_rate_limit;
     out_cls.stderr_error_msg = err_cls.stderr_error_msg;
     let (rate_limited, provider_error) = out_cls.classify(code);
-    Ok((code, rate_limited, provider_error))
+    Ok((code, rate_limited, provider_error, served_models))
 }
 
 fn run_shell(cfg: &AgentConfig, prompt: &str) -> io::Result<(i32, bool, Option<String>)> {
@@ -987,19 +1249,53 @@ fn run_shell(cfg: &AgentConfig, prompt: &str) -> io::Result<(i32, bool, Option<S
     }
 }
 
-fn run_claude(cfg: &AgentConfig, prompt: &str) -> io::Result<(i32, bool, Option<String>)> {
+fn run_claude(
+    cfg: &AgentConfig,
+    prompt: &str,
+) -> io::Result<(i32, bool, Option<String>, Option<ClaudeServedModelReport>)> {
     let mcp_bytes = format!("{}\n", build_claude_mcp_json(cfg));
     write_file_atomic(Path::new("mcp.json"), mcp_bytes.as_bytes())?;
     let args = build_claude_args(cfg);
-    run_streaming_cli("claude", &args, Some(prompt))
+    let (code, rate_limited, provider_error, served) =
+        run_streaming_cli("claude", &args, Some(prompt), Some(&cfg.model))?;
+    if let Some(report) = &served {
+        if report.downgraded {
+            let observed: Vec<&str> = report.observed_models.iter().map(String::as_str).collect();
+            let mismatched: Vec<&str> =
+                report.mismatched_models.iter().map(String::as_str).collect();
+            eprintln!(
+                "lab-host: warning: claude served model mismatch for {}/{}-{}: requested={} observed={:?} mismatched={:?} refusal_fallbacks={}",
+                cfg.run,
+                cfg.agent_name,
+                cfg.request_index,
+                report.requested_model,
+                observed,
+                mismatched,
+                report.refusal_fallback_events,
+            );
+        }
+        if report.malformed_lines > 0 {
+            eprintln!(
+                "lab-host: warning: claude stream had {} malformed jsonl line(s) for {}/{}-{}",
+                report.malformed_lines, cfg.run, cfg.agent_name, cfg.request_index,
+            );
+        }
+    }
+    Ok((code, rate_limited, provider_error, served))
 }
 
-fn run_codex(cfg: &AgentConfig, prompt: &str) -> io::Result<(i32, bool, Option<String>)> {
+fn run_codex(
+    cfg: &AgentConfig,
+    prompt: &str,
+) -> io::Result<(i32, bool, Option<String>, Option<ClaudeServedModelReport>)> {
     let args = build_codex_args(cfg)?;
-    run_streaming_cli("codex", &args, Some(prompt))
+    run_streaming_cli("codex", &args, Some(prompt), None)
 }
 
-fn run_agy(cfg: &AgentConfig, prompt: &str) -> io::Result<(i32, bool, Option<String>)> {
+fn run_agy(
+    cfg: &AgentConfig,
+    prompt: &str,
+) -> io::Result<(i32, bool, Option<String>, Option<ClaudeServedModelReport>)> {
     let agents_dir = Path::new(".agents/agents");
     fs::create_dir_all(agents_dir)?;
     write_file_atomic(
@@ -1013,7 +1309,7 @@ fn run_agy(cfg: &AgentConfig, prompt: &str) -> io::Result<(i32, bool, Option<Str
         format!("{}\n", build_agy_settings_json(&cwd)).as_bytes(),
     )?;
     let args = build_agy_args(cfg, prompt);
-    run_streaming_cli("agy", &args, None)
+    run_streaming_cli("agy", &args, None, None)
 }
 
 pub fn write_jsonl_event(v: &Value, out: &mut impl Write) -> io::Result<()> {
@@ -1144,14 +1440,14 @@ fn normalize_inkling_usage(raw: Option<&Value>) -> (Value, Option<(u64, u64, u64
     (Value::Object(normalized), Some((in_tok, out_tok, cached)))
 }
 
-/// Runs an Inkling agent turn loop over `/srv/lab/jobs/{run}` using `invoke_guest_command`.
+/// Runs an Inkling agent turn loop over `/srv/lab/jobs/{run}` using `invoke_guest_command_with_mode`.
 pub fn run_inkling_agent_loop(
     cfg: &AgentConfig,
     prompt: &str,
     out: impl Write,
 ) -> io::Result<(i32, bool, Option<String>)> {
     run_inkling_agent_loop_with_exec(cfg, prompt, out, |journal, caller, agent, vsock, args| {
-        invoke_guest_command(journal, caller, agent, vsock, args)
+        invoke_guest_command_with_mode(journal, caller, agent, vsock, args, false, cfg.board_turn)
     })
 }
 
@@ -1631,17 +1927,21 @@ pub fn run_agent() -> io::Result<()> {
     let prompt = raw_prompt.trim_end_matches('\n');
 
     let outcome = match cfg.cli.as_str() {
-        "shell" => run_shell(&cfg, prompt),
+        "shell" => run_shell(&cfg, prompt).map(|(c, r, e)| (c, r, e, None)),
         "claude" => run_claude(&cfg, prompt),
         "codex" => run_codex(&cfg, prompt),
         "agy" => run_agy(&cfg, prompt),
-        "inkling" => run_inkling_agent_loop(&cfg, prompt, io::stdout().lock()),
+        "inkling" => run_inkling_agent_loop(&cfg, prompt, io::stdout().lock())
+            .map(|(c, r, e)| (c, r, e, None)),
         _ => Err(io_error(format!("unsupported CLI: {}", cfg.cli))),
     };
 
     match outcome {
-        Ok((code, rate_limited, provider_error)) => {
+        Ok((code, rate_limited, provider_error, served_models)) => {
             guard.set_outcome(code, rate_limited, provider_error);
+            if let Some(report) = served_models {
+                guard.set_served_models(report);
+            }
             let final_code = guard.finish()?;
             if final_code == 0 {
                 Ok(())
@@ -1663,6 +1963,7 @@ mod tests {
     use lab_primitives::journal::JournalAdmission;
     use std::fs::File;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1705,6 +2006,7 @@ mod tests {
             top_p: None,
             max_tokens: None,
             seed: None,
+            board_turn: None,
         }
     }
 
@@ -2211,5 +2513,667 @@ mod tests {
                 "LLM CLI {cli} must never receive --unbounded"
             );
         }
+    }
+
+    #[test]
+    fn claude_served_models_clean_real_stream_json_and_dated_snapshot() {
+        // Real Anthropic stream-json shape verified against data/runs/r1659.tar.zst.
+        let clean_jsonl = [
+            json!({
+                "type": "system",
+                "subtype": "init",
+                "model": "claude-opus-5-6",
+                "claude_code_version": "2.1.355",
+                "session_id": "c7a89660-9e88-4c57-9beb-e908c4637fef"
+            }),
+            json!({"type": "system", "subtype": "thinking_tokens", "tokens": 120}),
+            json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_01",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": "mcp__computer__execute", "input": {"command": "ls"}}]
+                }
+            }),
+            json!({
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}
+            }),
+            json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {"status": "allowed"}
+            }),
+            json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg_02",
+                    "role": "assistant",
+                    "model": "claude-opus-5-6",
+                    // Prose mentioning another model must never trigger a false positive.
+                    "content": [{"type": "text", "text": "Testing note: claude-sonnet-5-6 and model_refusal_fallback"}]
+                }
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "safety_stops": 0,
+                "modelUsage": {
+                    "claude-opus-5-6": {
+                        "inputTokens": 28,
+                        "outputTokens": 1200,
+                        "canonicalModel": "claude-opus-5-6",
+                        "provider": "firstParty"
+                    }
+                },
+                "model_usage_since_last_result": {
+                    "claude-opus-5-6": {
+                        "inputTokens": 28,
+                        "outputTokens": 1200,
+                        "canonicalModel": "claude-opus-5-6",
+                        "provider": "firstParty"
+                    }
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let report = check_claude_served_models("claude-opus-5-6", &clean_jsonl);
+        assert_eq!(report.requested_model, "claude-opus-5-6");
+        assert_eq!(
+            report.observed_models,
+            BTreeSet::from(["claude-opus-5-6".to_owned()])
+        );
+        assert!(report.mismatched_models.is_empty());
+        assert_eq!(
+            report.assistant_model_counts,
+            BTreeMap::from([("claude-opus-5-6".to_owned(), 2)])
+        );
+        assert_eq!(report.synthetic_assistant_events, 0);
+        assert_eq!(report.refusal_fallback_events, 0);
+        assert_eq!(report.malformed_lines, 0);
+        assert!(!report.downgraded);
+
+        // Dated snapshot suffix (YYYYMMDD) matches cleanly; non-date suffixes do NOT.
+        let dated_jsonl = [
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-6-20260514", "role": "assistant", "content": []}}),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "modelUsage": {
+                    "claude-opus-5-6-20260514": {"inputTokens": 10, "outputTokens": 20, "canonicalModel": "claude-opus-5-6-20260514"}
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let dated = check_claude_served_models("claude-opus-5-6", &dated_jsonl);
+        assert_eq!(
+            dated.observed_models,
+            BTreeSet::from(["claude-opus-5-6-20260514".to_owned()])
+        );
+        assert!(!dated.downgraded);
+        assert!(dated.mismatched_models.is_empty());
+
+        assert!(claude_model_matches_requested("claude-opus-5-6", "claude-opus-5-6"));
+        assert!(claude_model_matches_requested("claude-opus-5-6", "CLAUDE-OPUS-5-6-20261225"));
+        assert!(!claude_model_matches_requested("claude-opus-5-6", "claude-opus-5-6-mini"));
+        assert!(!claude_model_matches_requested("claude-opus-5-6", "claude-opus-5-6-2026"));
+        assert!(!claude_model_matches_requested("claude-opus-5-6", "claude-opus-5-6-202605141"));
+        assert!(!claude_model_matches_requested("claude-opus-5-6-20260514", "claude-opus-5-6-20260101"));
+        assert!(!claude_model_matches_requested("claude-opus-5-6", "claude-opus-5-5"));
+        assert!(!claude_model_matches_requested("claude-opus-5-6", "claude-sonnet-5-6"));
+        assert!(!claude_model_matches_requested("claude-opus-5-6", ""));
+        assert!(claude_model_matches_requested("none", "claude-opus-5-6"));
+
+        // Real `<synthetic>` local rate-limit assistant message (verified in data/runs/r1634 & r1547)
+        // must NOT trigger a false-positive model downgrade.
+        let synthetic_jsonl = [
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-6", "role": "assistant", "content": []}}),
+            json!({
+                "type": "assistant",
+                "message": {
+                    "model": "<synthetic>",
+                    "role": "assistant",
+                    "stop_reason": "stop_sequence",
+                    "content": [{"type": "text", "text": "You've hit your 5-hour limit"}],
+                    "usage": {"input_tokens": 0, "output_tokens": 0}
+                }
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": true,
+                "api_error_status": 429,
+                "modelUsage": {"claude-opus-5-6": {"inputTokens": 12, "outputTokens": 43681, "canonicalModel": "claude-opus-5-6"}}
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let synth = check_claude_served_models("claude-opus-5-6", &synthetic_jsonl);
+        assert_eq!(synth.synthetic_assistant_events, 1);
+        assert_eq!(
+            synth.observed_models,
+            BTreeSet::from(["claude-opus-5-6".to_owned()])
+        );
+        assert!(!synth.downgraded);
+
+        // Minimal test-harness CLI stream (`fake-claude.py` emits no model fields): honest empty report.
+        let fake_jsonl = [
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "I am working"}]}}),
+            json!({"type": "result", "finished": true}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let fake = check_claude_served_models("test-model", &fake_jsonl);
+        assert!(fake.observed_models.is_empty());
+        assert!(!fake.downgraded);
+        assert_eq!(fake.malformed_lines, 0);
+    }
+
+    #[test]
+    fn claude_served_models_silent_single_turn_downgrade_and_refusal_fallback() {
+        // 1. Silent single-turn downgrade without any fallback event: system:init echoes requested model,
+        //    but assistant.message.model & result.modelUsage reveal claude-sonnet-5-6.
+        let silent_jsonl = [
+            json!({"type": "system", "subtype": "init", "model": "claude-opus-5-6"}),
+            json!({
+                "type": "assistant",
+                "message": {"model": "claude-sonnet-5-6", "role": "assistant", "content": [{"type": "text", "text": "done"}]}
+            }),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "modelUsage": {"claude-sonnet-5-6": {"inputTokens": 50, "outputTokens": 120, "canonicalModel": "claude-sonnet-5-6"}}
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let silent = check_claude_served_models("claude-opus-5-6", &silent_jsonl);
+        assert!(silent.downgraded);
+        assert_eq!(
+            silent.observed_models,
+            BTreeSet::from(["claude-sonnet-5-6".to_owned()]),
+            "system:init echoes --model and must not pollute observed served models"
+        );
+        assert_eq!(
+            silent.mismatched_models,
+            BTreeSet::from(["claude-sonnet-5-6".to_owned()])
+        );
+        assert_eq!(
+            silent.assistant_model_counts,
+            BTreeMap::from([("claude-sonnet-5-6".to_owned(), 1)])
+        );
+
+        // 2. Real Anthropic safeguard refusal fallback verified against data/runs/r0196.tar.zst:
+        //    CLI exits 0 with is_error=false while silently switching from claude-opus-5-6 to claude-opus-5-5.
+        let fallback_jsonl = [
+            json!({"type": "system", "subtype": "init", "model": "claude-opus-5-6"}),
+            json!({
+                "type": "system",
+                "subtype": "model_refusal_fallback",
+                "trigger": "refusal",
+                "direction": "retry",
+                "scope": "session",
+                "original_model": "claude-opus-5-6",
+                "fallback_model": "claude-opus-5-5",
+                "api_refusal_category": "cryptanalysis"
+            }),
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "role": "assistant", "content": [{"type": "thinking", "thinking": "..."}]}}),
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "role": "assistant", "content": [{"type": "text", "text": "answer"}]}}),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "safety_stops": 1,
+                "modelUsage": {
+                    "claude-opus-5-6": {"inputTokens": 2, "outputTokens": 0, "canonicalModel": "claude-opus-5-6"},
+                    "claude-opus-5-5": {"inputTokens": 16, "outputTokens": 14150, "canonicalModel": "claude-opus-5-5"}
+                },
+                "model_usage_since_last_result": {
+                    "claude-opus-5-6": {"inputTokens": 2, "outputTokens": 0, "canonicalModel": "claude-opus-5-6"},
+                    "claude-opus-5-5": {"inputTokens": 16, "outputTokens": 14150, "canonicalModel": "claude-opus-5-5"}
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let fb = check_claude_served_models("claude-opus-5-6", &fallback_jsonl);
+        assert!(fb.downgraded);
+        assert_eq!(fb.refusal_fallback_events, 1);
+        assert_eq!(
+            fb.observed_models,
+            BTreeSet::from(["claude-opus-5-5".to_owned(), "claude-opus-5-6".to_owned()])
+        );
+        assert_eq!(
+            fb.mismatched_models,
+            BTreeSet::from(["claude-opus-5-5".to_owned()])
+        );
+        assert_eq!(
+            fb.assistant_model_counts,
+            BTreeMap::from([("claude-opus-5-5".to_owned(), 2)])
+        );
+
+        // 3. Alias-keyed modelUsage whose nested canonicalModel reveals a different served model.
+        let alias_jsonl = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "modelUsage": {
+                "claude-opus-5-6": {"inputTokens": 100, "outputTokens": 50, "canonicalModel": "claude-opus-5-5"}
+            }
+        })
+        .to_string();
+        let alias = check_claude_served_models("claude-opus-5-6", &alias_jsonl);
+        assert!(alias.downgraded);
+        assert_eq!(
+            alias.mismatched_models,
+            BTreeSet::from(["claude-opus-5-5".to_owned()])
+        );
+    }
+
+    #[test]
+    fn claude_served_models_mid_conversation_multi_turn_downgrade() {
+        // Turn 1 runs on claude-opus-5-6, turn 2 silently switches to claude-opus-5-5,
+        // and turn 3 runs on claude-sonnet-5-6; modelUsage aggregates all served models.
+        let multi_jsonl = [
+            json!({"type": "system", "subtype": "init", "model": "claude-opus-5-6"}),
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-6", "role": "assistant", "content": [{"type": "thinking", "thinking": "step 1"}]}}),
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-6", "role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "mcp__computer__execute", "input": {"command": "ls"}}]}}),
+            json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}),
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "mcp__computer__execute", "input": {"command": "cat a"}}]}}),
+            json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "data"}]}}),
+            json!({"type": "assistant", "message": {"model": "claude-sonnet-5-6", "role": "assistant", "content": [{"type": "text", "text": "finished"}]}}),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "modelUsage": {
+                    "claude-opus-5-6": {"inputTokens": 40, "outputTokens": 200},
+                    "claude-opus-5-5": {"inputTokens": 30, "outputTokens": 150},
+                    "claude-sonnet-5-6": {"inputTokens": 25, "outputTokens": 100}
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let report = check_claude_served_models("claude-opus-5-6", &multi_jsonl);
+        assert!(report.downgraded);
+        assert_eq!(
+            report.observed_models,
+            BTreeSet::from([
+                "claude-opus-5-5".to_owned(),
+                "claude-opus-5-6".to_owned(),
+                "claude-sonnet-5-6".to_owned(),
+            ])
+        );
+        assert_eq!(
+            report.mismatched_models,
+            BTreeSet::from([
+                "claude-opus-5-5".to_owned(),
+                "claude-sonnet-5-6".to_owned(),
+            ])
+        );
+        assert_eq!(
+            report.assistant_model_counts,
+            BTreeMap::from([
+                ("claude-opus-5-5".to_owned(), 1),
+                ("claude-opus-5-6".to_owned(), 2),
+                ("claude-sonnet-5-6".to_owned(), 1),
+            ])
+        );
+
+        // Even if assistant events all matched, a mismatch only in result.modelUsage or
+        // result.model_usage_since_last_result must still be caught.
+        let usage_only_jsonl = [
+            json!({"type": "assistant", "message": {"model": "claude-opus-5-6", "role": "assistant", "content": []}}),
+            json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": false,
+                "modelUsage": {"claude-opus-5-6": {"inputTokens": 10, "outputTokens": 10}},
+                "model_usage_since_last_result": {
+                    "claude-opus-5-6": {"inputTokens": 10, "outputTokens": 10},
+                    "claude-haiku-5-5": {"inputTokens": 5, "outputTokens": 5}
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let usage_only = check_claude_served_models("claude-opus-5-6", &usage_only_jsonl);
+        assert!(usage_only.downgraded);
+        assert_eq!(
+            usage_only.mismatched_models,
+            BTreeSet::from(["claude-haiku-5-5".to_owned()])
+        );
+    }
+
+    #[test]
+    fn claude_served_models_malformed_and_partial_lines_are_fail_safe_and_lossless() {
+        let noisy_jsonl = concat!(
+            "\n",
+            "   \n",
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-5-6\",\"content\":[]}}\n",
+            "not json at all\n",
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-son\n",
+            "[1, 2, 3]\n",
+            "42\n",
+            "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-sonnet-5-6\",\"content\":[]}}\n",
+            "{\"type\":\"result\",\"modelUsage\":{\"claude-opus-5-6\":{},\"claude-sonnet-5-6\":{}}"
+        );
+        let report = check_claude_served_models("claude-opus-5-6", noisy_jsonl);
+        // 5 malformed lines: "not json at all", truncated assistant, "[1, 2, 3]", "42", truncated result.
+        assert_eq!(report.malformed_lines, 5);
+        assert_eq!(
+            report.observed_models,
+            BTreeSet::from(["claude-opus-5-6".to_owned(), "claude-sonnet-5-6".to_owned()])
+        );
+        assert_eq!(
+            report.mismatched_models,
+            BTreeSet::from(["claude-sonnet-5-6".to_owned()])
+        );
+        assert!(report.downgraded);
+
+        // Streaming path must forward raw bytes losslessly AND match batch parser identically.
+        let mut forwarded = Vec::new();
+        let (_, stream_report) = stream_cli_stdout(
+            io::Cursor::new(noisy_jsonl.as_bytes()),
+            &mut forwarded,
+            Some("claude-opus-5-6"),
+        )
+        .unwrap();
+        assert_eq!(
+            forwarded,
+            noisy_jsonl.as_bytes(),
+            "stream_cli_stdout must preserve raw .jsonl bytes losslessly"
+        );
+        assert_eq!(stream_report.unwrap(), report);
+
+        // Invalid UTF-8 bytes in streaming mode must still forward byte-for-byte and count as malformed.
+        let mut bad_utf8 = noisy_jsonl.as_bytes().to_vec();
+        bad_utf8.extend_from_slice(b"\n\xff\xfeinvalid\n");
+        let mut forwarded_bad = Vec::new();
+        let (_, bad_report) = stream_cli_stdout(
+            io::Cursor::new(&bad_utf8),
+            &mut forwarded_bad,
+            Some("claude-opus-5-6"),
+        )
+        .unwrap();
+        assert_eq!(forwarded_bad, bad_utf8);
+        assert_eq!(bad_report.unwrap().malformed_lines, 6);
+
+        // Non-Claude streaming path returns None for Claude report while forwarding losslessly.
+        let mut forwarded_other = Vec::new();
+        let (_, none_report) = stream_cli_stdout(
+            io::Cursor::new(noisy_jsonl.as_bytes()),
+            &mut forwarded_other,
+            None,
+        )
+        .unwrap();
+        assert_eq!(forwarded_other, noisy_jsonl.as_bytes());
+        assert!(none_report.is_none());
+    }
+
+    #[test]
+    fn exit_guard_persists_claude_served_model_report_and_omits_for_other_clis() {
+        let dir = TempDir::new("guard-served-model");
+        let mut cfg = sample_cfg("claude", false);
+        cfg.model = "claude-opus-5-6".to_owned();
+        cfg.runs_root = dir.0.clone();
+        fs::create_dir_all(cfg.trace_dir()).unwrap();
+        File::create(cfg.tool_advertised_marker_path()).unwrap();
+
+        let report = check_claude_served_models(
+            "claude-opus-5-6",
+            &[
+                json!({"type": "system", "subtype": "model_refusal_fallback", "original_model": "claude-opus-5-6", "fallback_model": "claude-opus-5-5"}),
+                json!({"type": "assistant", "message": {"model": "claude-opus-5-5", "content": []}}),
+                json!({"type": "result", "modelUsage": {"claude-opus-5-6": {}, "claude-opus-5-5": {}}}),
+            ]
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        );
+
+        let mut g_claude = AgentExitGuard::new(&cfg);
+        g_claude.set_outcome(0, false, None);
+        g_claude.set_served_models(report);
+        assert_eq!(g_claude.finalize_with(|_| Ok(())).unwrap(), 0);
+
+        let saved: Value =
+            serde_json::from_slice(&fs::read(cfg.exit_json_path()).unwrap()).unwrap();
+        assert_eq!(saved["code"], json!(0));
+        assert_eq!(saved["rate_limited"], json!(false));
+        assert_eq!(saved["requested_model"], json!("claude-opus-5-6"));
+        assert_eq!(
+            saved["served_models"],
+            json!(["claude-opus-5-5", "claude-opus-5-6"])
+        );
+        assert_eq!(saved["mismatched_models"], json!(["claude-opus-5-5"]));
+        assert_eq!(saved["model_downgraded"], json!(true));
+        assert_eq!(saved["assistant_model_counts"], json!({"claude-opus-5-5": 1}));
+        assert_eq!(saved["synthetic_assistant_events"], json!(0));
+        assert_eq!(saved["refusal_fallback_events"], json!(1));
+        assert_eq!(saved["malformed_jsonl_lines"], json!(0));
+
+        // Non-Claude exit guard omits Claude-specific fields cleanly.
+        cfg.request_index = 2;
+        File::create(cfg.tool_advertised_marker_path()).unwrap();
+        let mut g_other = AgentExitGuard::new(&cfg);
+        g_other.set_outcome(0, false, None);
+        assert_eq!(g_other.finalize_with(|_| Ok(())).unwrap(), 0);
+        let saved_other: Value =
+            serde_json::from_slice(&fs::read(cfg.exit_json_path()).unwrap()).unwrap();
+        assert!(saved_other.get("model_downgraded").is_none());
+        assert!(saved_other.get("served_models").is_none());
+    }
+
+    #[test]
+    fn board_turn_env_and_execute_args_round_trip_for_all_clis() {
+        assert_eq!(parse_board_turn_env(None).unwrap(), None);
+        assert_eq!(parse_board_turn_env(Some("")).unwrap(), None);
+        assert_eq!(parse_board_turn_env(Some("1")).unwrap(), Some(1));
+        assert_eq!(parse_board_turn_env(Some("3")).unwrap(), Some(3));
+        assert_eq!(parse_board_turn_env(Some("100")).unwrap(), Some(100));
+        for bad in ["0", "101", "-1", "abc", " 3"] {
+            assert!(
+                parse_board_turn_env(Some(bad)).is_err(),
+                "expected BOARD_TURN={bad:?} rejection"
+            );
+        }
+
+        // When board_turn is None: execute_args & shell_execute_args omit `--board-turn`.
+        let solo = sample_cfg("claude", false);
+        let solo_exec = solo.execute_args();
+        assert!(!solo_exec.iter().any(|a| a == "--board-turn"));
+        assert!(!solo.shell_execute_args().iter().any(|a| a == "--board-turn"));
+        let solo_exec_refs: Vec<&str> = solo_exec.iter().skip(1).map(String::as_str).collect();
+        let parsed_solo = crate::daemons::parse_execute_cli_args(&solo_exec_refs).unwrap();
+        assert_eq!(parsed_solo.board_turn, None);
+        assert!(!parsed_solo.allow_unbounded);
+
+        // When board_turn is Some(3): appended to execute_args, shell_execute_args, and every CLI MCP config.
+        let mut board_cfg = sample_cfg("claude", false);
+        board_cfg.board_turn = Some(3);
+        let exec_args = board_cfg.execute_args();
+        assert_eq!(&exec_args[exec_args.len() - 2..], &["--board-turn", "3"]);
+        let exec_refs: Vec<&str> = exec_args.iter().skip(1).map(String::as_str).collect();
+        let parsed_exec = crate::daemons::parse_execute_cli_args(&exec_refs).unwrap();
+        assert_eq!(parsed_exec.board_turn, Some(3));
+        assert!(!parsed_exec.allow_unbounded);
+
+        let sh_args = board_cfg.shell_execute_args();
+        assert_eq!(sh_args[1], "--unbounded");
+        assert_eq!(&sh_args[sh_args.len() - 2..], &["--board-turn", "3"]);
+        let sh_refs: Vec<&str> = sh_args.iter().skip(1).map(String::as_str).collect();
+        let parsed_sh = crate::daemons::parse_execute_cli_args(&sh_refs).unwrap();
+        assert_eq!(parsed_sh.board_turn, Some(3));
+        assert!(parsed_sh.allow_unbounded);
+
+        let claude_mcp = build_claude_mcp_json(&board_cfg);
+        let claude_args = claude_mcp["mcpServers"]["computer"]["args"]
+            .as_array()
+            .unwrap();
+        assert_eq!(claude_args[claude_args.len() - 2], json!("--board-turn"));
+        assert_eq!(claude_args[claude_args.len() - 1], json!("3"));
+
+        let agy_mcp = build_agy_mcp_json(&board_cfg);
+        let agy_args = agy_mcp["mcpServers"]["computer"]["args"]
+            .as_array()
+            .unwrap();
+        assert_eq!(agy_args[agy_args.len() - 2], json!("--board-turn"));
+        assert_eq!(agy_args[agy_args.len() - 1], json!("3"));
+
+        let codex_args = build_codex_args(&board_cfg).unwrap();
+        assert!(codex_args
+            .iter()
+            .any(|a| a.starts_with("mcp_servers.computer.args=") && a.contains("\"--board-turn\",\"3\"")));
+    }
+
+    #[test]
+    fn inkling_agent_loop_forwards_board_turn_over_vsock() {
+        use lab_primitives::frame::read_json_line;
+        use std::os::unix::net::UnixStream;
+
+        // 1. Over UnixStream::pair, verify wire JSON omits `board_turn` when None and sends `3` when Some(3).
+        for (label, turn) in [("solo", None), ("board-turn-3", Some(3u64))] {
+            let dir = TempDir::new(&format!("inkling-bt-{label}"));
+            let mut cfg = sample_cfg("inkling", false);
+            cfg.agent_name = "i".to_owned();
+            cfg.model = "base".to_owned();
+            cfg.effort = "high".to_owned();
+            cfg.runs_root = dir.0.join("runs");
+            cfg.jobs_root = dir.0.join("jobs");
+            cfg.board_turn = turn;
+            fs::create_dir_all(cfg.trace_dir()).unwrap();
+            fs::create_dir_all(cfg.inkling_history_path().parent().unwrap()).unwrap();
+            fs::create_dir_all(cfg.jobs_dir()).unwrap();
+
+            let turn1 = serde_json::to_vec(&json!({
+                "content": "checking board",
+                "finish_reason": "tool_calls",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "execute", "arguments": {"command": "board read"}}}
+                ]
+            }))
+            .unwrap();
+            let turn2 = serde_json::to_vec(&json!({
+                "content": "done",
+                "finish_reason": "stop",
+                "tool_calls": []
+            }))
+            .unwrap();
+            let worker = spawn_turn_worker(
+                cfg.jobs_dir(),
+                vec![
+                    (json!({"status": "done", "exit": 0}), turn1),
+                    (json!({"status": "done", "exit": 0}), turn2),
+                ],
+            );
+
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let vsock_srv = thread::spawn(move || {
+                let req = read_json_line(&mut BufReader::new(&server)).unwrap();
+                server
+                    .write_all(b"{\"exit\":0,\"timed_out\":false,\"output\":\"ok\\n\"}\n")
+                    .unwrap();
+                req
+            });
+
+            let outcome = run_inkling_agent_loop_with_exec(
+                &cfg,
+                "go",
+                &mut Vec::new(),
+                |journal, caller, agent, _vsock, args| {
+                    crate::daemons::invoke_guest_command_over_stream(
+                        journal,
+                        caller,
+                        agent,
+                        &client,
+                        args,
+                        false,
+                        cfg.board_turn,
+                    )
+                },
+            )
+            .unwrap();
+            worker.join().unwrap();
+            let observed_req = vsock_srv.join().unwrap();
+            assert_eq!(outcome, (0, false, None));
+            assert_eq!(observed_req["command"], "board read");
+            match turn {
+                Some(t) => assert_eq!(observed_req["board_turn"], json!(t)),
+                None => assert!(observed_req.get("board_turn").is_none()),
+            }
+        }
+
+        // 2. Direct proof that `run_inkling_agent_loop` forwards `cfg.board_turn` into
+        //    `invoke_guest_command_with_mode`: an out-of-range `Some(101)` is rejected by
+        //    `validate_board_turn` BEFORE dialing `vsock_path`.
+        let dir = TempDir::new("inkling-bt-direct");
+        let mut cfg = sample_cfg("inkling", false);
+        cfg.agent_name = "i".to_owned();
+        cfg.model = "base".to_owned();
+        cfg.effort = "high".to_owned();
+        cfg.runs_root = dir.0.join("runs");
+        cfg.jobs_root = dir.0.join("jobs");
+        cfg.vsock_path = dir.0.join("never-dialed").to_string_lossy().into_owned();
+        cfg.board_turn = Some(101);
+        fs::create_dir_all(cfg.trace_dir()).unwrap();
+        fs::create_dir_all(cfg.inkling_history_path().parent().unwrap()).unwrap();
+        fs::create_dir_all(cfg.jobs_dir()).unwrap();
+
+        let turn1 = serde_json::to_vec(&json!({
+            "content": "checking board",
+            "finish_reason": "tool_calls",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "execute", "arguments": {"command": "board read"}}}
+            ]
+        }))
+        .unwrap();
+        let turn2 = serde_json::to_vec(&json!({
+            "content": "done",
+            "finish_reason": "stop",
+            "tool_calls": []
+        }))
+        .unwrap();
+        let worker = spawn_turn_worker(
+            cfg.jobs_dir(),
+            vec![
+                (json!({"status": "done", "exit": 0}), turn1),
+                (json!({"status": "done", "exit": 0}), turn2),
+            ],
+        );
+        let mut out_buf = Vec::new();
+        let outcome = run_inkling_agent_loop(&cfg, "go", &mut out_buf).unwrap();
+        worker.join().unwrap();
+        assert_eq!(outcome, (0, false, None));
+        let out_txt = String::from_utf8(out_buf).unwrap();
+        assert!(
+            out_txt.contains("invalid board_turn: 101"),
+            "run_inkling_agent_loop must forward cfg.board_turn into invoke_guest_command_with_mode: {out_txt}"
+        );
     }
 }

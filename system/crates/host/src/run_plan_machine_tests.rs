@@ -5,7 +5,13 @@ use crate::{
     roots::LAB_STATE_ROOT,
     test_machine::{be_a_child, definition, Machine},
 };
-use lab_primitives::schema::computer_id;
+use lab_engine::board::{verify_board_dir, BoardFold, BoardStatus, BoardWal};
+use lab_primitives::{
+    board::{derived_post_key, BoardWireRequest},
+    hash::{decode_hex_32, encode_hex, sha256},
+    schema::computer_id,
+};
+use rules::board::{BoardMode, CloseReason};
 use std::os::fd::AsRawFd;
 
 const PLAN: &str = "aaaaaaaaaaaaaaaa";
@@ -42,6 +48,32 @@ fn child() {
         ["lab", rest @ ..] => {
             let args: Vec<String> = rest.iter().map(|w| (*w).to_owned()).collect();
             lab::dispatch_lab_cli(&args).map(|()| "done".to_owned())
+        }
+        ["status-json"] => computer::collect_runs_status().map(|v| v.to_string()),
+        ["board-post", group16, group_hex, attempt_s, member, channel, turn_s, body] => {
+            let attempt: u64 = attempt_s.parse().map_err(|_| io_error("bad attempt"))?;
+            let turn: u64 = turn_s.parse().map_err(|_| io_error("bad turn"))?;
+            let group = decode_hex_32(group_hex).ok_or_else(|| io_error("bad group"))?;
+            let dir = Path::new(LAB_STATE_ROOT).join("boards").join(group16);
+            let mut fold = BoardFold::default();
+            let mut wal = BoardWal::open_kvm_with_fold(
+                &dir,
+                BoardMode::KvmLive,
+                attempt,
+                &group,
+                &mut fold,
+            )?;
+            let body_bytes = body.as_bytes();
+            let key = derived_post_key(channel, body_bytes);
+            let hdr = BoardWireRequest::Post {
+                channel: (*channel).to_owned(),
+                key,
+                turn,
+                bytes: body_bytes.len() as u64,
+            }
+            .encode_header_line()?;
+            let d = wal.handle_wire_frame(member, &hdr, body_bytes)?;
+            Ok(format!("posted seq={} committed={}", d.seq, d.committed))
         }
         _ => Err(io_error(format!("not something to do: {words:?}"))),
     });
@@ -410,4 +442,438 @@ fn an_outcome_is_recorded_only_once_its_computer_is_off() {
     m.write("rules", r#"before() { case "$line" in *"stop computer@"*) [ -e failed ] || { touch failed; exit 1; };; esac; }"#);
     finishes(&m, PLAN, 1);
     is_at_rest(&m);
+}
+
+#[test]
+fn sixteen_computer_fan_out_pipelines_wave_two_builds_while_wave_one_boots() {
+    use crate::test_machine::COMPUTER_MB;
+    let m = Machine::new(module_path!());
+    m.write("room_mb", &(COMPUTER_MB * 16).to_string());
+    let mut computers = serde_json::Map::new();
+    for sample in 1..=16u64 {
+        let def = definition(sample, 1);
+        computers.insert(computer_id(&def), def);
+    }
+    let plan = json!({"id": PLAN, "name": "fanout16", "computers": computers});
+    m.write(&format!("srv/lab/plans/{PLAN}.json"), &plan.to_string());
+    // Pause wave-1 computers at `start share@` until at least 9 `make@` builds have started.
+    // With LAUNCH_WIDTH == 8 this would deadlock/timeout; with LAUNCH_WIDTH == 16 and
+    // BUILD_SLOTS == 8, wave 2 immediately grabs freed build slots and overlaps wave 1.
+    // Also assert no slot outside 0..BUILD_SLOTS is ever used.
+    m.write(
+        "rules",
+        r#"before() { case "$line" in
+            "systemctl start make@"*)
+                slot="${2#make@}"
+                [ "$slot" -lt 8 ] || broken "build slot out of bounds: $slot"
+                echo "$slot" >> make_starts ;;
+            "systemctl start share@"*)
+                i=0
+                while [ "$(wc -l < make_starts 2>/dev/null || echo 0)" -lt 9 ] && [ "$i" -lt 300 ]; do
+                    sleep 0.01
+                    i=$((i + 1))
+                done
+                [ "$(wc -l < make_starts 2>/dev/null || echo 0)" -ge 9 ] || broken "wave 2 did not overlap wave 1" ;;
+            "systemd-run "*)
+                perl -e 'use Fcntl ":flock"; open(F, "+<", "srv/lab/.lock"); exit(flock(F, LOCK_SH | LOCK_NB) ? 0 : 1)' ||
+                    broken "systemd-run held exclusive lab lock"
+                perl -e 'use Fcntl ":flock"; open(F, "+<", "srv/lab/.lock"); exit(flock(F, LOCK_EX | LOCK_NB) ? 1 : 0)' ||
+                    broken "systemd-run did not hold shared lab lock"
+                for arg; do case "$arg" in --unit=agent-*) req="${arg#--unit=agent-}" ;; esac; done
+                run="${req%%-*}"
+                perl -e 'use Fcntl ":flock"; open(F, "<", "srv/lab/runs/'"$run"'"); exit(flock(F, LOCK_EX | LOCK_NB) ? 1 : 0)' ||
+                    broken "systemd-run did not hold per-run lock on $run" ;;
+        esac; }"#,
+    );
+    finishes_in_time(&m, PLAN, 16);
+    is_at_rest(&m);
+    let asked = m.read("asked");
+    let asked_lines: Vec<&str> = asked.lines().collect();
+    assert_eq!(asked_lines.len(), 16, "all 16 computers must be asked once: {asked_lines:?}");
+    let make_starts = m.read("make_starts");
+    let make_lines: Vec<&str> = make_starts.lines().collect();
+    assert_eq!(make_lines.len(), 16, "all 16 disks built: {make_lines:?}");
+}
+
+/// Builds a 2-member (`alice`, `bob`) `KvmLive` board plan with `turns` declared requests per
+/// member and an optional downstream solo computer inheriting from `bob`.
+fn write_two_member_board_plan(
+    m: &Machine,
+    plan_id: &str,
+    tag: &str,
+    turns: usize,
+    with_downstream_child: bool,
+) -> (String, String, String, String) {
+    let group = sha256(format!("board-group-{tag}").as_bytes());
+    let group_hex = encode_hex(&group);
+    let group16 = group_hex[..16].to_owned();
+
+    let mut alice = definition(1, turns);
+    alice["board"] = json!({"group": group_hex, "member": "alice", "mode": "live"});
+    let mut bob = definition(2, turns);
+    bob["board"] = json!({"group": group_hex, "member": "bob", "mode": "live"});
+
+    let alice_id = computer_id(&alice);
+    let bob_id = computer_id(&bob);
+
+    let mut computers = serde_json::Map::new();
+    computers.insert(alice_id.clone(), alice);
+    computers.insert(bob_id.clone(), bob);
+    if with_downstream_child {
+        let mut child = definition(3, 1);
+        child["inherits"] = json!({"computer": bob_id, "folder": "."});
+        let child_id = computer_id(&child);
+        computers.insert(child_id, child);
+    }
+
+    let plan = json!({
+        "id": plan_id,
+        "name": format!("board-{tag}"),
+        "computers": computers,
+        "boards": {
+            &group16: {
+                "group": group_hex,
+                "members": {
+                    "alice": alice_id,
+                    "bob": bob_id,
+                },
+                "channels": [
+                    {"name": "alice", "from": "alice", "to": ["bob"], "wake": ["bob"]},
+                    {"name": "bob", "from": "bob", "to": ["alice"], "wake": ["alice"]}
+                ],
+                "limits": {
+                    "max_posts_per_member": 16,
+                    "max_calls_per_member": 256,
+                    "max_body_bytes": 65536
+                }
+            }
+        }
+    });
+    m.write(&format!("srv/lab/plans/{plan_id}.json"), &plan.to_string());
+    (group16, group_hex, alice_id, bob_id)
+}
+
+#[test]
+fn kvm_live_two_member_board_end_to_end_wake_early_convergence_and_downstream_inherits() {
+    let m = Machine::new(module_path!());
+    let (group16, group_hex, alice_id, bob_id) =
+        write_two_member_board_plan(&m, PLAN, "e2e", 3, true);
+    let _ = write_two_member_board_plan(&m, OTHER_PLAN, "e2e", 3, false);
+
+    // When `alice` runs turn 1, simulate a real peer post on channel `alice` (waking `bob`).
+    // `bob` receives turn 2 and does not post back -> early convergence (`alice` 1/3, `bob` 2/3).
+    m.write(
+        "rules",
+        &format!(
+            r#"after() {{ case "$line" in "systemd-run "*)
+                for arg; do case "$arg" in --unit=agent-*) req="${{arg#--unit=agent-}}" ;; esac; done
+                run="${{req%%-*}}" n="${{req##*-}}"
+                if [ "$n" = "1" ] && grep -q '"member":"alice"' "srv/lab/runs/$run/manifest.json"; then
+                    other_lab_host board-post {group16} {group_hex} 1 alice alice 1 hello_from_alice > post_out
+                fi ;;
+            esac; }}"#
+        ),
+    );
+
+    finishes_in_time(&m, PLAN, 2);
+    is_at_rest(&m);
+    assert!(
+        m.read("post_out").contains("posted seq="),
+        "alice turn 1 post did not commit: {}",
+        m.read("post_out")
+    );
+
+    // Verify exact turns asked and BOARD_TURN injection (solo child must NOT get BOARD_TURN).
+    let asked_turns = m.read("asked_turns");
+    let turn_lines: Vec<&str> = asked_turns.lines().collect();
+    assert_eq!(
+        turn_lines.len(),
+        3,
+        "expected exactly 3 board turns (alice t1, bob t1, bob t2): {turn_lines:?}"
+    );
+    assert!(turn_lines.iter().filter(|l| l.ends_with(" turn=1")).count() == 2);
+    assert!(turn_lines.iter().filter(|l| l.ends_with(" turn=2")).count() == 1);
+    let asked = m.read("asked");
+    assert_eq!(
+        asked.lines().count(),
+        4,
+        "expected 3 board turns + 1 downstream solo child request: {asked}"
+    );
+
+    // Verify board WAL is cleanly Closed(Normal) with 1 publication and a sealed root.
+    let board_dir = m.path(&format!("srv/lab/boards/{group16}"));
+    let summary = verify_board_dir(&board_dir, None).unwrap();
+    assert!(summary.ok);
+    assert_eq!(summary.status, BoardStatus::Closed);
+    assert_eq!(summary.close_reason, Some(CloseReason::Normal));
+    assert!(!summary.had_failure);
+    assert_eq!(summary.publications, 1);
+    let root_hex = encode_hex(&summary.root.expect("closed normal board must have root"));
+
+    // Verify board-port drop-ins were cleaned on stop_run.
+    for run in m.list("srv/lab/runs") {
+        assert!(
+            !m.path(&format!("run/systemd/system/board-port@{run}.service.d/board.conf")).exists(),
+            "board.conf left behind for {run}"
+        );
+    }
+
+    // Verify host CLI commands: board-verify (plain & --root), board-changes, board-archive.
+    does(&m, &format!("lab board-verify {group16}"));
+    does(&m, &format!("lab board-verify {group16} --root {root_hex}"));
+    let changes = m.lab_host("lab board-changes");
+    assert!(
+        changes.ok && changes.text.contains(&format!("{group16} ")) && changes.text.contains(" off\n"),
+        "unexpected board-changes output: {}",
+        changes.text
+    );
+    let archive = m.lab_host(&format!("lab board-archive {group16}"));
+    assert!(
+        archive.ok && archive.text.contains("ARCHIVE_OK"),
+        "unexpected board-archive output: {}",
+        archive.text
+    );
+
+    // Verify `collect_runs_status` reports `"asked": reqs.len()` on clean early convergence!
+    let status_out = m.lab_host("status-json");
+    assert!(status_out.ok, "{}", status_out.text);
+    let status_line = status_out
+        .text
+        .lines()
+        .find_map(|l| l.strip_prefix("said: "))
+        .expect("status-json output");
+    let status_arr: Vec<Value> = serde_json::from_str(status_line).unwrap();
+    let alice_st = status_arr.iter().find(|r| r["id"] == alice_id).unwrap();
+    let bob_st = status_arr.iter().find(|r| r["id"] == bob_id).unwrap();
+    assert_eq!(alice_st["agents"]["a"]["asked"], json!(1));
+    assert_eq!(alice_st["agents"]["a"]["requests"], json!(["finished"]));
+    assert_eq!(bob_st["agents"]["a"]["asked"], json!(2));
+    assert_eq!(bob_st["agents"]["a"]["requests"], json!(["finished", "finished"]));
+
+    // Verify a second plan reuses the Closed(Normal) board WITHOUT booting any VMs or asking turns!
+    m.write("rules", "");
+    let asked_before = m.read("asked");
+    let starts_before = m.read("log").lines().filter(|l| l.starts_with("systemctl start computer@")).count();
+    finishes_in_time(&m, OTHER_PLAN, 1);
+    is_at_rest(&m);
+    assert_eq!(m.read("asked"), asked_before, "reuse must not ask any new turns");
+    let starts_after = m.read("log").lines().filter(|l| l.starts_with("systemctl start computer@")).count();
+    assert_eq!(starts_after, starts_before, "reuse must not boot any member VMs");
+}
+
+#[test]
+fn lab_cancel_settles_active_board_turns_and_closes_cancelled() {
+    let m = Machine::new(module_path!());
+    let (group16, _, alice_id, bob_id) =
+        write_two_member_board_plan(&m, PLAN, "cancel", 3, false);
+
+    // Kill lab-host right after the first agent launches so the board is LiveOpen with active turns
+    // and both member VMs are active.
+    m.write(
+        "rules",
+        r#"after() { case "$line" in "systemd-run "*) die;; esac; }"#,
+    );
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok, "expected death mid-board");
+    m.write("rules", "");
+
+    let board_dir = m.path(&format!("srv/lab/boards/{group16}"));
+    let mid_summary = verify_board_dir(&board_dir, None).unwrap();
+    assert_eq!(mid_summary.status, BoardStatus::LiveOpen);
+    assert!(!mid_summary.closed);
+
+    // `lab discard-board` MUST refuse with ResourceBusy while the board is active for PLAN!
+    let busy_discard = m.lab_host(&format!("lab discard-board {group16}"));
+    assert!(
+        !busy_discard.ok && busy_discard.text.contains(&format!("active for plan {PLAN}")),
+        "discard-board must refuse active board: {}",
+        busy_discard.text
+    );
+
+    // `lab board-archive` MUST refuse an unclosed live board!
+    let open_archive = m.lab_host(&format!("lab board-archive {group16}"));
+    assert!(
+        !open_archive.ok && open_archive.text.contains("not cleanly closed"),
+        "board-archive must refuse open board: {}",
+        open_archive.text
+    );
+
+    // `lab cancel PLAN` stops member VMs + board-port@, settles active turns, and commits Close(Cancelled)!
+    does(&m, &format!("lab cancel {PLAN}"));
+    is_at_rest(&m);
+
+    let after_summary = verify_board_dir(&board_dir, None).unwrap();
+    assert!(after_summary.ok);
+    assert_eq!(after_summary.status, BoardStatus::Closed);
+    assert_eq!(after_summary.close_reason, Some(CloseReason::Cancelled));
+    assert!(after_summary.root.is_some());
+
+    // `collect_runs_status` must NOT truncate `asked` for a Closed(Cancelled) board!
+    let status_out = m.lab_host("status-json");
+    assert!(status_out.ok, "{}", status_out.text);
+    let status_line = status_out
+        .text
+        .lines()
+        .find_map(|l| l.strip_prefix("said: "))
+        .unwrap();
+    let status_arr: Vec<Value> = serde_json::from_str(status_line).unwrap();
+    let alice_st = status_arr.iter().find(|r| r["id"] == alice_id).unwrap();
+    let bob_st = status_arr.iter().find(|r| r["id"] == bob_id).unwrap();
+    assert_eq!(alice_st["agents"]["a"]["asked"], json!(3));
+    assert_eq!(bob_st["agents"]["a"]["asked"], json!(3));
+}
+
+#[test]
+fn lab_discard_refuses_board_member_and_discard_board_discards_atomically() {
+    let m = Machine::new(module_path!());
+    let (group16, _, _, _) = write_two_member_board_plan(&m, PLAN, "discard", 2, false);
+    finishes_in_time(&m, PLAN, 1);
+    is_at_rest(&m);
+
+    let runs = m.list("srv/lab/runs");
+    assert_eq!(runs.len(), 2, "expected 2 member runs: {runs:?}");
+
+    // `lab discard <member_run>` MUST refuse with guidance to `lab discard-board <group16>`.
+    let refused = m.lab_host(&format!("lab discard {}", runs[0]));
+    assert!(
+        !refused.ok
+            && refused
+                .text
+                .contains(&format!("lab discard-board {group16}")),
+        "expected board-member discard refusal: {}",
+        refused.text
+    );
+    assert!(!m.path(&format!("srv/lab/runs/{}/discarded", runs[0])).exists());
+    assert!(m.path(&format!("srv/lab/boards/{group16}/board.wal")).exists());
+
+    // `lab discard-board <group16>` stops/marks all members discarded and renames board dir atomically.
+    does(&m, &format!("lab discard-board {group16}"));
+    for r in &runs {
+        assert!(
+            m.path(&format!("srv/lab/runs/{r}/discarded")).exists(),
+            "{r} was not marked discarded"
+        );
+    }
+    assert!(
+        !m.path(&format!("srv/lab/boards/{group16}")).exists(),
+        "live board dir must be renamed away"
+    );
+    let board_entries = m.list("srv/lab/boards");
+    assert_eq!(board_entries.len(), 1, "expected 1 renamed discarded board: {board_entries:?}");
+    assert!(
+        board_entries[0].starts_with(&format!(".discarded-{group16}-")),
+        "unexpected renamed board dir: {:?}",
+        board_entries
+    );
+    assert!(
+        m.path(&format!("srv/lab/boards/{}/board.wal", board_entries[0])).exists(),
+        "board.wal must be preserved inside renamed .discarded dir"
+    );
+}
+
+#[test]
+fn board_member_failure_drains_inflight_and_closes_failure_without_granting_more_turns() {
+    let m = Machine::new(module_path!());
+    let (group16, group_hex, _, _) = write_two_member_board_plan(&m, PLAN, "fail-drain", 3, false);
+
+    // `alice` posts to wake `bob` during turn 1 AND then exits non-zero (exit code 7).
+    // `PlanRun` must drain `bob`'s turn 1, refuse to grant `bob` turn 2, and Close(Failure).
+    m.write(
+        "rules",
+        &format!(
+            r#"after() {{ case "$line" in "systemd-run "*)
+                for arg; do case "$arg" in --unit=agent-*) req="${{arg#--unit=agent-}}" ;; esac; done
+                run="${{req%%-*}}" n="${{req##*-}}"
+                if [ "$n" = "1" ] && grep -q '"member":"alice"' "srv/lab/runs/$run/manifest.json"; then
+                    other_lab_host board-post {group16} {group_hex} 1 alice alice 1 wake_bob > /dev/null
+                    echo 7 > "srv/lab/runs/$run/trace/a/a-1.exit"
+                fi ;;
+            esac; }}"#
+        ),
+    );
+
+    finishes_in_time(&m, PLAN, 0);
+    is_at_rest(&m);
+
+    // `bob` must NEVER have been granted turn 2!
+    assert!(
+        !m.read("asked_turns").contains("turn=2"),
+        "no turn 2 may be granted after had_failure: {}",
+        m.read("asked_turns")
+    );
+    let board_dir = m.path(&format!("srv/lab/boards/{group16}"));
+    let summary = verify_board_dir(&board_dir, None).unwrap();
+    assert!(summary.ok);
+    assert_eq!(summary.status, BoardStatus::Closed);
+    assert_eq!(summary.close_reason, Some(CloseReason::Failure));
+    assert!(summary.had_failure);
+    let wal_text = m.read(&format!("srv/lab/boards/{group16}/board.wal"));
+    assert!(wal_text.contains("\"evidence\":\"a-1.exit:7\""), "{wal_text}");
+    assert!(wal_text.contains("\"evidence\":\"a-1.exit:0\""), "{wal_text}");
+}
+
+#[test]
+fn board_recovers_partial_pre_open_and_crash_between_issue_and_launch() {
+    // 1. Crash mid-batch pre-Open (after first computer starts, before second starts):
+    //    `probe_state` omits partial pre-Open, `reconcile_on_startup` stops via `stop_computer_of`,
+    //    reaps cleanly, and retry completes the board.
+    let m = Machine::new(module_path!());
+    let (group16, _, _, _) = write_two_member_board_plan(&m, PLAN, "pre-open-crash", 2, false);
+    m.write(
+        "rules",
+        r#"after() { case "$line" in "systemctl start computer@r0001") die;; esac; }"#,
+    );
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    assert!(!m.path(&format!("srv/lab/boards/{group16}/board.wal")).exists());
+    m.write("rules", "");
+    finishes_in_time(&m, PLAN, 1);
+    is_at_rest(&m);
+    let summary = verify_board_dir(&m.path(&format!("srv/lab/boards/{group16}")), None).unwrap();
+    assert_eq!(summary.close_reason, Some(CloseReason::Normal));
+
+    // 2. Crash strictly between `board-op issue` and creating `1-prompt.txt`:
+    //    Restart recovers via `!1-prompt.txt.exists()` without duplicating `Issue`, completes normally!
+    let m = Machine::new(module_path!());
+    let (group16, _, _, _) = write_two_member_board_plan(&m, PLAN, "issue-crash", 2, false);
+    m.write(
+        "rules",
+        r#"before() { case "$line" in "systemd-run "*)
+            for arg; do case "$arg" in --unit=agent-*) req="${arg#--unit=agent-}" ;; esac; done
+            run="${req%%-*}" n="${req##*-}"
+            agent="${req#*-}" agent="${agent%-*}"
+            rm -f "srv/lab/runs/$run/conversations/$agent/$n-prompt.txt" "srv/lab/runs/$run/conversations/$agent/$n.jsonl"
+            die ;;
+        esac; }"#,
+    );
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    // Board WAL must already have committed `issue` while `1-prompt.txt` does not exist!
+    let wal_mid = m.read(&format!("srv/lab/boards/{group16}/board.wal"));
+    assert!(wal_mid.contains("\"op\":\"issue\""), "{wal_mid}");
+    m.write("rules", "");
+    finishes_in_time(&m, PLAN, 1);
+    is_at_rest(&m);
+    let summary = verify_board_dir(&m.path(&format!("srv/lab/boards/{group16}")), None).unwrap();
+    assert!(summary.ok);
+    assert_eq!(summary.close_reason, Some(CloseReason::Normal));
+
+    // 3. Crash strictly between stopping all member VMs for normal convergence and Close(Normal):
+    //    Restart sees already-converged LiveOpen WAL with stopped VMs and STILL commits Close(Normal)!
+    let m = Machine::new(module_path!());
+    let (group16, _, _, _) = write_two_member_board_plan(&m, PLAN, "pre-close-crash", 2, false);
+    m.write(
+        "rules",
+        r#"after() { case "$line" in "systemctl stop board-port@"*)
+            if [ ! -e on/computer@r0001 ] && [ ! -e on/computer@r0002 ]; then
+                die
+            fi ;;
+        esac; }"#,
+    );
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    let mid = verify_board_dir(&m.path(&format!("srv/lab/boards/{group16}")), None).unwrap();
+    assert_eq!(mid.status, BoardStatus::LiveOpen);
+    m.write("rules", "");
+    finishes_in_time(&m, PLAN, 1);
+    is_at_rest(&m);
+    let summary = verify_board_dir(&m.path(&format!("srv/lab/boards/{group16}")), None).unwrap();
+    assert!(summary.ok);
+    assert_eq!(summary.close_reason, Some(CloseReason::Normal));
 }

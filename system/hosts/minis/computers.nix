@@ -38,6 +38,8 @@ in {
   users.groups.agents = { };
   users.users.computers = { isSystemUser = true; group = "computers"; };
   users.groups.computers = { };
+  users.users.boards = { isSystemUser = true; group = "boards"; };
+  users.groups.boards = { };
 
   environment.etc."lab-resolv.conf".source = guestResolvConf;
 
@@ -46,6 +48,7 @@ in {
     "d /srv/lab/snapshots 0755 root root"
     "d /srv/lab/jobs 0755 root root"
     "d /srv/lab/plans 0755 root root"
+    "d /srv/lab/boards 0755 root root"
     "d /run/lab 0755 root root"
   ]
     ++ map (d: "d /var/lib/agents/${d} 0700 agents agents") [ "" "work" ]
@@ -120,6 +123,25 @@ in {
     MemoryMax = "256M";
     BindPaths = [ "/srv/lab/runs/%i/trace" "/run/lab/%i" ];
   };
+  # Optional per-computer rsc-board/1 transport (vsock:4). Never required by computer@ so solo VMs keep port(4) closed.
+  systemd.sockets."board-port@".unitConfig.X-RestartIfChanged = false;
+  systemd.sockets."board-port@".socketConfig = {
+    ListenStream = "/run/lab/%i/vsock_4";
+    SocketUser = "computers";
+    SocketGroup = "computers";
+    SocketMode = "0600";
+    RemoveOnStop = true;
+    Accept = false;
+  };
+  systemd.services."board-port@".restartIfChanged = false;
+  systemd.services."board-port@".serviceConfig = hostDaemonBase // {
+    User = "boards";
+    Group = "boards";
+    ExecStart = "${labHostPkg}/bin/lab-host board-serve %i";
+    MemoryMax = "256M";
+    # Runtime drop-in /run/systemd/system/board-port@{run}.service.d/board.conf binds ONLY
+    # /srv/lab/boards/<group16> and sets BOARD_* env (zero sibling-board or /run/lab/%i access).
+  };
   # Sends the agents' conversations in, where they can only be read.
   systemd.services."share@" = {
     restartIfChanged = false;
@@ -175,5 +197,5 @@ in {
   # What the Mac may do here without a password: carry out a checked plan, look, stop, copy, and answer Inkling jobs.
   # Signing in, or making and asking a computer outside a plan, takes yours.
   security.sudo.extraRules = [{ users = [ "engineer" ]; commands = map (verb: { command = "/run/current-system/sw/bin/lab ${verb}"; options = [ "NOPASSWD" ]; })
-    [ "run" "cancel *" "status" "plans" "machine" "stop *" "discard *" "snapshot *" "changes" "archive *" "job-list" "job-list wait" "job-get *" "job-put *" "job-fence *" "id" ]; }];
+    [ "run" "cancel *" "status" "plans" "machine" "stop *" "discard *" "snapshot *" "changes" "archive *" "board-verify *" "board-changes" "board-archive *" "discard-board *" "job-list" "job-list wait" "job-get *" "job-put *" "job-fence *" "id" ]; }];
 }

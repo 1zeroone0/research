@@ -527,11 +527,18 @@ impl BoardFold {
         self.advance(store.byte_len()?, |off, buf| store.read_at(off, buf), objects)
     }
 
-    fn is_prefix_of<S: WalStore>(&self, store: &S) -> io::Result<bool> {
+    fn is_prefix_of_at(
+        &self,
+        read_at: impl Fn(u64, &mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<bool> {
         let mut there = vec![0u8; self.last_line.len()];
         let start = self.good_offset - self.last_line.len() as u64;
-        let got = store.read_at(start, &mut there)?;
+        let got = read_at(start, &mut there)?;
         Ok(got == there.len() && there == self.last_line)
+    }
+
+    fn is_prefix_of<S: WalStore>(&self, store: &S) -> io::Result<bool> {
+        self.is_prefix_of_at(|off, buf| store.read_at(off, buf))
     }
 
     /// Checks one whole record against everything before it and applies it.
@@ -930,10 +937,89 @@ fn no_complete_records() -> io::Error {
     invalid_data_error("board WAL contains no complete records (missing Open)")
 }
 
-/// Reads seq 0 (`Open`) mode directly via `read_at` without opening or creating `objects/`.
-fn peek_open_mode_at(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OpenHeaderMeta {
+    trust: TrustDomain,
+    mode: BoardMode,
+    attempt: u64,
+    group: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenGate {
+    Any,
+    Mode(BoardMode),
+    Kvm {
+        mode: BoardMode,
+        attempt: u64,
+        group: [u8; 32],
+    },
+}
+
+impl OpenGate {
+    fn check(self, meta: &OpenHeaderMeta) -> io::Result<()> {
+        match self {
+            OpenGate::Any => Ok(()),
+            OpenGate::Mode(want) => {
+                if meta.mode != want {
+                    return Err(invalid_data_error(format!(
+                        "trust_mismatch: board mode is {:?}, expected {:?}",
+                        meta.mode, want
+                    )));
+                }
+                Ok(())
+            }
+            OpenGate::Kvm {
+                mode,
+                attempt,
+                group,
+            } => {
+                if meta.trust != TrustDomain::KvmComputer {
+                    return Err(invalid_data_error(format!(
+                        "trust_mismatch: board trust is {:?}, expected KvmComputer",
+                        meta.trust
+                    )));
+                }
+                if meta.mode != mode {
+                    return Err(invalid_data_error(format!(
+                        "trust_mismatch: board mode is {:?}, expected {:?}",
+                        meta.mode, mode
+                    )));
+                }
+                if meta.attempt != attempt {
+                    return Err(invalid_data_error(format!(
+                        "attempt_mismatch: board attempt is {}, expected {attempt}",
+                        meta.attempt
+                    )));
+                }
+                if meta.group != Some(group) {
+                    return Err(invalid_data_error(format!(
+                        "group_mismatch: board group is {:?}, expected {}",
+                        meta.group.map(|g| encode_hex(&g)),
+                        encode_hex(&group),
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn matches_board(self, b: &ReplayedBoard) -> bool {
+        let meta = OpenHeaderMeta {
+            trust: b.trust,
+            mode: b.config.mode,
+            attempt: b.core.attempt(),
+            group: b.bindings.group,
+        };
+        self.check(&meta).is_ok()
+    }
+}
+
+/// Reads seq 0 (`Open`) trust/mode/attempt/group directly via `read_at` without opening or
+/// creating `objects/`.
+fn peek_open_header_at(
     read_at: impl Fn(u64, &mut [u8]) -> io::Result<usize>,
-) -> io::Result<BoardMode> {
+) -> io::Result<OpenHeaderMeta> {
     let mut raw = Vec::new();
     // Any real `Open` fits the first size; the second is the most a record may have.
     for size in [16 * 1024, MAX_BOARD_WAL_RECORD_BYTES + 1] {
@@ -966,29 +1052,51 @@ fn peek_open_mode_at(
         .and_then(|o| o.get("ev"))
         .ok_or_else(|| invalid_data_error("board WAL seq 0 missing ev"))?;
     match BoardWalEvent::from_value(ev_val)? {
-        BoardWalEvent::Open { config, .. } => Ok(config.mode),
+        BoardWalEvent::Open {
+            trust,
+            attempt,
+            config,
+            bindings,
+        } => Ok(OpenHeaderMeta {
+            trust,
+            mode: config.mode,
+            attempt,
+            group: bindings.group,
+        }),
         _ => Err(invalid_data_error("board WAL seq 0 is not Open")),
     }
 }
 
-/// Reads seq 0 (`Open`) mode directly from the WAL without opening or creating `objects/`.
-fn peek_open_mode<S: WalStore>(store: &S) -> io::Result<BoardMode> {
-    peek_open_mode_at(|off, buf| store.read_at(off, buf))
+/// Reads seq 0 (`Open`) header metadata directly from the WAL without opening or creating `objects/`.
+fn peek_open_header<S: WalStore>(store: &S) -> io::Result<OpenHeaderMeta> {
+    peek_open_header_at(|off, buf| store.read_at(off, buf))
 }
 
-/// Runs a speculative unlocked `head_start` only after verifying seq 0 matches `expected_mode`
-/// (or reusing an already-validated fold), so `open_objects` is NEVER called on a wrong-mode dir.
+/// Reads seq 0 (`Open`) mode directly from the WAL without opening or creating `objects/`.
+fn peek_open_mode<S: WalStore>(store: &S) -> io::Result<BoardMode> {
+    Ok(peek_open_header(store)?.mode)
+}
+
+/// Runs a speculative unlocked `head_start` only after verifying seq 0 satisfies `gate`
+/// (or reusing an already-validated prefix fold), so `open_objects` is NEVER called on a
+/// wrong-trust/mode/attempt/group dir.
 fn prelock_head_start<O: ObjectStore>(
     fold: &mut BoardFold,
     wal: &UnlockedWal,
-    expected_mode: Option<BoardMode>,
+    gate: OpenGate,
     open_objects: impl FnOnce() -> io::Result<O>,
 ) {
-    let already_ok = match expected_mode {
-        None => true,
-        Some(want) => {
-            fold.board.as_ref().is_some_and(|b| b.config.mode == want)
-                || peek_open_mode_at(|off, buf| wal.read_at(off, buf)).ok() == Some(want)
+    let already_ok = match gate {
+        OpenGate::Any => true,
+        OpenGate::Mode(_) | OpenGate::Kvm { .. } => {
+            let fold_ok = fold.board.as_ref().is_some_and(|b| gate.matches_board(b))
+                && fold
+                    .is_prefix_of_at(|off, buf| wal.read_at(off, buf))
+                    .unwrap_or(false);
+            fold_ok
+                || peek_open_header_at(|off, buf| wal.read_at(off, buf))
+                    .ok()
+                    .is_some_and(|meta| gate.check(&meta).is_ok())
         }
     };
     if already_ok {
@@ -1012,6 +1120,8 @@ pub struct BoardWal<S: WalStore, O: ObjectStore> {
     wal_len: u64,
     next_seq: u64,
     last_hash: [u8; 32],
+    last_line: Vec<u8>,
+    verified_objects: BTreeSet<([u8; 32], u64)>,
     close_reason: Option<CloseReason>,
     poisoned: bool,
     quarantine_dir: Option<PathBuf>,
@@ -1077,18 +1187,48 @@ impl BoardWal<FileWalStore, FileObjectStore> {
     /// Opens an existing board directory under exclusive `flock`, verifying & re-syncing the WAL
     /// (NEVER creating `board.wal` if missing).
     pub fn open_in_dir(board_dir: &Path) -> io::Result<Self> {
-        Self::open_in_dir_with_mode(board_dir, None)
+        let mut fold = BoardFold::default();
+        Self::open_in_dir_gated(board_dir, OpenGate::Any, &mut fold)
     }
 
     /// Opens an existing `LocalCooperative` board directory, enforcing the local-trust gate
     /// BEFORE any quarantine, truncation, sync, or mutation.
     pub fn open_local_in_dir(board_dir: &Path) -> io::Result<Self> {
-        Self::open_in_dir_with_mode(board_dir, Some(BoardMode::LocalCooperative))
+        let mut fold = BoardFold::default();
+        Self::open_in_dir_gated(board_dir, OpenGate::Mode(BoardMode::LocalCooperative), &mut fold)
     }
 
-    fn open_in_dir_with_mode(
+    /// Opens an existing KVM (`KvmLive` or `KvmReplay`) board directory carrying a warm
+    /// `BoardFold`, enforcing trust, mode, attempt, and group BEFORE opening `objects/` or
+    /// repairing/truncating any torn tail.
+    pub fn open_kvm_with_fold(
         board_dir: &Path,
-        expected_mode: Option<BoardMode>,
+        expected_mode: BoardMode,
+        expected_attempt: u64,
+        expected_group: &[u8; 32],
+        fold: &mut BoardFold,
+    ) -> io::Result<Self> {
+        if !matches!(expected_mode, BoardMode::KvmLive | BoardMode::KvmReplay) {
+            return Err(invalid_data_error(format!(
+                "trust_mismatch: open_kvm_with_fold requires KvmLive or KvmReplay, got {:?}",
+                expected_mode
+            )));
+        }
+        Self::open_in_dir_gated(
+            board_dir,
+            OpenGate::Kvm {
+                mode: expected_mode,
+                attempt: expected_attempt,
+                group: *expected_group,
+            },
+            fold,
+        )
+    }
+
+    fn open_in_dir_gated(
+        board_dir: &Path,
+        gate: OpenGate,
+        fold: &mut BoardFold,
     ) -> io::Result<Self> {
         let meta = fs::symlink_metadata(board_dir)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1097,30 +1237,26 @@ impl BoardWal<FileWalStore, FileObjectStore> {
         let wal = UnlockedWal::open(&board_dir.join("board.wal"))?;
         let objects_dir = board_dir.join("objects");
         // Fold what is there before waiting for the lock, so that peers do this work side by side —
-        // but never open or read `objects/` unless seq 0 matches `expected_mode`.
-        let mut fold = BoardFold::default();
-        prelock_head_start(&mut fold, &wal, expected_mode, || {
+        // but never open or read `objects/` unless seq 0 satisfies `gate`.
+        prelock_head_start(fold, &wal, gate, || {
             FileObjectStore::open_readonly(&objects_dir)
         });
         let store = wal.lock()?;
-        // Enforce trust/mode gate BEFORE opening or touching `objects/` (never creates `objects/`!).
-        if let Some(want) = expected_mode {
-            let actual_mode = peek_open_mode(&store)?;
-            if actual_mode != want {
-                return Err(invalid_data_error(format!(
-                    "trust_mismatch: board mode is {:?}, expected {:?}",
-                    actual_mode, want
-                )));
+        // Enforce trust/mode/attempt/group gate BEFORE opening or touching `objects/`!
+        let still_matching = match gate {
+            OpenGate::Any => true,
+            OpenGate::Mode(_) | OpenGate::Kvm { .. } => {
+                fold.board.as_ref().is_some_and(|b| gate.matches_board(b))
+                    && fold.is_prefix_of(&store)?
             }
+        };
+        if !still_matching {
+            let header_meta = peek_open_header(&store)?;
+            gate.check(&header_meta)?;
         }
         let objects = FileObjectStore::open_existing(&objects_dir)?;
-        Self::open_with_fold(
-            store,
-            objects,
-            Some(board_dir.to_path_buf()),
-            expected_mode,
-            fold,
-        )
+        let carried = std::mem::take(fold);
+        Self::open_with_fold(store, objects, Some(board_dir.to_path_buf()), gate, carried)
     }
 }
 
@@ -1168,6 +1304,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             config: config.clone(),
             bindings: bindings.clone(),
         };
+        let mut verified_objects = BTreeSet::new();
         for blob in open_ev.referenced_blobs() {
             objects.verify(&blob.sha256, blob.bytes).map_err(|e| {
                 invalid_data_error(format!(
@@ -1175,6 +1312,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
                     encode_hex(&blob.sha256)
                 ))
             })?;
+            verified_objects.insert((blob.sha256, blob.bytes));
         }
         let (line, hash) = encode_board_wal_line(0, &BOARD_GENESIS_PREV_HASH, &open_ev)?;
         if line.len() > MAX_BOARD_WAL_RECORD_BYTES || line.len() as u64 > MAX_BOARD_WAL_BYTES {
@@ -1201,6 +1339,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         })?;
         store.append_and_sync(line.as_bytes())?;
         let wal_len = line.len() as u64;
+        let last_line = line.into_bytes();
         let pub_labels = spec
             .replay_pub_meta
             .iter()
@@ -1221,6 +1360,8 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             wal_len,
             next_seq: 1,
             last_hash: hash,
+            last_line,
+            verified_objects,
             close_reason: None,
             poisoned,
             quarantine_dir: None,
@@ -1233,7 +1374,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         objects: O,
         quarantine_dir: Option<PathBuf>,
     ) -> io::Result<Self> {
-        Self::open_with_fold(store, objects, quarantine_dir, None, BoardFold::default())
+        Self::open_with_fold(store, objects, quarantine_dir, OpenGate::Any, BoardFold::default())
     }
 
     /// `store` is locked. `fold` is a head start or empty.
@@ -1241,20 +1382,18 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         mut store: S,
         objects: O,
         quarantine_dir: Option<PathBuf>,
-        expected_mode: Option<BoardMode>,
+        gate: OpenGate,
         mut fold: BoardFold,
     ) -> io::Result<Self> {
         let truncated_tail = fold.catch_up(&store, &objects)?;
         let out = fold.board.ok_or_else(no_complete_records)?;
-        // Enforce trust/mode gate BEFORE any quarantine, truncation, or sync!
-        if let Some(want) = expected_mode {
-            if out.config.mode != want {
-                return Err(invalid_data_error(format!(
-                    "trust_mismatch: board mode is {:?}, expected {:?}",
-                    out.config.mode, want
-                )));
-            }
-        }
+        // Enforce trust/mode/attempt/group gate BEFORE any quarantine, truncation, or sync!
+        gate.check(&OpenHeaderMeta {
+            trust: out.trust,
+            mode: out.config.mode,
+            attempt: out.core.attempt(),
+            group: out.bindings.group,
+        })?;
         let truncated_tail_bytes = truncated_tail.len() as u64;
         if truncated_tail_bytes > 0 {
             if out.core.is_closed() {
@@ -1285,11 +1424,40 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             wal_len: fold.good_offset,
             next_seq: fold.next_seq,
             last_hash: fold.last_hash,
+            last_line: fold.last_line,
+            verified_objects: fold.verified_objects,
             close_reason: out.close_reason,
             poisoned,
             quarantine_dir,
             truncated_tail_bytes,
         })
+    }
+
+    /// Drops the WAL lock and returns a warm `BoardFold` covering every committed record so far
+    /// (or an empty fold if this handle was poisoned), so callers such as `board-serve` can reuse
+    /// folded state across consecutive connections without cold re-replay.
+    pub fn into_fold(self) -> BoardFold {
+        if self.is_poisoned() {
+            return BoardFold::default();
+        }
+        BoardFold {
+            board: Some(ReplayedBoard {
+                trust: self.trust,
+                config: self.config,
+                bindings: self.bindings,
+                spec: self.spec,
+                core: self.core,
+                pub_labels: self.pub_labels,
+                close_reason: self.close_reason,
+                member_read_wal_bytes: self.member_read_wal_bytes,
+            }),
+            next_seq: self.next_seq,
+            last_hash: self.last_hash,
+            good_offset: self.wal_len,
+            last_line: self.last_line,
+            verified_objects: self.verified_objects,
+            raw_hash: None,
+        }
     }
 
     fn append_encoded_line(&mut self, line: &str, hash: [u8; 32]) -> io::Result<(u64, [u8; 32])> {
@@ -1323,6 +1491,8 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         self.wal_len = next_wal_len;
         self.next_seq += 1;
         self.last_hash = hash;
+        self.last_line.clear();
+        self.last_line.extend_from_slice(line.as_bytes());
         Ok((seq, hash))
     }
 
@@ -1618,13 +1788,18 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         )?;
         // A `get` replies with an object that must still be there and intact.
         let reply_body = match reply.as_ref().and_then(|r| r.body) {
-            Some(blob) => self.objects.get(&blob.sha256, blob.bytes)?,
+            Some(blob) => {
+                let bytes = self.objects.get(&blob.sha256, blob.bytes)?;
+                self.verified_objects.insert((blob.sha256, blob.bytes));
+                bytes
+            }
             None => Vec::new(),
         };
 
         // 2. Install & fsync any new request CAS object BEFORE WAL append.
-        if !raw_body.is_empty() {
+        if let Some(blob) = req_blob {
             self.objects.put(raw_body)?;
+            self.verified_objects.insert((blob.sha256, blob.bytes));
         }
         let n = match self.core.mode() {
             BoardMode::LocalCooperative => 0,
@@ -2021,7 +2196,7 @@ pub fn check_board_watch_predicate(
     }
     let wal = UnlockedWal::open(&board_dir.join("board.wal"))?;
     let objects_dir = board_dir.join("objects");
-    prelock_head_start(fold, &wal, Some(BoardMode::LocalCooperative), || {
+    prelock_head_start(fold, &wal, OpenGate::Mode(BoardMode::LocalCooperative), || {
         FileObjectStore::open_readonly(&objects_dir)
     });
     let mut store = wal.lock()?;
@@ -2879,7 +3054,7 @@ mod tests {
             prelock_head_start(
                 &mut fold,
                 &unlocked,
-                Some(BoardMode::LocalCooperative),
+                OpenGate::Mode(BoardMode::LocalCooperative),
                 || {
                     opened += 1;
                     Ok::<_, io::Error>(MemObjectStore::default())
@@ -3649,5 +3824,309 @@ mod tests {
         store.bytes = wal.store.bytes.clone();
         let state = check_board_watch_locked(&mut store, &wal.objects, &mut fold, None, "b", 0);
         assert!(matches!(state.unwrap(), WatchState::Closed { .. }), "closed_ready");
+    }
+
+    #[test]
+    fn open_kvm_with_fold_enforces_pre_gates_without_touching_objects_or_wal() {
+        let tmp = TempDir::new("kvm-gates");
+        let dir = tmp.0.join("board");
+        let group = [0xab; 32];
+        let bindings = BoardBindings {
+            group: Some(group),
+            runs: BTreeMap::from([("a".into(), "r0001".into()), ("b".into(), "r0002".into())]),
+        };
+        drop(
+            BoardWal::create_in_dir(
+                &dir,
+                TrustDomain::KvmComputer,
+                7,
+                live_two_peer_config(),
+                bindings,
+                &[],
+            )
+            .unwrap(),
+        );
+
+        // Append a torn trailing fragment AND remove `objects/` completely so any premature
+        // `objects/` open or torn-tail truncation/quarantine would be caught immediately.
+        let wal_path = dir.join("board.wal");
+        let mut raw = fs::read(&wal_path).unwrap();
+        raw.extend_from_slice(b"{\"torn\":1");
+        fs::write(&wal_path, &raw).unwrap();
+        fs::remove_dir_all(dir.join("objects")).unwrap();
+
+        let count_quarantine = |d: &Path| {
+            fs::read_dir(d)
+                .unwrap()
+                .filter(|e| {
+                    e.as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("quarantine-")
+                })
+                .count()
+        };
+
+        // 0. Direct `prelock_head_start` proof: closure opening objects/ is NEVER called on wrong
+        //    mode, wrong attempt, or wrong group.
+        for bad_gate in [
+            OpenGate::Kvm { mode: BoardMode::KvmReplay, attempt: 7, group },
+            OpenGate::Kvm { mode: BoardMode::KvmLive, attempt: 8, group },
+            OpenGate::Kvm { mode: BoardMode::KvmLive, attempt: 7, group: [0xcd; 32] },
+        ] {
+            let unlocked = UnlockedWal::open(&wal_path).unwrap();
+            let mut fold = BoardFold::default();
+            let mut opened = 0usize;
+            prelock_head_start(&mut fold, &unlocked, bad_gate, || {
+                opened += 1;
+                Ok::<_, io::Error>(MemObjectStore::default())
+            });
+            assert_eq!(opened, 0, "prelock_head_start opened objects/ for {bad_gate:?}");
+            assert!(fold.board.is_none());
+        }
+
+        // 1. Wrong mode (LocalCooperative rejected upfront; KvmReplay mismatches KvmLive).
+        for bad_mode in [BoardMode::LocalCooperative, BoardMode::KvmReplay] {
+            let mut fold = BoardFold::default();
+            let err = BoardWal::open_kvm_with_fold(&dir, bad_mode, 7, &group, &mut fold)
+                .err()
+                .expect("wrong mode must fail closed");
+            assert!(err.to_string().contains("trust_mismatch"), "{bad_mode:?}: {err}");
+            assert!(!dir.join("objects").exists());
+            assert_eq!(fs::read(&wal_path).unwrap(), raw);
+            assert_eq!(count_quarantine(&dir), 0);
+        }
+
+        // 2. Wrong attempt fails closed with attempt_mismatch without touching objects/ or WAL.
+        {
+            let mut fold = BoardFold::default();
+            let err = BoardWal::open_kvm_with_fold(&dir, BoardMode::KvmLive, 8, &group, &mut fold)
+                .err()
+                .expect("wrong attempt must fail closed");
+            assert!(err.to_string().contains("attempt_mismatch"), "{err}");
+            assert!(!dir.join("objects").exists());
+            assert_eq!(fs::read(&wal_path).unwrap(), raw);
+            assert_eq!(count_quarantine(&dir), 0);
+        }
+
+        // 3. Wrong group fails closed with group_mismatch without touching objects/ or WAL.
+        {
+            let wrong_group = [0xcd; 32];
+            let mut fold = BoardFold::default();
+            let err =
+                BoardWal::open_kvm_with_fold(&dir, BoardMode::KvmLive, 7, &wrong_group, &mut fold)
+                    .err()
+                    .expect("wrong group must fail closed");
+            assert!(err.to_string().contains("group_mismatch"), "{err}");
+            assert!(!dir.join("objects").exists());
+            assert_eq!(fs::read(&wal_path).unwrap(), raw);
+            assert_eq!(count_quarantine(&dir), 0);
+        }
+
+        // 4. LocalCooperative board rejected by open_kvm_with_fold BEFORE touching objects/ or WAL.
+        let local_dir = tmp.0.join("local-board");
+        drop(
+            BoardWal::create_in_dir(
+                &local_dir,
+                TrustDomain::LocalCooperative,
+                7,
+                local_cooperative_config(&["a".into(), "b".into()]).unwrap(),
+                BoardBindings {
+                    group: Some(group),
+                    runs: BTreeMap::new(),
+                },
+                &[],
+            )
+            .unwrap(),
+        );
+        let local_wal = local_dir.join("board.wal");
+        let mut local_raw = fs::read(&local_wal).unwrap();
+        local_raw.extend_from_slice(b"{\"torn\":2");
+        fs::write(&local_wal, &local_raw).unwrap();
+        fs::remove_dir_all(local_dir.join("objects")).unwrap();
+        {
+            let mut fold = BoardFold::default();
+            let err =
+                BoardWal::open_kvm_with_fold(&local_dir, BoardMode::KvmLive, 7, &group, &mut fold)
+                    .err()
+                    .expect("local board must fail trust gate");
+            assert!(err.to_string().contains("trust_mismatch"), "{err}");
+            assert!(!local_dir.join("objects").exists());
+            assert_eq!(fs::read(&local_wal).unwrap(), local_raw);
+            assert_eq!(count_quarantine(&local_dir), 0);
+        }
+
+        // 5. Missing bindings.group on a KvmLive board fails closed with group_mismatch.
+        let no_group_dir = tmp.0.join("no-group-board");
+        drop(
+            BoardWal::create_in_dir(
+                &no_group_dir,
+                TrustDomain::KvmComputer,
+                7,
+                live_two_peer_config(),
+                BoardBindings::default(),
+                &[],
+            )
+            .unwrap(),
+        );
+        fs::remove_dir_all(no_group_dir.join("objects")).unwrap();
+        {
+            let mut fold = BoardFold::default();
+            let err = BoardWal::open_kvm_with_fold(
+                &no_group_dir,
+                BoardMode::KvmLive,
+                7,
+                &group,
+                &mut fold,
+            )
+            .err()
+            .expect("missing group must fail closed");
+            assert!(err.to_string().contains("group_mismatch"), "{err}");
+            assert!(!no_group_dir.join("objects").exists());
+        }
+    }
+
+    #[test]
+    fn open_kvm_with_fold_warm_into_fold_matches_cold_open_and_rejects_cross_board() {
+        let tmp = TempDir::new("kvm-warm-fold");
+        let dir = tmp.0.join("board");
+        let group = [0x42; 32];
+        let bindings = BoardBindings {
+            group: Some(group),
+            runs: BTreeMap::from([("a".into(), "r0001".into()), ("b".into(), "r0002".into())]),
+        };
+        let mut wal = BoardWal::create_in_dir(
+            &dir,
+            TrustDomain::KvmComputer,
+            3,
+            live_two_peer_config(),
+            bindings,
+            &[],
+        )
+        .unwrap();
+        wal.grant_opening_batch().unwrap();
+        wal.issue("a", 1, "main").unwrap();
+        wal.issue("b", 1, "main").unwrap();
+
+        let post_hdr = BoardWireRequest::Post {
+            channel: "a".into(),
+            key: 1,
+            turn: 1,
+            bytes: 5,
+        }
+        .encode_header_line()
+        .unwrap();
+        assert!(wal.handle_wire_frame("a", &post_hdr, b"hello").unwrap().committed);
+        let mut warm = wal.into_fold();
+
+        // Warm open with zero external changes matches cold open exactly.
+        let mut reopened_warm =
+            BoardWal::open_kvm_with_fold(&dir, BoardMode::KvmLive, 3, &group, &mut warm).unwrap();
+        let read_hdr = BoardWireRequest::Read { after: 0 }
+            .encode_header_line()
+            .unwrap();
+        assert!(reopened_warm.handle_wire_frame("b", &read_hdr, b"").unwrap().committed);
+        reopened_warm
+            .finish(
+                "a",
+                1,
+                vec![AgentExitObs {
+                    agent: "main".into(),
+                    status: AgentExitStatus::Ok,
+                    evidence: None,
+                }],
+            )
+            .unwrap();
+        let mut warm_after_write = reopened_warm.into_fold();
+
+        // Another process appends externally; warm fold catches up seamlessly.
+        {
+            let mut ext = BoardWal::open_kvm_with_fold(
+                &dir,
+                BoardMode::KvmLive,
+                3,
+                &group,
+                &mut BoardFold::default(),
+            )
+            .unwrap();
+            ext.finish(
+                "b",
+                1,
+                vec![AgentExitObs {
+                    agent: "main".into(),
+                    status: AgentExitStatus::Ok,
+                    evidence: None,
+                }],
+            )
+            .unwrap();
+            ext.grant_member("b").unwrap();
+            ext.issue("b", 2, "main").unwrap();
+        }
+
+        let warm_wal = BoardWal::open_kvm_with_fold(
+            &dir,
+            BoardMode::KvmLive,
+            3,
+            &group,
+            &mut warm_after_write,
+        )
+        .unwrap();
+        let warm_fold = warm_wal.into_fold();
+        let cold_wal = BoardWal::open_kvm_with_fold(
+            &dir,
+            BoardMode::KvmLive,
+            3,
+            &group,
+            &mut BoardFold::default(),
+        )
+        .unwrap();
+        assert_fold_matches(&warm_fold, &cold_wal, "warm_into_fold_vs_cold");
+        drop(cold_wal);
+
+        // Passing a warm fold from board A into a DIFFERENT board B with wrong group/missing
+        // objects/ MUST fail closed on group_mismatch without touching board B's objects/.
+        let dir_b = tmp.0.join("board-b");
+        let group_b = [0x99; 32];
+        drop(
+            BoardWal::create_in_dir(
+                &dir_b,
+                TrustDomain::KvmComputer,
+                3,
+                live_two_peer_config(),
+                BoardBindings {
+                    group: Some(group_b),
+                    runs: BTreeMap::new(),
+                },
+                &[],
+            )
+            .unwrap(),
+        );
+        fs::remove_dir_all(dir_b.join("objects")).unwrap();
+        let mut carried = warm_fold;
+        let err = BoardWal::open_kvm_with_fold(&dir_b, BoardMode::KvmLive, 3, &group, &mut carried)
+            .err()
+            .expect("warm fold from another board must still enforce gate on target dir");
+        assert!(err.to_string().contains("group_mismatch"), "{err}");
+        assert!(!dir_b.join("objects").exists());
+
+        // A poisoned handle's `into_fold` drops state and returns an empty fold.
+        let mut poisoned_wal = BoardWal::create_with_stores(
+            MemWalStore {
+                fail_next_append: None,
+                ..MemWalStore::default()
+            },
+            MemObjectStore::default(),
+            TrustDomain::KvmComputer,
+            1,
+            live_two_peer_config(),
+            BoardBindings::default(),
+        )
+        .unwrap();
+        poisoned_wal.store_mut().fail_next_append = Some(io::ErrorKind::Other);
+        assert!(poisoned_wal.grant_opening_batch().is_err());
+        assert!(poisoned_wal.is_poisoned());
+        let empty = poisoned_wal.into_fold();
+        assert!(empty.board.is_none() && empty.next_seq == 0 && empty.good_offset == 0);
     }
 }

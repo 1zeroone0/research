@@ -2,11 +2,12 @@
 //! formatting, and VM/agent environment rendering.
 
 use crate::{
+    board::is_valid_board_name,
     constants::{
         AGENT_CLI_MEMORY_MB, INKLING_EFFORTS, MAX_AGENTS, MAX_EXCLUDES, MAX_EXCLUDE_LEN,
         MAX_REQUESTS_PER_AGENT, MAX_REQUEST_BYTES, SUPPORTED_CLIS, VM_DEVICE_OVERHEAD_MB,
     },
-    hash::encode_hex,
+    hash::{decode_hex_32, encode_hex},
     io::io_error,
     validate::{
         is_valid_agent_name, is_valid_checkpoint_name, is_valid_cli_token,
@@ -278,6 +279,36 @@ fn validate_agent(name: &str, agent: &Value) -> io::Result<()> {
     Ok(())
 }
 
+fn validate_board_binding(board: &Value) -> io::Result<()> {
+    let fields = board
+        .as_object()
+        .ok_or_else(|| io_error("board must be an object with group, member and mode"))?;
+    const KEYS: [&str; 3] = ["group", "member", "mode"];
+    if fields.len() != KEYS.len() || KEYS.iter().any(|k| !fields.contains_key(*k)) {
+        return Err(io_error(
+            "board must have exact fields group, member and mode",
+        ));
+    }
+    if !fields["group"]
+        .as_str()
+        .is_some_and(|g| decode_hex_32(g).is_some())
+    {
+        return Err(io_error("board.group must be a 64-character lowercase hex digest"));
+    }
+    if !fields["member"]
+        .as_str()
+        .is_some_and(is_valid_board_name)
+    {
+        return Err(io_error(
+            "board.member must match [a-z][a-z0-9_]{0,31}",
+        ));
+    }
+    if fields["mode"].as_str() != Some("live") {
+        return Err(io_error("board.mode must be 'live'"));
+    }
+    Ok(())
+}
+
 /// Validates a computer definition before any disk or unit is created.
 pub fn validate_definition(definition: &Value) -> io::Result<()> {
     let fields = definition
@@ -296,11 +327,18 @@ pub fn validate_definition(definition: &Value) -> io::Result<()> {
         "sample",
         "work",
     ];
+    const OPTIONAL: [&str; 1] = ["board"];
     if let Some(f) = KNOWN.iter().find(|f| !fields.contains_key(**f)) {
         return Err(io_error(format!("{f} is missing")));
     }
-    if let Some(f) = fields.keys().find(|f| !KNOWN.contains(&f.as_str())) {
+    if let Some(f) = fields
+        .keys()
+        .find(|f| !KNOWN.contains(&f.as_str()) && !OPTIONAL.contains(&f.as_str()))
+    {
         return Err(io_error(format!("a computer has no '{f}'")));
+    }
+    if let Some(board_val) = fields.get("board") {
+        validate_board_binding(board_val)?;
     }
     let within = |f: &str, low: u64, high: u64| match definition[f].as_u64() {
         Some(n) if (low..=high).contains(&n) => Ok(()),
@@ -477,7 +515,7 @@ pub fn format_agent_environment_summary(
             others.join(", ")
         )
     };
-    match definition["minutes"].as_u64() {
+    let mut summary = match definition["minutes"].as_u64() {
         Some(m) => format!(
             "It has {} processors, {} GB of memory, {} GB of disk and {m} minutes. {net_line} You are agent {agent}.{peers} Every agent's conversation, yours included, can be read in /conversations.",
             definition["processors"], definition["memory"], definition["disk"],
@@ -486,7 +524,17 @@ pub fn format_agent_environment_summary(
             "It has {} processors, {} GB of memory and {} GB of disk. {net_line} You are agent {agent}.{peers} Every agent's conversation, yours included, can be read in /conversations.",
             definition["processors"], definition["memory"], definition["disk"],
         ),
+    };
+    if let Some(member) = definition
+        .get("board")
+        .and_then(|b| b.get("member"))
+        .and_then(Value::as_str)
+    {
+        summary.push_str(&format!(
+            "\nYou are board member {member}. Use `/usr/local/bin/board` (`read [--after I]`, `get I > FILE`, `post CHANNEL FILE`, `help`) to exchange messages with peer computers.\nThe visible list is fixed during your turn; newer peer posts appear in your next turn if you have one."
+        ));
     }
+    summary
 }
 
 #[cfg(test)]
@@ -690,5 +738,59 @@ mod tests {
         assert!(about.contains("30 minutes"));
         assert!(about.contains("The internet is reachable."));
         assert!(about.contains("with b."));
+        assert!(!about.contains("/usr/local/bin/board"));
+    }
+
+    #[test]
+    fn validate_definition_and_summary_handle_optional_board_binding() {
+        let solo = valid_def();
+        validate_definition(&solo).unwrap();
+        let solo_id = computer_id(&solo);
+        let solo_about = format_agent_environment_summary(&solo, "a", &[]);
+        assert!(!solo_about.contains("/usr/local/bin/board"));
+        assert!(!solo_about.contains('\n'));
+
+        let group = "a".repeat(64);
+        let mut live = solo.clone();
+        live["board"] = json!({
+            "group": group,
+            "member": "neon_1",
+            "mode": "live"
+        });
+        validate_definition(&live).unwrap();
+        assert_ne!(computer_id(&live), solo_id);
+
+        let board_about = format_agent_environment_summary(&live, "a", &[]);
+        assert!(board_about.starts_with(&solo_about));
+        let added = board_about.strip_prefix(&solo_about).unwrap();
+        let lines: Vec<&str> = added.strip_prefix('\n').unwrap().lines().collect();
+        assert_eq!(lines.len(), 2, "board usage note should be exactly 2 lines");
+        assert!(lines[0].contains("neon_1"));
+        assert!(lines[0].contains("/usr/local/bin/board"));
+
+        for bad_board in [
+            json!(null),
+            json!("live"),
+            json!({}),
+            json!({"group": "a".repeat(64), "member": "neon"}),
+            json!({"group": "a".repeat(64), "member": "neon", "mode": "live", "extra": 1}),
+            json!({"group": "A".repeat(64), "member": "neon", "mode": "live"}),
+            json!({"group": "a".repeat(63), "member": "neon", "mode": "live"}),
+            json!({"group": "z".repeat(64), "member": "neon", "mode": "live"}),
+            json!({"group": "a".repeat(64), "member": "", "mode": "live"}),
+            json!({"group": "a".repeat(64), "member": "1bad", "mode": "live"}),
+            json!({"group": "a".repeat(64), "member": "bad-dash", "mode": "live"}),
+            json!({"group": "a".repeat(64), "member": "BadUpper", "mode": "live"}),
+            json!({"group": "a".repeat(64), "member": "a".repeat(33), "mode": "live"}),
+            json!({"group": "a".repeat(64), "member": "neon", "mode": "local"}),
+            json!({"group": "a".repeat(64), "member": "neon", "mode": "replay"}),
+        ] {
+            let mut bad = solo.clone();
+            bad["board"] = bad_board.clone();
+            assert!(
+                validate_definition(&bad).is_err(),
+                "expected invalid board binding to fail: {bad_board}"
+            );
+        }
     }
 }

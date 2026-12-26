@@ -3882,6 +3882,72 @@ fn launches_overlap_up_to_the_width_and_the_next_begins_when_one_ends() {
 }
 
 #[test]
+fn pipelined_16_launches_overlap_within_width_and_preserve_oracle_safety() {
+    let specs: Vec<NodeSpec> = (0..18)
+        .map(|_| NodeSpec {
+            parent: None,
+            demands: PoolCounts { vm_ram: 1536, claude: 1, codex: 0, agy: 0, inkling: 0 },
+            max_cost_micros: 1_000,
+        })
+        .collect();
+    let plan = PlanIndex::from_specs("b1ad000000000016", specs).unwrap();
+    let cfg = EngineConfig {
+        capacity: PoolCounts { vm_ram: 36 * 1024, claude: 24, codex: 1, agy: 1, inkling: 1 },
+        budget_cap: 100_000,
+        max_retries: 1,
+        disk_floor_bytes: 1_000,
+        disk_resume_bytes: 2_000,
+        backoff_base_ms: 500,
+        backoff_max_ms: 4_000,
+        mac_worker_id: "mac".into(),
+        launch_width: 16,
+        no_room_retry_ms: 1,
+        busy_retry_ms: 5_000,
+    };
+    let (wal, host) = (SimWalStore::new(200_000), SimHost::default());
+    let mut engine =
+        Engine::open(plan.clone(), wal, host, VecMetricsSink::default(), cfg.clone(), 0).unwrap();
+    let mut oracle = SimOracle::new(Scenario::EnospcFloor, 0xB1AD_0016, plan, cfg, true);
+    engine.host_mut().slow_launches = true;
+
+    assert_eq!(engine.tick(10).unwrap().admitted, 16);
+    oracle.check_safety(&engine, false);
+    assert_eq!(engine.launching().len(), 16);
+    assert_eq!(engine.host().most_in_flight, 16);
+    assert_eq!(engine.tick(20).unwrap().admitted, 0, "capped at launch_width 16");
+
+    // Wave 1 (8 nodes) finishes launch while wave 2 (8 nodes) is still launching; the last 2
+    // ready nodes immediately enter the pipeline without waiting for wave 2.
+    for node in 0..8 {
+        engine.host_mut().end_launch((node, node as u64 + 1));
+    }
+    assert_eq!(engine.tick(30).unwrap().admitted, 2);
+    oracle.check_safety(&engine, false);
+    assert_eq!(engine.launching().len(), 10);
+    assert_eq!(engine.host().most_in_flight, 16);
+
+    // Finish remaining launches and complete all 18 nodes cleanly.
+    for node in 8..18 {
+        engine.host_mut().end_launch((node, node as u64 + 1));
+    }
+    engine.tick(40).unwrap();
+    oracle.check_safety(&engine, false);
+    assert!(engine.launching().is_empty());
+    for node in 0..18 {
+        let attempt = node as u64 + 1;
+        assert!(engine
+            .host_mut()
+            .record_effect_complete(node, attempt, 500, format!("h{node}")));
+        assert!(engine
+            .on_completion(node, attempt, 0, 500, format!("h{node}"), 50 + node as u64)
+            .unwrap());
+        oracle.truth_budget_spent += 500;
+    }
+    oracle.check_safety(&engine, false);
+    oracle.check_liveness(&engine);
+}
+
+#[test]
 fn a_full_host_is_asked_by_one_node_at_a_time() {
     let (mut engine, mut oracle) = four_roots(4);
     engine.host_mut().slow_launches = true;
@@ -5676,5 +5742,2427 @@ mod board_sim {
         ));
         assert!(matches!(br.call_read(1, 1, 0), Some(ReadResult::Ok { .. })));
         assert!(matches!(br.call_get(1, 1, 1), Some(GetResult::Found { .. })));
+    }
+}
+
+// ============================================================================
+// Phase 2 KvmLive Board Lifecycle DST (PlanCore + NodeKind::Board + BoardWal)
+// ============================================================================
+
+mod board_lifecycle_sim {
+    use super::{lowest_failing_index, splitmix64, SimWalStore, SplitMix64Rng};
+    use crate::{
+        board::{test_helpers::MemObjectStore, verify_board_wal, BoardStatus, BoardWal},
+        engine::{
+            read_slice_at, verify_wal_bytes, BoardPlanSpec, CostModel, Engine, EngineConfig,
+            ExitManifestDigest, HostAdapter, HostSnapshot, Launch, Launched, LiveUnit, NodeKind,
+            PlanIndex, PlanWal, TerminalFailure, VecMetricsSink, WalStore,
+        },
+    };
+    use lab_primitives::{
+        board::{
+            AgentExitObs, AgentExitStatus, BoardBindings, BoardErrorCode, BoardWireRequest,
+            CallResultRecord, TrustDomain,
+        },
+        hash::{encode_hex, sha256, sha256_length_prefixed},
+        schema::{computer_id, vm_memory_budget_mb},
+    };
+    use rules::{
+        board::{has_bit, CloseReason},
+        NodeState, PoolCounts,
+    };
+    use serde_json::{json, Value};
+    use std::{
+        cell::RefCell,
+        collections::{BTreeMap, BTreeSet},
+        env, io,
+        rc::Rc,
+    };
+
+    const LAUNCH_CUT_OFF: &str = "launch_cut_off";
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum CrashWindow {
+        W1MidStartBatch,
+        W2aPostBindPreOpenAllActive,
+        W2bPostBindPreOpenPartialActive,
+        W3PostGrantPreIssue,
+        W4aPostIssueNoPrompt,
+        W4bPostIssuePromptNoExit,
+        W5PostExitPreFinish,
+        W6UnexpectedIdleVmDeath,
+        W7PostClosePrePublish,
+        CancelMidBoard,
+        TightRamWouldBlock,
+        LatePostWake,
+    }
+
+    #[derive(Clone, Default)]
+    struct BoardMemWalStore {
+        bytes: Vec<u8>,
+        synced: Vec<u8>,
+        poisoned: bool,
+    }
+
+    impl BoardMemWalStore {
+        fn inject_torn_tail(&mut self, tail: &[u8]) {
+            assert!(!tail.contains(&b'\n'));
+            self.bytes.extend_from_slice(tail);
+        }
+    }
+
+    impl WalStore for BoardMemWalStore {
+        fn read_all(&self) -> io::Result<Vec<u8>> {
+            Ok(self.bytes.clone())
+        }
+        fn byte_len(&self) -> io::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            read_slice_at(&self.bytes, offset, buf)
+        }
+        fn sync_only(&mut self) -> io::Result<()> {
+            if self.poisoned {
+                return Err(io::Error::other("board WAL poisoned"));
+            }
+            self.synced = self.bytes.clone();
+            Ok(())
+        }
+        fn truncate_and_sync(&mut self, len: u64) -> io::Result<()> {
+            if self.poisoned {
+                return Err(io::Error::other("board WAL poisoned"));
+            }
+            self.bytes.truncate(len as usize);
+            self.synced = self.bytes.clone();
+            Ok(())
+        }
+        fn append_and_sync(&mut self, bytes: &[u8]) -> io::Result<()> {
+            if self.poisoned {
+                return Err(io::Error::other("board WAL poisoned"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            self.synced = self.bytes.clone();
+            Ok(())
+        }
+        fn free_bytes(&self) -> io::Result<u64> {
+            Ok(u64::MAX)
+        }
+        fn is_poisoned(&self) -> bool {
+            self.poisoned
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct SimAgentDisk {
+        prompts_written: BTreeSet<u64>,
+        running_turn: Option<u64>,
+        exits: BTreeMap<u64, AgentExitStatus>,
+        /// Exact ground-truth count of `systemd-run` invocations for each turn (MUST NEVER > 1!).
+        ask_launches: BTreeMap<u64, u32>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct SimRun {
+        run_name: String,
+        cid: String,
+        ram_mb: u64,
+        board_group: Option<String>,
+        active: bool,
+        board_port_active: bool,
+        share_active: bool,
+        owner: Option<(String, usize, u64)>,
+        sealed_hash: Option<String>,
+        solo_done: bool,
+        solo_failed: bool,
+        agents: BTreeMap<String, SimAgentDisk>,
+    }
+
+    #[derive(Clone)]
+    struct SimBoardDisk {
+        opened: bool,
+        group: [u8; 32],
+        wal_store: BoardMemWalStore,
+        objects: MemObjectStore,
+    }
+
+    #[derive(Clone, Debug)]
+    struct LatePostObligation {
+        recipient: String,
+        pub_seq: u64,
+        sent_during_turn: u64,
+        observed_in_later_turn: bool,
+    }
+
+    #[derive(Clone)]
+    struct SimBoardMachine {
+        lab_slice_max_mb: u64,
+        next_run_num: u64,
+        next_post_key: u64,
+        runs: BTreeMap<String, SimRun>,
+        cid_to_run: BTreeMap<String, String>,
+        boards: BTreeMap<String, SimBoardDisk>,
+        peak_active_ram_mb: u64,
+        vm_boots_for_board: BTreeMap<String, u32>,
+        late_posts: BTreeMap<String, Vec<LatePostObligation>>,
+        windows_hit: BTreeSet<CrashWindow>,
+    }
+
+    impl SimBoardMachine {
+        fn new(lab_slice_max_mb: u64) -> Self {
+            Self {
+                lab_slice_max_mb,
+                next_run_num: 0,
+                next_post_key: 1,
+                runs: BTreeMap::new(),
+                cid_to_run: BTreeMap::new(),
+                boards: BTreeMap::new(),
+                peak_active_ram_mb: 0,
+                vm_boots_for_board: BTreeMap::new(),
+                late_posts: BTreeMap::new(),
+                windows_hit: BTreeSet::new(),
+            }
+        }
+
+        fn active_ram_mb(&self) -> u64 {
+            self.runs
+                .values()
+                .filter(|r| r.active)
+                .map(|r| r.ram_mb)
+                .sum()
+        }
+
+        fn ensure_run(
+            &mut self,
+            cid: &str,
+            def: &Value,
+            board_group: Option<&str>,
+        ) -> String {
+            if let Some(existing) = self.cid_to_run.get(cid) {
+                return existing.clone();
+            }
+            self.next_run_num += 1;
+            let run_name = format!("r{:04}", self.next_run_num);
+            let ram_mb = vm_memory_budget_mb(def);
+            let mut agents = BTreeMap::new();
+            if let Some(obj) = def["agents"].as_object() {
+                for name in obj.keys() {
+                    agents.insert(name.clone(), SimAgentDisk::default());
+                }
+            }
+            self.runs.insert(
+                run_name.clone(),
+                SimRun {
+                    run_name: run_name.clone(),
+                    cid: cid.to_owned(),
+                    ram_mb,
+                    board_group: board_group.map(str::to_owned),
+                    active: false,
+                    board_port_active: false,
+                    share_active: false,
+                    owner: None,
+                    sealed_hash: None,
+                    solo_done: false,
+                    solo_failed: false,
+                    agents,
+                },
+            );
+            self.cid_to_run.insert(cid.to_owned(), run_name.clone());
+            run_name
+        }
+
+        fn stop_run(&mut self, run_name: &str) {
+            if let Some(r) = self.runs.get_mut(run_name) {
+                r.active = false;
+                r.board_port_active = false;
+                r.share_active = false;
+                for ag in r.agents.values_mut() {
+                    // Stopping a VM kills any running agent unit WITHOUT writing `.exit`!
+                    ag.running_turn = None;
+                }
+            }
+        }
+
+        fn seal_run(&mut self, run_name: &str) -> String {
+            let r = self.runs.get_mut(run_name).expect("missing run to seal");
+            assert!(!r.active, "cannot seal active run {run_name}");
+            assert!(!r.board_port_active, "board-port@ must be off before sealing {run_name}");
+            let h = r.sealed_hash.clone().unwrap_or_else(|| {
+                let mut payload = format!("{}:{}:", r.run_name, r.cid);
+                for (ag, st) in &r.agents {
+                    payload.push_str(&format!("{ag}:{:?};", st.exits));
+                }
+                let digest = encode_hex(&sha256(payload.as_bytes()));
+                r.sealed_hash = Some(digest.clone());
+                digest
+            });
+            h
+        }
+
+        fn combined_board_hash(&mut self, bs: &BoardPlanSpec, board_root: &[u8; 32]) -> String {
+            let mut seals = Vec::with_capacity(bs.members.len());
+            for cid in bs.members.values() {
+                let run_name = self.cid_to_run[cid].clone();
+                let seal = self.seal_run(&run_name);
+                seals.push(seal);
+            }
+            let mut parts: Vec<&[u8]> = Vec::with_capacity(1 + seals.len());
+            parts.push(board_root.as_slice());
+            for s in &seals {
+                parts.push(s.as_bytes());
+            }
+            encode_hex(&sha256_length_prefixed(&parts))
+        }
+
+        fn open_board_wal(
+            &mut self,
+            group16: &str,
+            expected_attempt: u64,
+            expected_group: &[u8; 32],
+        ) -> io::Result<BoardWal<BoardMemWalStore, MemObjectStore>> {
+            let disk = self
+                .boards
+                .get(group16)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "board not opened"))?;
+            let wal = BoardWal::open_with_stores(
+                disk.wal_store.clone(),
+                disk.objects.clone(),
+                None,
+            )?;
+            if wal.core().attempt() != expected_attempt || wal.bindings().group != Some(*expected_group)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "board attempt/group gate mismatch",
+                ));
+            }
+            // Persist any torn-tail truncation performed by `open_with_stores`.
+            let disk_mut = self.boards.get_mut(group16).unwrap();
+            disk_mut.wal_store = wal.store().clone();
+            disk_mut.objects = wal.objects().clone();
+            Ok(wal)
+        }
+
+        fn save_board_wal(
+            &mut self,
+            group16: &str,
+            wal: &BoardWal<BoardMemWalStore, MemObjectStore>,
+        ) {
+            let disk = self.boards.get_mut(group16).expect("missing board disk");
+            disk.wal_store = wal.store().clone();
+            disk.objects = wal.objects().clone();
+        }
+
+        fn assert_global_safety(&self, ctx: &str) {
+            let cur_ram = self.active_ram_mb();
+            assert!(
+                cur_ram <= self.lab_slice_max_mb,
+                "{ctx}: lab.slice RAM exceeded: active={cur_ram} > max={}",
+                self.lab_slice_max_mb
+            );
+            assert!(
+                self.peak_active_ram_mb <= self.lab_slice_max_mb,
+                "{ctx}: peak RAM exceeded lab.slice"
+            );
+            for (run_name, run) in &self.runs {
+                if run.board_group.is_none() {
+                    assert!(
+                        !run.board_port_active,
+                        "{ctx}: solo run {run_name} exposed board-port@ (vsock:4)!"
+                    );
+                }
+                if !run.active {
+                    assert!(
+                        !run.board_port_active,
+                        "{ctx}: stopped run {run_name} retained board-port@!"
+                    );
+                }
+                for (ag_name, ag) in &run.agents {
+                    for (&turn, &cnt) in &ag.ask_launches {
+                        assert!(
+                            cnt <= 1,
+                            "{ctx}: DUPLICATE ASK on {run_name}/{ag_name}/turn={turn} (count={cnt})"
+                        );
+                    }
+                }
+            }
+        }
+
+        fn assert_no_live_vms(&self, ctx: &str) {
+            for (run_name, run) in &self.runs {
+                assert!(
+                    !run.active && !run.board_port_active && !run.share_active,
+                    "{ctx}: leaked live VM or unit for {run_name}: active={} port={} share={}",
+                    run.active,
+                    run.board_port_active,
+                    run.share_active
+                );
+                for (ag_name, ag) in &run.agents {
+                    assert!(
+                        ag.running_turn.is_none(),
+                        "{ctx}: leaked running agent {run_name}/{ag_name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct PendingLaunch {
+        plan_id: String,
+        node: usize,
+        attempt: u64,
+        /// For board nodes: how many of the M members have started so far (0..=M).
+        started_members: usize,
+        /// If `Some(k)`, stall after starting `k` members to let a Window 1 crash strike!
+        stall_mid_batch_at: Option<usize>,
+    }
+
+    struct SimBoardHost {
+        plan: PlanIndex,
+        machine: Rc<RefCell<SimBoardMachine>>,
+        /// Active attempts known from `PlanWal::inspect_existing_locked` on startup: `node -> (attempt, epoch, was_bound)`.
+        known_attempts: BTreeMap<usize, (u64, u64, bool)>,
+        last_terminal_failures: BTreeMap<(usize, u64), TerminalFailure>,
+        pending: Vec<PendingLaunch>,
+        ended: Vec<Launched>,
+        /// Next board launch stalls mid-`start_runs_batch` at `k` VMs (for Window 1 crash injection).
+        inject_w1_stall_at: Option<usize>,
+    }
+
+    impl SimBoardHost {
+        fn new(
+            plan: PlanIndex,
+            machine: Rc<RefCell<SimBoardMachine>>,
+            known_attempts: BTreeMap<usize, (u64, u64, bool)>,
+        ) -> Self {
+            Self {
+                plan,
+                machine,
+                known_attempts,
+                last_terminal_failures: BTreeMap::new(),
+                pending: Vec::new(),
+                ended: Vec::new(),
+                inject_w1_stall_at: None,
+            }
+        }
+
+        /// Advances pending launches; stops early on a board launch if `stall_mid_batch_at` is set
+        /// (returning `true` if a launch is intentionally stalled mid-batch for Window 1 crash).
+        fn drive_launches(&mut self) -> bool {
+            let mut stalled_mid_batch = false;
+            let mut still_pending = Vec::new();
+            for mut p in std::mem::take(&mut self.pending) {
+                match &self.plan.node_kinds[p.node] {
+                    NodeKind::Computer => {
+                        let cid = self.plan.computer_ids[p.node].clone();
+                        let def = self.plan.definitions[p.node].clone();
+                        let mut m = self.machine.borrow_mut();
+                        let run_name = m.ensure_run(&cid, &def, None);
+                        let run = &m.runs[&run_name];
+                        if run.solo_done && !run.active && run.sealed_hash.is_some() {
+                            self.ended.push(Launched {
+                                node: p.node,
+                                attempt: p.attempt,
+                                run: Ok(run_name),
+                            });
+                            continue;
+                        }
+                        let ram_mb = run.ram_mb;
+                        if m.active_ram_mb() + ram_mb > m.lab_slice_max_mb {
+                            m.windows_hit.insert(CrashWindow::TightRamWouldBlock);
+                            self.ended.push(Launched {
+                                node: p.node,
+                                attempt: p.attempt,
+                                run: Err(io::Error::new(io::ErrorKind::WouldBlock, "no room")),
+                            });
+                            continue;
+                        }
+                        let r = m.runs.get_mut(&run_name).unwrap();
+                        r.active = true;
+                        r.share_active = true;
+                        r.owner = Some((p.plan_id.clone(), p.node, p.attempt));
+                        if let Some(ag) = r.agents.values_mut().next() {
+                            if !ag.prompts_written.contains(&1) {
+                                ag.prompts_written.insert(1);
+                                ag.running_turn = Some(1);
+                                *ag.ask_launches.entry(1).or_insert(0) += 1;
+                            }
+                        }
+                        let active_ram = m.active_ram_mb();
+                        m.peak_active_ram_mb = m.peak_active_ram_mb.max(active_ram);
+                        self.ended.push(Launched {
+                            node: p.node,
+                            attempt: p.attempt,
+                            run: Ok(run_name),
+                        });
+                    }
+                    NodeKind::Board(bs) => {
+                        let mut m = self.machine.borrow_mut();
+                        // Idempotent reuse check: already Closed(Normal) with matching group + sealed runs!
+                        let can_reuse = m.boards.get(&bs.group16).is_some_and(|bd| {
+                            bd.opened
+                                && bd.group == bs.group
+                                && verify_board_wal(&bd.wal_store.bytes, &bd.objects)
+                                    .is_ok_and(|s| {
+                                        s.ok
+                                            && s.status == BoardStatus::Closed
+                                            && s.close_reason == Some(CloseReason::Normal)
+                                    })
+                                && bs.members.values().all(|cid| {
+                                    m.cid_to_run
+                                        .get(cid)
+                                        .and_then(|rn| m.runs.get(rn))
+                                        .is_some_and(|r| !r.active && r.sealed_hash.is_some())
+                                })
+                        });
+                        if can_reuse {
+                            self.ended.push(Launched {
+                                node: p.node,
+                                attempt: p.attempt,
+                                run: Ok(bs.group16.clone()),
+                            });
+                            continue;
+                        }
+
+                        // Ensure all member runs exist.
+                        let member_runs: Vec<(String, String, u64)> = bs
+                            .members
+                            .iter()
+                            .map(|(m_name, cid)| {
+                                let def = &bs.member_definitions[m_name];
+                                let rn = m.ensure_run(cid, def, Some(&bs.group16));
+                                let ram = m.runs[&rn].ram_mb;
+                                (m_name.clone(), rn, ram)
+                            })
+                            .collect();
+
+                        // Atomic aggregate `lab.slice` RAM check on first member start!
+                        if p.started_members == 0 {
+                            let needed: u64 = member_runs
+                                .iter()
+                                .filter(|(_, rn, _)| !m.runs[rn].active)
+                                .map(|(_, _, ram)| *ram)
+                                .sum();
+                            if m.active_ram_mb() + needed > m.lab_slice_max_mb {
+                                m.windows_hit.insert(CrashWindow::TightRamWouldBlock);
+                                self.ended.push(Launched {
+                                    node: p.node,
+                                    attempt: p.attempt,
+                                    run: Err(io::Error::new(
+                                        io::ErrorKind::WouldBlock,
+                                        "no room for board batch",
+                                    )),
+                                });
+                                continue;
+                            }
+                        }
+
+                        let target_stop = p
+                            .stall_mid_batch_at
+                            .map(|k| k.min(member_runs.len().saturating_sub(1)).max(1))
+                            .unwrap_or(member_runs.len());
+
+                        while p.started_members < target_stop {
+                            let (_, rn, _) = &member_runs[p.started_members];
+                            let r = m.runs.get_mut(rn).unwrap();
+                            r.active = true;
+                            r.board_port_active = true;
+                            r.share_active = true;
+                            r.owner = Some((p.plan_id.clone(), p.node, p.attempt));
+                            p.started_members += 1;
+                            let active_ram = m.active_ram_mb();
+                            m.peak_active_ram_mb = m.peak_active_ram_mb.max(active_ram);
+                            *m.vm_boots_for_board.entry(bs.group16.clone()).or_insert(0) += 1;
+                        }
+
+                        if p.started_members < member_runs.len() {
+                            // Intentionally stalled mid-`start_runs_batch` for Window 1 crash!
+                            stalled_mid_batch = true;
+                            still_pending.push(p);
+                        } else {
+                            self.ended.push(Launched {
+                                node: p.node,
+                                attempt: p.attempt,
+                                run: Ok(bs.group16.clone()),
+                            });
+                        }
+                    }
+                }
+            }
+            self.pending = still_pending;
+            stalled_mid_batch
+        }
+    }
+
+    impl HostAdapter for SimBoardHost {
+        fn probe_state(&mut self, plan_id: &str) -> io::Result<HostSnapshot> {
+            let mut snap = HostSnapshot::default();
+            self.last_terminal_failures.clear();
+            let mut m = self.machine.borrow_mut();
+
+            for node in 0..self.plan.node_kinds.len() {
+                let Some(&(attempt, worker_epoch, was_bound)) = self.known_attempts.get(&node)
+                else {
+                    continue;
+                };
+                match &self.plan.node_kinds[node] {
+                    NodeKind::Computer => {
+                        let cid = &self.plan.computer_ids[node];
+                        let Some(run_name) = m.cid_to_run.get(cid).cloned() else {
+                            continue;
+                        };
+                        let run = &m.runs[&run_name];
+                        if run.active {
+                            if run.owner.as_ref().is_some_and(|o| o.0 == plan_id) {
+                                snap.live_units.push(LiveUnit {
+                                    node,
+                                    attempt,
+                                    worker_epoch,
+                                    run_name,
+                                });
+                            } else {
+                                snap.taken.insert((node, attempt));
+                            }
+                            continue;
+                        }
+                        if run.solo_done {
+                            let hash = m.seal_run(&run_name);
+                            snap.completed_artifacts.insert(
+                                (node, attempt),
+                                ExitManifestDigest {
+                                    cost_micros: 100,
+                                    artifact_hash: hash,
+                                },
+                            );
+                        } else if run.solo_failed {
+                            self.last_terminal_failures.insert(
+                                (node, attempt),
+                                TerminalFailure {
+                                    reason: "solo_failed".into(),
+                                    cost_micros: 100,
+                                },
+                            );
+                        }
+                    }
+                    NodeKind::Board(bs) => {
+                        let group16 = &bs.group16;
+                        // Check if board.wal has already been opened for this group.
+                        if let Some(bd) = m.boards.get(group16).cloned() {
+                            if bd.opened && bd.group == bs.group {
+                                // Check whether closed (Normal / Failure / Cancelled) vs LiveOpen / TornTail.
+                                if let Ok(sum) = verify_board_wal(&bd.wal_store.bytes, &bd.objects) {
+                                    if sum.status == BoardStatus::Closed {
+                                        let all_off = bs.members.values().all(|cid| {
+                                            m.cid_to_run
+                                                .get(cid)
+                                                .and_then(|rn| m.runs.get(rn))
+                                                .is_none_or(|r| !r.active)
+                                        });
+                                        if sum.close_reason == Some(CloseReason::Normal) && all_off {
+                                            // Window 7 / idempotent reuse: publish verified root without rebooting!
+                                            let root = sum.root.expect("closed board must have root");
+                                            let hash = m.combined_board_hash(bs, &root);
+                                            snap.completed_artifacts.insert(
+                                                (node, attempt),
+                                                ExitManifestDigest {
+                                                    cost_micros: 500,
+                                                    artifact_hash: hash,
+                                                },
+                                            );
+                                            continue;
+                                        }
+                                        if matches!(
+                                            sum.close_reason,
+                                            Some(CloseReason::Failure | CloseReason::Cancelled)
+                                        ) && sum.attempt == attempt
+                                            && all_off
+                                        {
+                                            let reason = match sum.close_reason {
+                                                Some(CloseReason::Cancelled) => "board_cancelled",
+                                                _ => "board_failed",
+                                            };
+                                            self.last_terminal_failures.insert(
+                                                (node, attempt),
+                                                TerminalFailure {
+                                                    reason: reason.into(),
+                                                    cost_micros: 500,
+                                                },
+                                            );
+                                            continue;
+                                        }
+                                    }
+                                    if sum.attempt == attempt
+                                        && matches!(
+                                            sum.status,
+                                            BoardStatus::LiveOpen | BoardStatus::TornTail
+                                        )
+                                    {
+                                        snap.live_units.push(LiveUnit {
+                                            node,
+                                            attempt,
+                                            worker_epoch,
+                                            run_name: group16.clone(),
+                                        });
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Pre-Open state (`!board.opened`): inspect how many member VMs are active for this attempt.
+                        let active_owned = bs
+                            .members
+                            .values()
+                            .filter(|cid| {
+                                m.cid_to_run
+                                    .get(*cid)
+                                    .and_then(|rn| m.runs.get(rn))
+                                    .is_some_and(|r| {
+                                        r.active
+                                            && r.owner.as_ref().is_some_and(|o| {
+                                                o.0 == plan_id && o.1 == node && o.2 == attempt
+                                            })
+                                    })
+                            })
+                            .count();
+                        if active_owned == bs.members.len() || was_bound {
+                            // Either all M VMs are live (Window 2a live adopt) OR BindRun already
+                            // committed pre-Open with partial/0 VMs (Window 2b: let `poll_board`
+                            // stop leftovers and emit `LAUNCH_CUT_OFF` with 0 retries burned!).
+                            snap.live_units.push(LiveUnit {
+                                node,
+                                attempt,
+                                worker_epoch,
+                                run_name: group16.clone(),
+                            });
+                        }
+                        // Else: `!was_bound && active_owned < M` (Window 1 mid-start_runs_batch crash!):
+                        // Omit `LiveUnit` so `Engine::reconcile_on_startup` stops partial VMs via
+                        // `stop_attempt` and reaps cleanly with `LAUNCH_CUT_OFF` (0 retries burned!).
+                    }
+                }
+            }
+            Ok(snap)
+        }
+
+        fn probe_terminal_failures(
+            &mut self,
+            _plan_id: &str,
+        ) -> io::Result<BTreeMap<(usize, u64), TerminalFailure>> {
+            Ok(self.last_terminal_failures.clone())
+        }
+
+        fn begin_launch(&mut self, launch: Launch<'_>) {
+            self.known_attempts
+                .insert(launch.node, (launch.attempt, launch.worker_epoch, false));
+            let stall = if matches!(self.plan.node_kinds[launch.node], NodeKind::Board(_)) {
+                self.inject_w1_stall_at.take()
+            } else {
+                None
+            };
+            self.pending.push(PendingLaunch {
+                plan_id: launch.plan_id.to_owned(),
+                node: launch.node,
+                attempt: launch.attempt,
+                started_members: 0,
+                stall_mid_batch_at: stall,
+            });
+            // Drive immediately unless intentionally stalled mid-batch.
+            let _ = self.drive_launches();
+        }
+
+        fn take_launched(&mut self) -> Vec<Launched> {
+            std::mem::take(&mut self.ended)
+        }
+
+        fn stop_attempt(&mut self, plan_id: &str, node: usize, _attempt: u64) -> io::Result<()> {
+            let mut m = self.machine.borrow_mut();
+            let to_stop: Vec<String> = m
+                .runs
+                .iter()
+                .filter(|(_, r)| {
+                    r.owner
+                        .as_ref()
+                        .is_some_and(|o| o.0 == plan_id && o.1 == node)
+                })
+                .map(|(rn, _)| rn.clone())
+                .collect();
+            for rn in to_stop {
+                m.stop_run(&rn);
+            }
+            Ok(())
+        }
+    }
+
+    type BoardEngine = Engine<SimWalStore, SimBoardHost, VecMetricsSink>;
+
+    #[derive(Clone, Debug, Default)]
+    struct FaultSchedule {
+        /// Faults still armed for this simulation run (disarmed once fired so liveness holds!).
+        crash_w1_mid_batch: bool,
+        crash_w2a_post_bind_pre_open_all: bool,
+        crash_w2b_post_bind_pre_open_partial: bool,
+        crash_w3_post_grant_pre_issue: bool,
+        crash_w4a_post_issue_no_prompt: bool,
+        crash_w4b_post_issue_prompt_no_exit: bool,
+        crash_w5_post_exit_pre_finish: bool,
+        inject_w6_idle_vm_death: bool,
+        crash_w7_post_close_pre_publish: bool,
+        inject_cancel_mid_board: bool,
+        inject_torn_wal_on_crash: bool,
+        expect_permanent_failure: bool,
+    }
+
+    struct SimCoordinator {
+        plan: PlanIndex,
+        cfg: EngineConfig,
+        machine: Rc<RefCell<SimBoardMachine>>,
+        engine: BoardEngine,
+        now_ms: u64,
+        crashes: u32,
+        faults: FaultSchedule,
+        rng: SplitMix64Rng,
+        cancelled: bool,
+    }
+
+    impl SimCoordinator {
+        fn new(
+            plan: PlanIndex,
+            cfg: EngineConfig,
+            machine: Rc<RefCell<SimBoardMachine>>,
+            faults: FaultSchedule,
+            rng: SplitMix64Rng,
+        ) -> Self {
+            let store = SimWalStore::new(10 << 30);
+            let host = SimBoardHost::new(plan.clone(), Rc::clone(&machine), BTreeMap::new());
+            let engine = Engine::open(
+                plan.clone(),
+                store,
+                host,
+                VecMetricsSink::default(),
+                cfg.clone(),
+                0,
+            )
+            .unwrap();
+            Self {
+                plan,
+                cfg,
+                machine,
+                engine,
+                now_ms: 100,
+                crashes: 0,
+                faults,
+                rng,
+                cancelled: false,
+            }
+        }
+
+        fn verify_wal_equivalence(&self, ctx: &str) {
+            // 1. PlanWal offline replay equivalence with live Engine::core().
+            let raw_plan_wal = &self.engine.wal().store().bytes;
+            let ps = verify_wal_bytes(raw_plan_wal, &self.plan)
+                .unwrap_or_else(|e| panic!("{ctx}: verify_wal_bytes failed: {e}"));
+            assert_eq!(ps.events, self.engine.wal().seq(), "{ctx}: PlanWal seq drift");
+            assert_eq!(
+                ps.next_attempt,
+                self.engine.core().next_attempt(),
+                "{ctx}: PlanCore next_attempt drift"
+            );
+            assert_eq!(
+                ps.budget_spent,
+                self.engine.core().budget_spent(),
+                "{ctx}: PlanCore budget_spent drift"
+            );
+            let (mut pub_n, mut act_n, mut fail_n, mut pend_n) = (0, 0, 0, 0);
+            for i in 0..self.engine.core().len() {
+                match self.engine.core().state(i) {
+                    NodeState::Published { .. } => pub_n += 1,
+                    NodeState::Active { .. } => act_n += 1,
+                    NodeState::Failed { .. } => fail_n += 1,
+                    NodeState::Pending => pend_n += 1,
+                }
+            }
+            assert_eq!(
+                (ps.published, ps.active, ps.failed, ps.pending),
+                (pub_n, act_n, fail_n, pend_n),
+                "{ctx}: PlanWal replay node-state count drift"
+            );
+
+            // 2. Every opened board's `board.wal` offline replay equivalence + global VM safety.
+            let m = self.machine.borrow();
+            m.assert_global_safety(ctx);
+            for (g16, bd) in &m.boards {
+                if bd.opened {
+                    let sum = verify_board_wal(&bd.wal_store.bytes, &bd.objects)
+                        .unwrap_or_else(|e| panic!("{ctx}: verify_board_wal({g16}) failed: {e}"));
+                    assert!(
+                        sum.ok || sum.status == BoardStatus::TornTail,
+                        "{ctx}: board {g16} verify failed: {sum:?}"
+                    );
+                }
+            }
+        }
+
+        /// Simulates coordinator `SIGKILL` + optional torn WAL tail + full restart & recovery.
+        fn crash_and_restart(&mut self, reason: &str, corrupt_unclosed_board_tail: bool) {
+            self.crashes += 1;
+            let mut plan_wal_bytes = self.engine.wal().store().bytes.clone();
+            if self.faults.inject_torn_wal_on_crash {
+                plan_wal_bytes.extend_from_slice(b"{\"seq\":999999,\"ev\":{\"type\":\"ad");
+            }
+            if corrupt_unclosed_board_tail && self.faults.inject_torn_wal_on_crash {
+                let mut m = self.machine.borrow_mut();
+                for bd in m.boards.values_mut() {
+                    if bd.opened {
+                        let is_closed = verify_board_wal(&bd.wal_store.bytes, &bd.objects)
+                            .is_ok_and(|s| s.closed);
+                        if !is_closed {
+                            bd.wal_store.inject_torn_tail(br#"{"seq":999,"ev":{"op":"fin"#);
+                        }
+                    }
+                }
+            }
+
+            let store = SimWalStore::from_bytes(plan_wal_bytes, 10 << 30);
+            let mut known = BTreeMap::new();
+            if let Some(existing) = PlanWal::inspect_existing_locked(&store, &self.plan).unwrap() {
+                for (node, meta) in existing.active_meta {
+                    known.insert(node, (meta.attempt, meta.worker_epoch, meta.run_name.is_some()));
+                }
+            }
+            let host = SimBoardHost::new(self.plan.clone(), Rc::clone(&self.machine), known);
+            self.now_ms += 250;
+            self.engine = Engine::open(
+                self.plan.clone(),
+                store,
+                host,
+                VecMetricsSink::default(),
+                self.cfg.clone(),
+                self.now_ms,
+            )
+            .unwrap_or_else(|e| panic!("restart after {reason} failed: {e}"));
+            self.verify_wal_equivalence(&format!("post-restart({reason})"));
+        }
+
+        /// Simulates `lab cancel <plan_id>`: stops coordinator + all VMs, settles active board turns
+        /// (`Unknown`/`NotIssued`), and commits `Close(Cancelled)`.
+        fn cancel_plan(&mut self) {
+            self.cancelled = true;
+            let plan_id = self.plan.plan_id.clone();
+            let active_nodes: Vec<(usize, u64)> = (0..self.plan.node_kinds.len())
+                .filter_map(|n| match self.engine.core().state(n) {
+                    NodeState::Active { attempt } => Some((n, attempt)),
+                    _ => None,
+                })
+                .collect();
+
+            for (node, attempt) in active_nodes {
+                self.engine
+                    .host_mut()
+                    .stop_attempt(&plan_id, node, attempt)
+                    .unwrap();
+                if let NodeKind::Board(bs) = &self.plan.node_kinds[node] {
+                    let opened = self
+                        .machine
+                        .borrow()
+                        .boards
+                        .get(&bs.group16)
+                        .is_some_and(|b| b.opened);
+                    if opened {
+                        let mut wal = self
+                            .machine
+                            .borrow_mut()
+                            .open_board_wal(&bs.group16, attempt, &bs.group)
+                            .unwrap();
+                        if !wal.core().is_closed() {
+                            // Settle every active turn with Unknown/NotIssued before Close(Cancelled).
+                            let member_specs = wal.config().members.clone();
+                            for (m_idx, mcfg) in member_specs.iter().enumerate() {
+                                let st = wal.core().member_state(m_idx);
+                                if st.active_turn > 0 {
+                                    let t = st.active_turn;
+                                    let exits: Vec<AgentExitObs> = mcfg
+                                        .agents
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, a)| a.max_requests >= t)
+                                        .map(|(ai, a)| {
+                                            let status = if has_bit(st.issued_mask, ai) {
+                                                AgentExitStatus::Unknown
+                                            } else {
+                                                AgentExitStatus::NotIssued
+                                            };
+                                            AgentExitObs {
+                                                agent: a.name.clone(),
+                                                status,
+                                                evidence: None,
+                                            }
+                                        })
+                                        .collect();
+                                    wal.finish(&mcfg.name, t, exits).unwrap();
+                                }
+                            }
+                            let (_, root, _) = wal.close(CloseReason::Cancelled).unwrap();
+                            self.machine.borrow_mut().save_board_wal(&bs.group16, &wal);
+                            let sum = verify_board_wal(
+                                &wal.store().bytes,
+                                wal.objects(),
+                            )
+                            .unwrap();
+                            assert!(sum.ok && sum.closed);
+                            assert_eq!(sum.close_reason, Some(CloseReason::Cancelled));
+                            assert_eq!(sum.root, Some(root));
+                        }
+                    }
+                }
+            }
+            self.machine.borrow_mut().windows_hit.insert(CrashWindow::CancelMidBoard);
+            self.machine.borrow().assert_no_live_vms("post-cancel");
+        }
+
+        /// Executes one simulated guest step for active board members: reads, posts (including
+        /// late posts while a peer is active!), stale-turn probes, and agent exit completion.
+        fn simulate_guest_activity(&mut self, node: usize, attempt: u64, bs: &BoardPlanSpec) {
+            let opened = self
+                .machine
+                .borrow()
+                .boards
+                .get(&bs.group16)
+                .is_some_and(|b| b.opened);
+            if !opened {
+                return;
+            }
+            let mut wal = self
+                .machine
+                .borrow_mut()
+                .open_board_wal(&bs.group16, attempt, &bs.group)
+                .unwrap();
+            if wal.core().is_closed() {
+                return;
+            }
+
+            // Pick active members whose VM is on and has a running agent turn.
+            let member_names: Vec<String> = bs.members.keys().cloned().collect();
+            for (m_idx, m_name) in member_names.iter().enumerate() {
+                let st = wal.core().member_state(m_idx);
+                if st.active_turn == 0 || st.retired {
+                    continue;
+                }
+                let t = st.active_turn;
+                let cid = &bs.members[m_name];
+                let run_name = self.machine.borrow().cid_to_run[cid].clone();
+                let (vm_active, port_active, running_agents): (bool, bool, Vec<String>) = {
+                    let m = self.machine.borrow();
+                    let r = &m.runs[&run_name];
+                    let ra = r
+                        .agents
+                        .iter()
+                        .filter(|(_, ag)| ag.running_turn == Some(t))
+                        .map(|(an, _)| an.clone())
+                        .collect();
+                    (r.active, r.board_port_active, ra)
+                };
+                if !vm_active || !port_active || running_agents.is_empty() {
+                    continue;
+                }
+
+                // 1. Always do a `read` on turn > 1 (or randomly on turn 1) and verify any late post
+                //    obligations sent during an earlier turn are now visible!
+                if !wal.core().is_read_reserved_for_posts(m_idx)
+                    && (t > 1 || self.rng.chance(1, 2))
+                {
+                    let rh = BoardWireRequest::Read { after: 0 }
+                        .encode_header_line()
+                        .unwrap();
+                    let disp = wal.handle_wire_frame(m_name, &rh, b"").unwrap();
+                    assert!(matches!(disp.result, CallResultRecord::Read { .. }));
+                    if let CallResultRecord::Read { count, .. } = disp.result {
+                        // Every visible entry in 1..=count is fetchable via `get`.
+                        if count > 0 && !wal.core().is_read_reserved_for_posts(m_idx) {
+                            let gh = BoardWireRequest::Get { i: count }
+                                .encode_header_line()
+                                .unwrap();
+                            let gd = wal.handle_wire_frame(m_name, &gh, b"").unwrap();
+                            assert_eq!(gd.result, CallResultRecord::Get { local_index: count });
+                        }
+                        // Mark late-post obligations whose pub_seq <= grant_wal_cut as observed!
+                        let grant_cut = wal.core().member_state(m_idx).grant_wal_cut;
+                        if let Some(obls) = self.machine.borrow_mut().late_posts.get_mut(&bs.group16)
+                        {
+                            for ob in obls.iter_mut() {
+                                if ob.recipient == *m_name
+                                    && t > ob.sent_during_turn
+                                    && ob.pub_seq <= grant_cut
+                                {
+                                    ob.observed_in_later_turn = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Occasional adversarial stale-turn probe (`B20`): must be refused `Unavailable`!
+                if t > 1 && self.rng.chance(1, 4) {
+                    let stale_hdr = BoardWireRequest::Post {
+                        channel: m_name.clone(),
+                        key: 900_000 + t,
+                        turn: t - 1,
+                        bytes: 5,
+                    }
+                    .encode_header_line()
+                    .unwrap();
+                    let sdisp = wal.handle_wire_frame(m_name, &stale_hdr, b"stale").unwrap();
+                    assert_eq!(
+                        sdisp.result,
+                        CallResultRecord::Refused {
+                            error: BoardErrorCode::Unavailable
+                        },
+                        "B20: stale turn post must be refused"
+                    );
+                }
+
+                // 3. Decide whether to post on a writable channel (prefer posting on turn 1 so peers
+                //    wake and late-post F := G is exercised, and converge cleanly on later turns!).
+                let writable: Vec<String> = wal
+                    .config()
+                    .channels
+                    .iter()
+                    .filter(|c| c.from == *m_name)
+                    .map(|c| c.name.clone())
+                    .collect();
+                let should_post = !writable.is_empty()
+                    && st.fresh_posts < wal.config().limits.max_posts_per_member
+                    && ((t == 1 && st.fresh_posts == 0)
+                        || (t == 2 && st.fresh_posts < 2 && self.rng.chance(1, 3)));
+                if should_post {
+                    let ch = &writable[0];
+                    let key = {
+                        let mut m = self.machine.borrow_mut();
+                        let k = m.next_post_key;
+                        m.next_post_key += 1;
+                        k
+                    };
+                    let body = format!("msg-{}-{m_name}-t{t}-k{key}", bs.group16).into_bytes();
+                    let ph = BoardWireRequest::Post {
+                        channel: ch.clone(),
+                        key,
+                        turn: t,
+                        bytes: body.len() as u64,
+                    }
+                    .encode_header_line()
+                    .unwrap();
+                    let pdisp = wal.handle_wire_frame(m_name, &ph, &body).unwrap();
+                    if let CallResultRecord::Fresh { .. } = pdisp.result {
+                        // Check if any wake-eligible recipient currently has an active turn (`F := G` test!).
+                        let wake_targets: Vec<String> = wal
+                            .config()
+                            .channels
+                            .iter()
+                            .find(|c| c.name == *ch)
+                            .map(|c| c.wake.clone())
+                            .unwrap_or_default();
+                        for wt in wake_targets {
+                            if let Some(&w_idx) = wal.spec().member_to_idx.get(&wt) {
+                                let wst = wal.core().member_state(w_idx);
+                                if wst.active_turn > 0 && !wst.retired {
+                                    let mut m = self.machine.borrow_mut();
+                                    m.windows_hit.insert(CrashWindow::LatePostWake);
+                                    m.late_posts
+                                        .entry(bs.group16.clone())
+                                        .or_default()
+                                        .push(LatePostObligation {
+                                            recipient: wt,
+                                            pub_seq: pdisp.seq,
+                                            sent_during_turn: wst.active_turn,
+                                            observed_in_later_turn: false,
+                                        });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. Finish running agents on this member (staggering exits so late posts happen
+                //    while another peer is still active!).
+                for ag_name in running_agents {
+                    if self.rng.chance(2, 3) {
+                        let mut m = self.machine.borrow_mut();
+                        let ag = m
+                            .runs
+                            .get_mut(&run_name)
+                            .unwrap()
+                            .agents
+                            .get_mut(&ag_name)
+                            .unwrap();
+                        ag.running_turn = None;
+                        ag.exits.insert(t, AgentExitStatus::Ok);
+                    }
+                }
+            }
+
+            self.machine.borrow_mut().save_board_wal(&bs.group16, &wal);
+
+            // Optional Window 6: unexpected idle-VM death (`!active` for an unretired idle member)!
+            if self.faults.inject_w6_idle_vm_death {
+                let mut idle_victim = None;
+                for (m_idx, m_name) in member_names.iter().enumerate() {
+                    let st = wal.core().member_state(m_idx);
+                    if st.active_turn == 0 && !st.retired && wal.core().opened_batch() {
+                        let cid = &bs.members[m_name];
+                        let rn = self.machine.borrow().cid_to_run[cid].clone();
+                        if self.machine.borrow().runs[&rn].active {
+                            idle_victim = Some(rn);
+                            break;
+                        }
+                    }
+                }
+                if let Some(victim_rn) = idle_victim {
+                    self.faults.inject_w6_idle_vm_death = false;
+                    let mut m = self.machine.borrow_mut();
+                    m.stop_run(&victim_rn);
+                    m.windows_hit.insert(CrashWindow::W6UnexpectedIdleVmDeath);
+                }
+            }
+            let _ = node;
+        }
+
+        /// Polls all active solo and board nodes once (mirroring `PlanRun::poll_active`).
+        fn poll_active(&mut self) -> bool {
+            let active: Vec<(usize, u64, u64, String)> = self
+                .engine
+                .active_meta()
+                .iter()
+                .filter_map(|(&node, meta)| {
+                    Some((node, meta.attempt, meta.worker_epoch, meta.run_name.clone()?))
+                })
+                .collect();
+            let mut progressed = false;
+
+            for (node, attempt, epoch, run_name) in active {
+                match self.plan.node_kinds[node].clone() {
+                    NodeKind::Computer => {
+                        // Advance solo computer.
+                        let done_now = {
+                            let mut m = self.machine.borrow_mut();
+                            let r = m.runs.get_mut(&run_name).unwrap();
+                            if r.active && self.rng.chance(2, 3) {
+                                if let Some(ag) = r.agents.values_mut().next() {
+                                    ag.running_turn = None;
+                                    ag.exits.insert(1, AgentExitStatus::Ok);
+                                }
+                                r.solo_done = true;
+                                true
+                            } else {
+                                r.solo_done
+                            }
+                        };
+                        if done_now {
+                            let hash = {
+                                let mut m = self.machine.borrow_mut();
+                                m.stop_run(&run_name);
+                                m.seal_run(&run_name)
+                            };
+                            self.now_ms += 10;
+                            self.engine
+                                .on_completion(node, attempt, epoch, 100, hash, self.now_ms)
+                                .unwrap();
+                            progressed = true;
+                        }
+                    }
+                    NodeKind::Board(bs) => {
+                        if self.poll_board_node(node, attempt, epoch, &bs) {
+                            progressed = true;
+                            // If a crash occurred inside `poll_board_node`, re-read active list next tick.
+                            break;
+                        }
+                    }
+                }
+            }
+            progressed
+        }
+
+        /// Drives one step of a composite `KvmLive` board node with all 7 crash windows!
+        fn poll_board_node(
+            &mut self,
+            node: usize,
+            attempt: u64,
+            epoch: u64,
+            bs: &BoardPlanSpec,
+        ) -> bool {
+            let group16 = &bs.group16;
+
+            // 1. Check idempotent already-Closed(Normal) board reuse (e.g. fresh plan reusing sealed board).
+            let already_closed_normal = {
+                let m = self.machine.borrow();
+                m.boards.get(group16).and_then(|bd| {
+                    if !bd.opened || bd.group != bs.group {
+                        return None;
+                    }
+                    let sum = verify_board_wal(&bd.wal_store.bytes, &bd.objects).ok()?;
+                    if sum.status == BoardStatus::Closed
+                        && sum.close_reason == Some(CloseReason::Normal)
+                    {
+                        sum.root
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(root) = already_closed_normal {
+                let hash = {
+                    let mut m = self.machine.borrow_mut();
+                    for cid in bs.members.values() {
+                        if let Some(rn) = m.cid_to_run.get(cid).cloned() {
+                            m.stop_run(&rn);
+                        }
+                    }
+                    m.combined_board_hash(bs, &root)
+                };
+                self.now_ms += 10;
+                self.engine
+                    .on_completion(node, attempt, epoch, 500, hash, self.now_ms)
+                    .unwrap();
+                return true;
+            }
+
+            // 2. Pre-`Open` phase: verify all M member VMs are active (Window 2a / 2b!).
+            let is_opened = self
+                .machine
+                .borrow()
+                .boards
+                .get(group16)
+                .is_some_and(|b| b.opened);
+            if !is_opened {
+                // Inject Window 2a (crash post-BindRun / pre-Open, ALL M VMs active)
+                if self.faults.crash_w2a_post_bind_pre_open_all {
+                    self.faults.crash_w2a_post_bind_pre_open_all = false;
+                    self.machine
+                        .borrow_mut()
+                        .windows_hit
+                        .insert(CrashWindow::W2aPostBindPreOpenAllActive);
+                    let boots_before = self
+                        .machine
+                        .borrow()
+                        .vm_boots_for_board
+                        .get(group16)
+                        .copied()
+                        .unwrap_or(0);
+                    self.crash_and_restart("W2a_post_bind_pre_open_all", false);
+                    assert_eq!(
+                        self.engine.core().state(node),
+                        NodeState::Active { attempt },
+                        "W2a must live-adopt all M active VMs"
+                    );
+                    assert_eq!(
+                        self.machine
+                            .borrow()
+                            .vm_boots_for_board
+                            .get(group16)
+                            .copied()
+                            .unwrap_or(0),
+                        boots_before,
+                        "W2a live-adopt must NOT reboot VMs"
+                    );
+                    return true;
+                }
+                // Inject Window 2b (crash post-BindRun / pre-Open, PARTIAL VMs active -> LAUNCH_CUT_OFF, 0 retry!)
+                if self.faults.crash_w2b_post_bind_pre_open_partial {
+                    self.faults.crash_w2b_post_bind_pre_open_partial = false;
+                    let first_cid = bs.members.values().next().unwrap();
+                    let first_rn = self.machine.borrow().cid_to_run[first_cid].clone();
+                    {
+                        let mut m = self.machine.borrow_mut();
+                        m.stop_run(&first_rn);
+                        m.windows_hit
+                            .insert(CrashWindow::W2bPostBindPreOpenPartialActive);
+                    }
+                    let retries_before = self.engine.retry_counts()[node];
+                    self.crash_and_restart("W2b_post_bind_pre_open_partial", false);
+                    assert_eq!(
+                        self.engine.retry_counts()[node], retries_before,
+                        "W2b must burn 0 retries"
+                    );
+                    return true;
+                }
+
+                let plan_id = self.plan.plan_id.clone();
+                let active_count = {
+                    let m = self.machine.borrow();
+                    bs.members
+                        .values()
+                        .filter(|cid| {
+                            m.cid_to_run
+                                .get(*cid)
+                                .and_then(|rn| m.runs.get(rn))
+                                .is_some_and(|r| {
+                                    r.active
+                                        && r.owner.as_ref().is_some_and(|o| {
+                                            o.0 == plan_id && o.1 == node && o.2 == attempt
+                                        })
+                                })
+                        })
+                        .count()
+                };
+                if active_count < bs.members.len() {
+                    // Partial/0 VMs before `Open`: stop survivors and reap via `LAUNCH_CUT_OFF` (0 retries!).
+                    let retries_before = self.engine.retry_counts()[node];
+                    {
+                        let mut m = self.machine.borrow_mut();
+                        for cid in bs.members.values() {
+                            if let Some(rn) = m.cid_to_run.get(cid).cloned() {
+                                m.stop_run(&rn);
+                            }
+                        }
+                    }
+                    self.now_ms += 10;
+                    self.engine
+                        .on_attempt_failed(node, attempt, epoch, 0, true, LAUNCH_CUT_OFF, self.now_ms)
+                        .unwrap();
+                    assert_eq!(
+                        self.engine.retry_counts()[node], retries_before,
+                        "LAUNCH_CUT_OFF must burn 0 retries"
+                    );
+                    return true;
+                }
+
+                // All M VMs live -> commit `Open`!
+                let mut runs_map = BTreeMap::new();
+                {
+                    let m = self.machine.borrow();
+                    for (m_name, cid) in &bs.members {
+                        runs_map.insert(m_name.clone(), m.cid_to_run[cid].clone());
+                    }
+                }
+                let wal = BoardWal::create_with_stores(
+                    BoardMemWalStore::default(),
+                    MemObjectStore::default(),
+                    TrustDomain::KvmComputer,
+                    attempt,
+                    bs.open_config.clone(),
+                    BoardBindings {
+                        group: Some(bs.group),
+                        runs: runs_map,
+                    },
+                )
+                .unwrap();
+                self.machine.borrow_mut().boards.insert(
+                    group16.clone(),
+                    SimBoardDisk {
+                        opened: true,
+                        group: bs.group,
+                        wal_store: wal.store().clone(),
+                        objects: wal.objects().clone(),
+                    },
+                );
+                return true;
+            }
+
+            // 3. `LiveOpen` phase: open WAL and inspect liveness + active turns.
+            let mut wal = self
+                .machine
+                .borrow_mut()
+                .open_board_wal(group16, attempt, &bs.group)
+                .unwrap();
+            assert!(!wal.core().is_closed(), "already-closed handled above or via failure");
+
+            // Check unexpected idle-VM death for ANY unretired member (`!active`).
+            let idle_vm_dead = {
+                let m = self.machine.borrow();
+                bs.members.iter().enumerate().any(|(m_idx, (_, cid))| {
+                    let st = wal.core().member_state(m_idx);
+                    !st.retired
+                        && m.cid_to_run
+                            .get(cid)
+                            .and_then(|rn| m.runs.get(rn))
+                            .is_none_or(|r| !r.active)
+                })
+            };
+            let draining = wal.core().had_failure() || idle_vm_dead;
+
+            // 3a. Opening batch grant.
+            if !wal.core().opened_batch() && !draining {
+                wal.grant_opening_batch().unwrap();
+                self.machine.borrow_mut().save_board_wal(group16, &wal);
+                if self.faults.crash_w3_post_grant_pre_issue {
+                    self.faults.crash_w3_post_grant_pre_issue = false;
+                    self.machine
+                        .borrow_mut()
+                        .windows_hit
+                        .insert(CrashWindow::W3PostGrantPreIssue);
+                    self.crash_and_restart("W3_post_grant_pre_issue", true);
+                }
+                return true;
+            }
+
+            // 3b. Issue & launch agents for any active turn (`active_turn > 0`).
+            let member_cfgs = wal.config().members.clone();
+            for (m_idx, mcfg) in member_cfgs.iter().enumerate() {
+                let st = wal.core().member_state(m_idx);
+                if st.active_turn == 0 {
+                    continue;
+                }
+                let t = st.active_turn;
+                let cid = &bs.members[&mcfg.name];
+                let rn = self.machine.borrow().cid_to_run[cid].clone();
+                let vm_active = self.machine.borrow().runs[&rn].active;
+
+                for (a_idx, acfg) in mcfg.agents.iter().enumerate() {
+                    if acfg.max_requests < t {
+                        continue;
+                    }
+                    let is_issued = has_bit(st.issued_mask, a_idx);
+                    if !is_issued {
+                        if !vm_active || draining {
+                            continue; // Will settle as NotIssued once running peers finish.
+                        }
+                        // Commit `Issue` to BoardWal BEFORE writing prompt / launching `systemd-run`!
+                        wal.issue(&mcfg.name, t, &acfg.name).unwrap();
+                        self.machine.borrow_mut().save_board_wal(group16, &wal);
+
+                        // Window 4a: crash post-`Issue` / pre-prompt (prompt file ABSENT)!
+                        if self.faults.crash_w4a_post_issue_no_prompt {
+                            self.faults.crash_w4a_post_issue_no_prompt = false;
+                            self.machine
+                                .borrow_mut()
+                                .windows_hit
+                                .insert(CrashWindow::W4aPostIssueNoPrompt);
+                            self.crash_and_restart("W4a_post_issue_no_prompt", true);
+                            return true;
+                        }
+
+                        // Write `{t}-prompt.txt` (`O_CREAT|O_EXCL`) right before `systemd-run`.
+                        {
+                            let mut m = self.machine.borrow_mut();
+                            let ag = m
+                                .runs
+                                .get_mut(&rn)
+                                .unwrap()
+                                .agents
+                                .get_mut(&acfg.name)
+                                .unwrap();
+                            assert!(
+                                ag.prompts_written.insert(t),
+                                "prompt {rn}/{}/t{t} created twice",
+                                acfg.name
+                            );
+                        }
+
+                        // Window 4b: crash post-prompt / pre-`systemd-run` (prompt PRESENT, no `.exit`)!
+                        if self.faults.crash_w4b_post_issue_prompt_no_exit {
+                            self.faults.crash_w4b_post_issue_prompt_no_exit = false;
+                            self.machine
+                                .borrow_mut()
+                                .windows_hit
+                                .insert(CrashWindow::W4bPostIssuePromptNoExit);
+                            self.crash_and_restart("W4b_post_issue_prompt_no_exit", true);
+                            return true;
+                        }
+
+                        // Invoke `systemd-run`!
+                        {
+                            let mut m = self.machine.borrow_mut();
+                            let ag = m
+                                .runs
+                                .get_mut(&rn)
+                                .unwrap()
+                                .agents
+                                .get_mut(&acfg.name)
+                                .unwrap();
+                            ag.running_turn = Some(t);
+                            *ag.ask_launches.entry(t).or_insert(0) += 1;
+                        }
+                        return true;
+                    } else {
+                        // Already `Issue`d: recover Window 4a if prompt file absent and VM still active!
+                        let (has_prompt, is_running, has_exit) = {
+                            let m = self.machine.borrow();
+                            let ag = &m.runs[&rn].agents[&acfg.name];
+                            (
+                                ag.prompts_written.contains(&t),
+                                ag.running_turn == Some(t),
+                                ag.exits.contains_key(&t),
+                            )
+                        };
+                        if !has_prompt && !is_running && !has_exit && vm_active && !draining {
+                            let mut m = self.machine.borrow_mut();
+                            let ag = m
+                                .runs
+                                .get_mut(&rn)
+                                .unwrap()
+                                .agents
+                                .get_mut(&acfg.name)
+                                .unwrap();
+                            assert!(ag.prompts_written.insert(t));
+                            ag.running_turn = Some(t);
+                            *ag.ask_launches.entry(t).or_insert(0) += 1;
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            // Optional `lab cancel` mid-board while agents are running!
+            if self.faults.inject_cancel_mid_board
+                && (0..member_cfgs.len()).any(|i| wal.core().member_state(i).active_turn > 0)
+            {
+                self.faults.inject_cancel_mid_board = false;
+                self.cancel_plan();
+                return true;
+            }
+
+            // 3c. Settle any active turn whose expected agents are all non-running & observable.
+            for (m_idx, mcfg) in member_cfgs.iter().enumerate() {
+                let st = wal.core().member_state(m_idx);
+                if st.active_turn == 0 {
+                    continue;
+                }
+                let t = st.active_turn;
+                let cid = &bs.members[&mcfg.name];
+                let rn = self.machine.borrow().cid_to_run[cid].clone();
+                let (vm_active, any_running, exits_obs) = {
+                    let m = self.machine.borrow();
+                    let r = &m.runs[&rn];
+                    let mut any_run = false;
+                    let mut obs = Vec::new();
+                    let mut ready_to_finish = true;
+                    for (a_idx, acfg) in mcfg.agents.iter().enumerate() {
+                        if acfg.max_requests < t {
+                            continue;
+                        }
+                        let ag = &r.agents[&acfg.name];
+                        if ag.running_turn == Some(t) {
+                            any_run = true;
+                            ready_to_finish = false;
+                            break;
+                        }
+                        let is_issued = has_bit(st.issued_mask, a_idx);
+                        let status = if let Some(&ex) = ag.exits.get(&t) {
+                            ex
+                        } else if !is_issued {
+                            if r.active && !draining {
+                                ready_to_finish = false;
+                                break;
+                            }
+                            AgentExitStatus::NotIssued
+                        } else if ag.prompts_written.contains(&t) {
+                            // Window 4b or VM death while running: prompt exists without `.exit` -> Unknown!
+                            AgentExitStatus::Unknown
+                        } else if !r.active || draining {
+                            AgentExitStatus::Unknown
+                        } else {
+                            ready_to_finish = false;
+                            break;
+                        };
+                        obs.push(AgentExitObs {
+                            agent: acfg.name.clone(),
+                            status,
+                            evidence: Some(format!("{}-{t}.exit", acfg.name)),
+                        });
+                    }
+                    (r.active, any_run || !ready_to_finish, obs)
+                };
+                if !any_running {
+                    // Window 5: crash post-exit / pre-`Finish` (only when at least one agent wrote `.exit`)!
+                    if self.faults.crash_w5_post_exit_pre_finish
+                        && exits_obs.iter().any(|e| e.status == AgentExitStatus::Ok)
+                    {
+                        self.faults.crash_w5_post_exit_pre_finish = false;
+                        self.machine
+                            .borrow_mut()
+                            .windows_hit
+                            .insert(CrashWindow::W5PostExitPreFinish);
+                        self.crash_and_restart("W5_post_exit_pre_finish", true);
+                        return true;
+                    }
+                    let prev_g = st.granted_p;
+                    let all_ok = exits_obs.iter().all(|e| e.status == AgentExitStatus::Ok);
+                    wal.finish(&mcfg.name, t, exits_obs).unwrap();
+                    let after_st = wal.core().member_state(m_idx);
+                    if all_ok {
+                        assert_eq!(
+                            after_st.finished_p, prev_g,
+                            "F := G invariant broken on Finish(Ok)!"
+                        );
+                    } else {
+                        assert!(after_st.retired, "failed/unknown Finish must retire member");
+                    }
+                    self.machine.borrow_mut().save_board_wal(group16, &wal);
+                    let _ = vm_active;
+                    return true;
+                }
+            }
+
+            // 3d. Grant next turns for wake-eligible ready members (ONLY if not draining!).
+            if !draining {
+                let ready = wal.ready_members();
+                if let Some(m_name) = ready.into_iter().next() {
+                    let (_, _) = wal.grant_member(&m_name).unwrap();
+                    self.machine.borrow_mut().save_board_wal(group16, &wal);
+                    if self.faults.crash_w3_post_grant_pre_issue {
+                        self.faults.crash_w3_post_grant_pre_issue = false;
+                        self.machine
+                            .borrow_mut()
+                            .windows_hit
+                            .insert(CrashWindow::W3PostGrantPreIssue);
+                        self.crash_and_restart("W3_post_member_grant_pre_issue", true);
+                    }
+                    return true;
+                }
+            }
+
+            // 3e. Unified teardown: zero active turns AND (draining OR ready_members empty).
+            let any_active_turn = (0..member_cfgs.len())
+                .any(|i| wal.core().member_state(i).active_turn > 0);
+            if !any_active_turn && (draining || wal.ready_members().is_empty()) {
+                // Stop ALL member VMs + board-port@ BEFORE Close!
+                {
+                    let mut m = self.machine.borrow_mut();
+                    for cid in bs.members.values() {
+                        if let Some(rn) = m.cid_to_run.get(cid).cloned() {
+                            m.stop_run(&rn);
+                        }
+                    }
+                }
+                let close_reason = if wal.core().had_failure() || idle_vm_dead {
+                    CloseReason::Failure
+                } else {
+                    CloseReason::Normal
+                };
+                if idle_vm_dead {
+                    assert_eq!(
+                        close_reason,
+                        CloseReason::Failure,
+                        "Window 6: unexpected idle-VM death MUST NEVER close Normal!"
+                    );
+                }
+                let (_, board_root, _) = wal.close(close_reason).unwrap();
+                self.machine.borrow_mut().save_board_wal(group16, &wal);
+
+                // Seal all member runs and offline-verify closed board WAL!
+                let combined_hash = self
+                    .machine
+                    .borrow_mut()
+                    .combined_board_hash(bs, &board_root);
+                let sum = verify_board_wal(&wal.store().bytes, wal.objects()).unwrap();
+                assert!(sum.ok && sum.closed);
+                assert_eq!(sum.close_reason, Some(close_reason));
+                assert_eq!(sum.root, Some(board_root));
+
+                // Window 7: crash post-`Close` / pre-`Publish` (or pre-`Fail`)!
+                if self.faults.crash_w7_post_close_pre_publish {
+                    self.faults.crash_w7_post_close_pre_publish = false;
+                    self.machine
+                        .borrow_mut()
+                        .windows_hit
+                        .insert(CrashWindow::W7PostClosePrePublish);
+                    let boots_before = self
+                        .machine
+                        .borrow()
+                        .vm_boots_for_board
+                        .get(group16)
+                        .copied()
+                        .unwrap_or(0);
+                    let wal_events_before = wal.next_seq();
+                    self.crash_and_restart("W7_post_close_pre_publish", false);
+                    assert_eq!(
+                        self.machine
+                            .borrow()
+                            .vm_boots_for_board
+                            .get(group16)
+                            .copied()
+                            .unwrap_or(0),
+                        boots_before,
+                        "W7 restart must NOT reboot VMs"
+                    );
+                    let bd_after = &self.machine.borrow().boards[group16];
+                    assert_eq!(
+                        verify_board_wal(&bd_after.wal_store.bytes, &bd_after.objects)
+                            .unwrap()
+                            .events,
+                        wal_events_before,
+                        "W7 restart must NOT append to closed board.wal"
+                    );
+                    return true;
+                }
+
+                self.now_ms += 10;
+                if close_reason == CloseReason::Normal {
+                    self.engine
+                        .on_completion(node, attempt, epoch, 500, combined_hash, self.now_ms)
+                        .unwrap();
+                } else {
+                    self.engine
+                        .on_attempt_failed(node, attempt, epoch, 500, false, "board_failed", self.now_ms)
+                        .unwrap();
+                }
+                return true;
+            }
+
+            false
+        }
+
+        /// Runs the simulation to termination (quiescence or cancellation) with bounded liveness!
+        fn run_to_completion(&mut self, max_steps: usize, ctx: &str) {
+            for step in 0..max_steps {
+                if self.cancelled || self.engine.is_quiescent() {
+                    break;
+                }
+                // Arm Window 1 mid-`start_runs_batch` stall before tick admits the board!
+                if self.faults.crash_w1_mid_batch && self.engine.launching().is_empty() {
+                    self.engine.host_mut().inject_w1_stall_at = Some(1);
+                }
+                self.now_ms += 50;
+                self.engine.tick(self.now_ms).unwrap();
+
+                // If Window 1 stalled mid-`start_runs_batch` (partial VMs started before BindRun), CRASH!
+                if !self.engine.launching().is_empty() && self.faults.crash_w1_mid_batch {
+                    self.faults.crash_w1_mid_batch = false;
+                    let board_node = self
+                        .plan
+                        .node_kinds
+                        .iter()
+                        .position(|k| matches!(k, NodeKind::Board(_)))
+                        .unwrap();
+                    let retries_before = self.engine.retry_counts()[board_node];
+                    self.machine
+                        .borrow_mut()
+                        .windows_hit
+                        .insert(CrashWindow::W1MidStartBatch);
+                    self.crash_and_restart("W1_mid_start_runs_batch", false);
+                    assert_eq!(
+                        self.engine.retry_counts()[board_node], retries_before,
+                        "{ctx}: W1 mid-start_runs_batch must burn 0 retries!"
+                    );
+                    assert!(
+                        self.engine.core().state(board_node) == NodeState::Pending,
+                        "{ctx}: W1 must reap partial board back to Pending"
+                    );
+                    continue;
+                }
+
+                // Drive simulated guest calls & exits on any active board.
+                let active_boards: Vec<(usize, u64, BoardPlanSpec)> = self
+                    .engine
+                    .active_meta()
+                    .iter()
+                    .filter_map(|(&node, meta)| match &self.plan.node_kinds[node] {
+                        NodeKind::Board(bs) if meta.run_name.is_some() => {
+                            Some((node, meta.attempt, bs.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for (b_node, b_att, bs) in active_boards {
+                    self.simulate_guest_activity(b_node, b_att, &bs);
+                }
+
+                let _ = self.poll_active();
+                if step % 4 == 0 {
+                    self.verify_wal_equivalence(&format!("{ctx} step={step}"));
+                }
+            }
+
+            // Final safety & liveness assertions!
+            self.verify_wal_equivalence(&format!("{ctx} final"));
+            self.machine.borrow().assert_no_live_vms(&format!("{ctx} final"));
+
+            if self.cancelled {
+                return;
+            }
+            assert!(
+                self.engine.is_quiescent() && self.engine.is_done(),
+                "{ctx}: liveness violation — plan failed to terminate within {max_steps} steps"
+            );
+
+            // Check every board's final invariants: no swallowed late posts on Normal boards,
+            // downstream child published iff board published (or cascaded Failed if board failed)!
+            let board_node = self
+                .plan
+                .node_kinds
+                .iter()
+                .position(|k| matches!(k, NodeKind::Board(_)))
+                .unwrap();
+            let bs = match &self.plan.node_kinds[board_node] {
+                NodeKind::Board(bs) => bs.clone(),
+                NodeKind::Computer => unreachable!(),
+            };
+            let b_state = self.engine.core().state(board_node);
+            let bd = &self.machine.borrow().boards[&bs.group16];
+            let bsum = verify_board_wal(&bd.wal_store.bytes, &bd.objects).unwrap();
+            assert!(bsum.ok && bsum.closed, "{ctx}: final board WAL not cleanly closed");
+
+            if self.faults.expect_permanent_failure {
+                assert!(
+                    matches!(b_state, NodeState::Failed { .. }),
+                    "{ctx}: expected permanent board failure, got {b_state:?}"
+                );
+                assert_eq!(
+                    bsum.close_reason,
+                    Some(CloseReason::Failure),
+                    "{ctx}: failed board must close with CloseReason::Failure (NEVER Normal!)"
+                );
+            } else {
+                assert!(
+                    matches!(b_state, NodeState::Published { .. }),
+                    "{ctx}: expected clean board publish, got {b_state:?}"
+                );
+                assert_eq!(bsum.close_reason, Some(CloseReason::Normal));
+                assert!(bsum.root.is_some());
+                // Verify ZERO swallowed late posts on clean Normal boards!
+                let wal = BoardWal::open_with_stores(
+                    bd.wal_store.clone(),
+                    bd.objects.clone(),
+                    None,
+                )
+                .unwrap();
+                if let Some(obls) = self.machine.borrow().late_posts.get(&bs.group16) {
+                    for ob in obls {
+                        let m_idx = wal.spec().member_to_idx[&ob.recipient];
+                        let ms = wal.core().member_spec(m_idx);
+                        let st = wal.core().member_state(m_idx);
+                        if ob.sent_during_turn < ms.max_requests {
+                            assert!(
+                                st.completed_turns > ob.sent_during_turn,
+                                "{ctx}: SWALLOWED LATE POST for {} sent during turn {} (completed_turns={})",
+                                ob.recipient,
+                                ob.sent_during_turn,
+                                st.completed_turns
+                            );
+                            assert!(
+                                ob.observed_in_later_turn,
+                                "{ctx}: late post seq {} was not visible in {}'s follow-up read!",
+                                ob.pub_seq,
+                                ob.recipient
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Downstream child inherits from board member -> Published iff board Published, Failed iff board Failed!
+            for i in 0..self.plan.specs.len() {
+                if self.plan.specs[i].parent == Some(board_node) {
+                    match b_state {
+                        NodeState::Published { .. } => assert!(
+                            matches!(self.engine.core().state(i), NodeState::Published { .. }),
+                            "{ctx}: downstream child {i} did not publish after clean board"
+                        ),
+                        NodeState::Failed { .. } => assert!(
+                            matches!(self.engine.core().state(i), NodeState::Failed { .. }),
+                            "{ctx}: downstream child {i} did not cascade Failed after board failure"
+                        ),
+                        other => panic!("{ctx}: unexpected terminal board state {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    fn make_computer(
+        sample: u64,
+        memory_gb: u64,
+        agents: Value,
+        inherits: Value,
+        board: Option<(&str, &str)>,
+    ) -> Value {
+        let mut c = json!({
+            "agents": agents,
+            "conversation": false,
+            "disk": 10,
+            "inherits": inherits,
+            "inkling": 0,
+            "memory": memory_gb,
+            "minutes": 30,
+            "network": "none",
+            "processors": 2,
+            "sample": sample,
+            "work": {},
+        });
+        if let Some((group_hex, member)) = board {
+            c["board"] = json!({
+                "group": group_hex,
+                "member": member,
+                "mode": "live",
+            });
+        }
+        c
+    }
+
+    fn build_board_plan(
+        seed: u64,
+        n_members: usize,
+        n_agents: usize,
+        max_turns: usize,
+        with_root: bool,
+        with_downstream: bool,
+        with_competing_solo: bool,
+    ) -> (PlanIndex, u64, u64) {
+        let mut computers = serde_json::Map::new();
+        let root_cid = if with_root {
+            let root = make_computer(
+                1,
+                1,
+                json!({"a0": {"cli": "shell", "model": "none", "effort": "none", "requests": ["echo root"]}}),
+                Value::Null,
+                None,
+            );
+            let cid = computer_id(&root);
+            computers.insert(cid.clone(), root);
+            Some(cid)
+        } else {
+            None
+        };
+
+        let group_digest = sha256(format!("dst-board-group-{seed}-{n_members}-{n_agents}-{max_turns}").as_bytes());
+        let group_hex = encode_hex(&group_digest);
+        let group16 = group_hex[..16].to_owned();
+
+        let member_names: Vec<String> = (0..n_members).map(|i| format!("m{i}")).collect();
+        let mut members_map = serde_json::Map::new();
+        let mut board_ram_mb = 0u64;
+        let mut first_member_cid = String::new();
+
+        for (i, m_name) in member_names.iter().enumerate() {
+            let mut ag_map = serde_json::Map::new();
+            for a in 0..n_agents {
+                let turns = if a == 0 { max_turns } else { (max_turns - 1).max(1) };
+                let reqs: Vec<String> = (1..=turns).map(|t| format!("turn {t}")).collect();
+                ag_map.insert(
+                    format!("a{a}"),
+                    json!({
+                        "cli": "shell",
+                        "model": "none",
+                        "effort": "none",
+                        "requests": reqs,
+                    }),
+                );
+            }
+            let inherits = if i == 0 {
+                root_cid
+                    .as_ref()
+                    .map_or(Value::Null, |rc| json!({"computer": rc, "folder": "."}))
+            } else {
+                Value::Null
+            };
+            let comp = make_computer(
+                1,
+                1,
+                Value::Object(ag_map),
+                inherits,
+                Some((&group_hex, m_name)),
+            );
+            board_ram_mb += vm_memory_budget_mb(&comp);
+            let cid = computer_id(&comp);
+            if i == 0 {
+                first_member_cid = cid.clone();
+            }
+            members_map.insert(m_name.clone(), json!(cid));
+            computers.insert(cid, comp);
+        }
+
+        let channels: Vec<Value> = member_names
+            .iter()
+            .map(|m| {
+                let others: Vec<&str> = member_names
+                    .iter()
+                    .filter(|o| *o != m)
+                    .map(String::as_str)
+                    .collect();
+                json!({
+                    "name": m,
+                    "from": m,
+                    "to": others,
+                    "wake": others,
+                    "allow": null,
+                })
+            })
+            .collect();
+
+        let mut solo_ram_mb = 0u64;
+        if with_downstream {
+            let down = make_computer(
+                2,
+                1,
+                json!({"a0": {"cli": "shell", "model": "none", "effort": "none", "requests": ["echo down"]}}),
+                json!({"computer": first_member_cid, "folder": "."}),
+                None,
+            );
+            let cid = computer_id(&down);
+            computers.insert(cid, down);
+        }
+        if with_competing_solo {
+            let solo = make_computer(
+                3,
+                2,
+                json!({"a0": {"cli": "shell", "model": "none", "effort": "none", "requests": ["echo solo"]}}),
+                Value::Null,
+                None,
+            );
+            solo_ram_mb = vm_memory_budget_mb(&solo);
+            let cid = computer_id(&solo);
+            computers.insert(cid, solo);
+        }
+
+        let plan_id = encode_hex(&sha256(format!("dst-plan-{seed}").as_bytes()))[..16].to_owned();
+        let plan_val = json!({
+            "name": format!("dst-board-{seed}"),
+            "id": plan_id,
+            "computers": computers,
+            "boards": {
+                group16: {
+                    "group": group_hex,
+                    "members": members_map,
+                    "channels": channels,
+                    "limits": {
+                        "max_posts_per_member": 16,
+                        "max_calls_per_member": 256,
+                        "max_body_bytes": 65536,
+                    }
+                }
+            }
+        });
+        let plan = PlanIndex::from_plan_value(&plan_val, &CostModel::default()).unwrap();
+        (plan, board_ram_mb, solo_ram_mb)
+    }
+
+    fn make_engine_cfg(engine_ram_mb: u64) -> EngineConfig {
+        EngineConfig {
+            capacity: PoolCounts {
+                vm_ram: engine_ram_mb,
+                claude: 8,
+                codex: 8,
+                agy: 8,
+                inkling: 8,
+            },
+            budget_cap: 500_000_000,
+            max_retries: 1,
+            disk_floor_bytes: 1 << 20,
+            disk_resume_bytes: 2 << 20,
+            backoff_base_ms: 50,
+            backoff_max_ms: 500,
+            mac_worker_id: "mac".into(),
+            launch_width: 8,
+            no_room_retry_ms: 50,
+            busy_retry_ms: 50,
+        }
+    }
+
+    /// Targeted deterministic test proving EVERY SINGLE ONE of the 7 crash/fault windows,
+    /// `lab cancel`, idempotent post-`Close` reuse, and tight `lab.slice` co-scheduling!
+    #[test]
+    fn board_lifecycle_dst_targeted_all_7_windows() {
+        let cases: &[(&str, FaultSchedule, bool)] = &[
+            (
+                "W1_mid_start_runs_batch",
+                FaultSchedule {
+                    crash_w1_mid_batch: true,
+                    inject_torn_wal_on_crash: true,
+                    ..FaultSchedule::default()
+                },
+                false,
+            ),
+            (
+                "W2a_post_bind_pre_open_all_active",
+                FaultSchedule {
+                    crash_w2a_post_bind_pre_open_all: true,
+                    inject_torn_wal_on_crash: true,
+                    ..FaultSchedule::default()
+                },
+                false,
+            ),
+            (
+                "W2b_post_bind_pre_open_partial_active",
+                FaultSchedule {
+                    crash_w2b_post_bind_pre_open_partial: true,
+                    inject_torn_wal_on_crash: true,
+                    ..FaultSchedule::default()
+                },
+                false,
+            ),
+            (
+                "W3_post_grant_pre_issue",
+                FaultSchedule {
+                    crash_w3_post_grant_pre_issue: true,
+                    inject_torn_wal_on_crash: true,
+                    ..FaultSchedule::default()
+                },
+                false,
+            ),
+            (
+                "W4a_post_issue_prompt_absent",
+                FaultSchedule {
+                    crash_w4a_post_issue_no_prompt: true,
+                    inject_torn_wal_on_crash: true,
+                    ..FaultSchedule::default()
+                },
+                false,
+            ),
+            (
+                "W4b_post_issue_prompt_present_no_exit",
+                FaultSchedule {
+                    crash_w4b_post_issue_prompt_no_exit: true,
+                    inject_torn_wal_on_crash: true,
+                    expect_permanent_failure: true,
+                    ..FaultSchedule::default()
+                },
+                false,
+            ),
+            (
+                "W5_post_exit_pre_finish",
+                FaultSchedule {
+                    crash_w5_post_exit_pre_finish: true,
+                    inject_torn_wal_on_crash: true,
+                    ..FaultSchedule::default()
+                },
+                false,
+            ),
+            (
+                "W6_unexpected_idle_vm_death",
+                FaultSchedule {
+                    inject_w6_idle_vm_death: true,
+                    expect_permanent_failure: true,
+                    ..FaultSchedule::default()
+                },
+                false,
+            ),
+            (
+                "W7_post_close_pre_publish_and_tight_ram",
+                FaultSchedule {
+                    crash_w7_post_close_pre_publish: true,
+                    inject_torn_wal_on_crash: true,
+                    ..FaultSchedule::default()
+                },
+                true,
+            ),
+            (
+                "cancel_mid_board",
+                FaultSchedule {
+                    inject_cancel_mid_board: true,
+                    ..FaultSchedule::default()
+                },
+                false,
+            ),
+        ];
+
+        let mut all_windows_hit = BTreeSet::new();
+        for (idx, (label, faults, tight_ram)) in cases.iter().enumerate() {
+            let seed = 0xB200_0001 + idx as u64;
+            let with_root = !*tight_ram && idx % 2 == 0;
+            let (plan, board_ram_mb, solo_ram_mb) =
+                build_board_plan(seed, 3, 2, 3, with_root, true, *tight_ram);
+            let slice_mb = if *tight_ram {
+                // Strictly enough for board OR competing solo, NEVER both simultaneously!
+                board_ram_mb.max(solo_ram_mb)
+            } else {
+                board_ram_mb + solo_ram_mb + 4096
+            };
+            // Engine capacity intentionally exceeds `slice_mb` in tight-RAM mode to force real host `WouldBlock`!
+            let engine_ram_mb = board_ram_mb + solo_ram_mb + 4096;
+            let machine = Rc::new(RefCell::new(SimBoardMachine::new(slice_mb)));
+            let mut coord = SimCoordinator::new(
+                plan.clone(),
+                make_engine_cfg(engine_ram_mb),
+                Rc::clone(&machine),
+                faults.clone(),
+                SplitMix64Rng::new(splitmix64(seed)),
+            );
+            coord.run_to_completion(400, label);
+            all_windows_hit.extend(machine.borrow().windows_hit.iter().copied());
+
+            // Window 4b: verify prompt-present-without-.exit slot was NEVER launched (`ask_launches == 0`)!
+            if *label == "W4b_post_issue_prompt_present_no_exit" {
+                let unlaunched_with_prompt = machine.borrow().runs.values().any(|r| {
+                    r.board_group.is_some()
+                        && r.agents.values().any(|ag| {
+                            ag.prompts_written
+                                .iter()
+                                .any(|t| ag.ask_launches.get(t).copied().unwrap_or(0) == 0)
+                        })
+                });
+                assert!(
+                    unlaunched_with_prompt,
+                    "W4b must settle prompt-present-no-exit as Unknown without invoking systemd-run"
+                );
+            }
+
+            // For Window 7, also verify brand-new plan idempotently reuses sealed Closed(Normal)
+            // board with ZERO VM boots!
+            if *label == "W7_post_close_pre_publish_and_tight_ram" {
+                let board_node = plan
+                    .node_kinds
+                    .iter()
+                    .position(|k| matches!(k, NodeKind::Board(_)))
+                    .unwrap();
+                let group16 = plan.computer_ids[board_node].clone();
+                let boots_before = machine.borrow().vm_boots_for_board[&group16];
+                let mut reuse_coord = SimCoordinator::new(
+                    plan,
+                    make_engine_cfg(engine_ram_mb),
+                    Rc::clone(&machine),
+                    FaultSchedule::default(),
+                    SplitMix64Rng::new(splitmix64(seed ^ 0x9999)),
+                );
+                reuse_coord.run_to_completion(100, "W7_idempotent_reuse");
+                assert_eq!(
+                    machine.borrow().vm_boots_for_board[&group16], boots_before,
+                    "idempotent board reuse must boot 0 VMs"
+                );
+            }
+        }
+
+        for expected in [
+            CrashWindow::W1MidStartBatch,
+            CrashWindow::W2aPostBindPreOpenAllActive,
+            CrashWindow::W2bPostBindPreOpenPartialActive,
+            CrashWindow::W3PostGrantPreIssue,
+            CrashWindow::W4aPostIssueNoPrompt,
+            CrashWindow::W4bPostIssuePromptNoExit,
+            CrashWindow::W5PostExitPreFinish,
+            CrashWindow::W6UnexpectedIdleVmDeath,
+            CrashWindow::W7PostClosePrePublish,
+            CrashWindow::CancelMidBoard,
+            CrashWindow::TightRamWouldBlock,
+        ] {
+            assert!(
+                all_windows_hit.contains(&expected),
+                "targeted suite failed to exercise {expected:?} (hit={all_windows_hit:?})"
+            );
+        }
+    }
+
+    fn run_one_lifecycle_seed(seed: u64) -> BTreeSet<CrashWindow> {
+        let mut rng = SplitMix64Rng::new(splitmix64(0xB2C0_FFEE ^ seed));
+        let n_members = rng.range(2, 4) as usize; // 2..=3 members
+        let n_agents = rng.range(1, 3) as usize; // 1..=2 agents per member
+        let max_turns = rng.range(2, 5) as usize; // 2..=4 turns
+        let with_root = rng.chance(1, 2);
+        let with_downstream = true;
+        let with_competing_solo = rng.chance(2, 3);
+
+        let (plan, board_ram_mb, solo_ram_mb) = build_board_plan(
+            seed,
+            n_members,
+            n_agents,
+            max_turns,
+            with_root,
+            with_downstream,
+            with_competing_solo,
+        );
+
+        let tight_ram = with_competing_solo && rng.chance(1, 2);
+        let slice_mb = if tight_ram {
+            board_ram_mb.max(solo_ram_mb)
+        } else {
+            board_ram_mb + solo_ram_mb + 4096
+        };
+        let engine_ram_mb = if tight_ram && rng.chance(1, 2) {
+            board_ram_mb + solo_ram_mb + 2048 // host `WouldBlock` contention!
+        } else {
+            slice_mb // `PlanCore` PoolCounts contention!
+        };
+
+        let mut faults = FaultSchedule {
+            inject_torn_wal_on_crash: rng.chance(2, 3),
+            ..FaultSchedule::default()
+        };
+        // Mix recoverable crashes across all seeds; inject permanent failures or cancel in a subset.
+        let mode = seed % 10;
+        match mode {
+            0 => {
+                faults.crash_w1_mid_batch = true;
+                faults.crash_w3_post_grant_pre_issue = rng.chance(1, 2);
+                faults.crash_w7_post_close_pre_publish = true;
+            }
+            1 => {
+                faults.crash_w2a_post_bind_pre_open_all = true;
+                faults.crash_w5_post_exit_pre_finish = true;
+            }
+            2 => {
+                faults.crash_w2b_post_bind_pre_open_partial = true;
+                faults.crash_w4a_post_issue_no_prompt = true;
+            }
+            3 => {
+                faults.crash_w3_post_grant_pre_issue = true;
+                faults.crash_w4a_post_issue_no_prompt = true;
+                faults.crash_w5_post_exit_pre_finish = true;
+                faults.crash_w7_post_close_pre_publish = true;
+            }
+            4 => {
+                faults.crash_w4b_post_issue_prompt_no_exit = true;
+                faults.expect_permanent_failure = true;
+            }
+            5 => {
+                faults.inject_w6_idle_vm_death = true;
+                faults.expect_permanent_failure = true;
+            }
+            6 => {
+                faults.inject_cancel_mid_board = true;
+            }
+            _ => {
+                // Random combination of recoverable crashes!
+                faults.crash_w1_mid_batch = rng.chance(1, 3);
+                faults.crash_w2a_post_bind_pre_open_all = rng.chance(1, 3);
+                faults.crash_w2b_post_bind_pre_open_partial =
+                    !faults.crash_w2a_post_bind_pre_open_all && rng.chance(1, 3);
+                faults.crash_w3_post_grant_pre_issue = rng.chance(1, 2);
+                faults.crash_w4a_post_issue_no_prompt = rng.chance(1, 2);
+                faults.crash_w5_post_exit_pre_finish = rng.chance(1, 2);
+                faults.crash_w7_post_close_pre_publish = rng.chance(1, 2);
+            }
+        }
+
+        let machine = Rc::new(RefCell::new(SimBoardMachine::new(slice_mb)));
+        let mut coord = SimCoordinator::new(
+            plan,
+            make_engine_cfg(engine_ram_mb),
+            Rc::clone(&machine),
+            faults,
+            rng,
+        );
+        coord.run_to_completion(500, &format!("lifecycle_seed={seed}"));
+        let hits = machine.borrow().windows_hit.clone();
+        hits
+    }
+
+    #[test]
+    fn board_lifecycle_dst_500_seeds() {
+        let count = env::var("LAB_SIM_SEEDS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(500);
+        assert!(count > 0, "LAB_SIM_SEEDS must be > 0");
+        let threads = std::thread::available_parallelism().map_or(4u64, |n| n.get().min(8) as u64);
+        let hits_mask = std::sync::atomic::AtomicU32::new(0);
+        let failed = lowest_failing_index(count, threads, |seed| {
+            let hits = run_one_lifecycle_seed(seed);
+            let mut bits = 0u32;
+            for w in hits {
+                bits |= 1u32 << (w as u32);
+            }
+            hits_mask.fetch_or(bits, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(failed, None, "board_lifecycle_dst_500_seeds failed at seed {:?}", failed);
+        if count >= 50 {
+            let mask = hits_mask.load(std::sync::atomic::Ordering::SeqCst);
+            for expected in [
+                CrashWindow::W1MidStartBatch,
+                CrashWindow::W2aPostBindPreOpenAllActive,
+                CrashWindow::W2bPostBindPreOpenPartialActive,
+                CrashWindow::W3PostGrantPreIssue,
+                CrashWindow::W4aPostIssueNoPrompt,
+                CrashWindow::W4bPostIssuePromptNoExit,
+                CrashWindow::W5PostExitPreFinish,
+                CrashWindow::W6UnexpectedIdleVmDeath,
+                CrashWindow::W7PostClosePrePublish,
+                CrashWindow::CancelMidBoard,
+                CrashWindow::TightRamWouldBlock,
+                CrashWindow::LatePostWake,
+            ] {
+                assert!(
+                    (mask & (1u32 << (expected as u32))) != 0,
+                    "500-seed sweep never exercised {expected:?}!"
+                );
+            }
+        }
     }
 }

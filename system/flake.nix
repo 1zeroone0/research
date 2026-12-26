@@ -32,6 +32,7 @@
         boundary-isolation = import ./tests/boundary.nix { inherit pkgs; name = "boundary-isolation"; };
         boundary-lifecycle = import ./tests/boundary.nix { inherit pkgs; name = "boundary-lifecycle"; };
         boundary-ebpf = import ./tests/boundary.nix { inherit pkgs; name = "boundary-ebpf"; memorySize = 6144; cores = 4; };
+        boundary-board = import ./tests/boundary.nix { inherit pkgs; name = "boundary-board"; };
         plans = import ./tests/boundary.nix { inherit pkgs; name = "plans"; };
         equivalence = import ./tests/equivalence.nix { inherit pkgs; };
       } // pkgs.lib.mapAttrs' (name: v: { name = "accepts ${name}"; value = import ./tests/equivalence.nix ({ inherit pkgs; } // v); }) e.accepts

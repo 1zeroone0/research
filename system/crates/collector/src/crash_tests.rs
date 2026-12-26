@@ -1443,3 +1443,60 @@ fn leftover_metal_cache_dirs_are_removed_at_startup() {
         );
     }
 }
+
+#[test]
+fn answer_listed_prioritizes_parked_worker_run_to_avoid_thrashing() {
+    let tmp = std::env::temp_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("lab-turn-crash-run-affinity-{}", std::process::id()));
+    let worker_body = TurnBench::default_worker_body(&tmp);
+    let bench = TurnBench::new("run-affinity", &worker_body);
+    let (collector, mut journal) = (bench.warm_collector(60, 30), bench.journal());
+
+    // Wave 1: r0001 turn 1, then r0002 turn 1 -> parks r0002's warm worker.
+    let (r1_t1, _) = bench.enqueue_turn("base", 1, "r1-t1");
+    let (r2_t1, _) = bench.enqueue_turn("base", 2, "r2-t1");
+    let mut epoch = 1u64;
+    let wave1 = format!("r0001 {r1_t1}\nr0002 {r2_t1}\n");
+    let (n1, err1) = collector.answer_listed(&mut journal, &wave1, &mut epoch).unwrap();
+    assert_eq!(n1, 2);
+    assert!(err1.is_none());
+
+    // Wave 2: job-list returns lexicographically [r0001, r0002], while r0002 is parked.
+    // Run-affinity must serve r0002 FIRST (warm hit, turn 2 on same PID) before evicting for r0001!
+    let (r1_t2, _) = bench.enqueue_turn("base", 3, "r1-t2");
+    let (r2_t2, _) = bench.enqueue_turn("base", 4, "r2-t2");
+    let wave2 = format!("r0001 {r1_t2}\nr0002 {r2_t2}\n");
+    let (n2, err2) = collector.answer_listed(&mut journal, &wave2, &mut epoch).unwrap();
+    assert_eq!(n2, 2);
+    assert!(err2.is_none());
+
+    let (h_r2_t2, _) = bench.sent_for(&r2_t2).unwrap();
+    let (h_r1_t2, _) = bench.sent_for(&r1_t2).unwrap();
+    assert_eq!(
+        h_r2_t2["worker"]["turn"], 2,
+        "r0002 turn 2 must reuse its parked warm worker before switching to r0001: {h_r2_t2}"
+    );
+    assert_eq!(
+        h_r1_t2["worker"]["turn"], 1,
+        "r0001 turn 2 spawns a fresh worker after r0002 finishes: {h_r1_t2}"
+    );
+
+    // Confirm answered order had r2_t2 BEFORE r1_t2 and only 3 worker spawns across 4 turns (not 4).
+    let answered: Vec<String> = fs::read_to_string(bench.dir.join("answered"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(answered, vec![r1_t1, r2_t1, r2_t2, r1_t2]);
+    let pids: Vec<String> = fs::read_to_string(bench.dir.join("pids"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(pids.len(), 4);
+    assert_eq!(pids[1], pids[2], "r0002 turn 1 and turn 2 must share the exact same worker PID");
+    assert_ne!(pids[0], pids[1], "distinct runs must never share a worker PID");
+    assert_ne!(pids[2], pids[3], "distinct runs must never share a worker PID");
+}

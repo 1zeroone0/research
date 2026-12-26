@@ -1,9 +1,10 @@
-//! `lab-guest`: guest PID 1 init, vsock daemon + CO-RE eBPF tracer, and `model` CLI.
+//! `lab-guest`: guest PID 1 init, vsock daemon + CO-RE eBPF tracer, `model` CLI, and `board` CLI.
 //!
 //! Subcommands:
 //! - `lab-guest guest-init TOOLS TRACE`: PID 1 guest bootstrapper (`make` / `run`).
 //! - `lab-guest guest TRACE`: in-guest vsock:1 daemon and vsock:3 eBPF tracer.
 //! - `lab-guest model [--again N] INPUT_DIR OUTPUT_DIR MODEL SCRIPT [ARGS...]`: Inkling job client.
+//! - `lab-guest board read|get|post|--help ...`: `rsc-board/1` vsock:4 client.
 
 mod guest;
 mod guest_init;
@@ -41,13 +42,21 @@ fn run_model(_args: &[String]) -> io::Result<i32> {
     Err(io_error("lab-guest model requires Linux"))
 }
 
+#[cfg(target_os = "linux")]
+fn run_board(args: &[String]) -> io::Result<i32> {
+    guest::run_guest_board_cli(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn run_board(_args: &[String]) -> io::Result<i32> {
+    Err(io_error("lab-guest board requires Linux"))
+}
+
 fn dispatch(argv0: &str, args: &[String]) -> io::Result<i32> {
-    let is_model_alias = Path::new(argv0)
-        .file_name()
-        .and_then(|n| n.to_str())
-        == Some("model");
-    if is_model_alias {
-        return run_model(args);
+    match Path::new(argv0).file_name().and_then(|n| n.to_str()) {
+        Some("model") => return run_model(args),
+        Some("board") => return run_board(args),
+        _ => {}
     }
 
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -61,8 +70,9 @@ fn dispatch(argv0: &str, args: &[String]) -> io::Result<i32> {
             Ok(0)
         }
         ["model", ..] => run_model(&args[1..]),
+        ["board", ..] => run_board(&args[1..]),
         _ => Err(io_error(
-            "usage: lab-guest guest-init TOOLS TRACE | guest TRACE | model [--again N] INPUT_DIR OUTPUT_DIR MODEL SCRIPT [ARGS...]",
+            "usage: lab-guest guest-init TOOLS TRACE | guest TRACE | model [--again N] INPUT_DIR OUTPUT_DIR MODEL SCRIPT [ARGS...] | board read|get|post|--help ...",
         )),
     }
 }
@@ -107,6 +117,14 @@ mod tests {
             .to_string()
             .contains("requires Linux"));
         assert!(dispatch("/usr/local/bin/model", &[])
+            .unwrap_err()
+            .to_string()
+            .contains("requires Linux"));
+        assert!(dispatch("lab-guest", &["board".into(), "--help".into()])
+            .unwrap_err()
+            .to_string()
+            .contains("requires Linux"));
+        assert!(dispatch("/usr/local/bin/board", &[])
             .unwrap_err()
             .to_string()
             .contains("requires Linux"));

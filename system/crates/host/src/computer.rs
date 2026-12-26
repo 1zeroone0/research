@@ -15,16 +15,20 @@
 //!   socket-inode verification (zero symlink TOCTOU) and reads `console` via `O_NOFOLLOW`.
 
 use crate::{
+    board_host::exec_board_op,
     daemons::connect_guest_vsock,
     evidence, lab,
     owner::PlanOwner,
     roots::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT, SYSTEMD_RUNTIME_UNITS},
 };
 use lab_primitives::{
+    board::is_valid_board_name,
     constants::MAX_DEFINITION_BYTES,
+    hash::decode_hex_32,
     io::{
         create_new_nofollow, exec_checked, fsync_dir, invalid_data_error, io_error,
         open_regular_nofollow, path_to_str, unix_timestamp_secs_f64, write_file_atomic,
+        PollBackoff,
     },
     schema::{
         agent_cli_memory_budget_mb, build_exclude_file, computer_id, disk_size_bytes,
@@ -32,7 +36,7 @@ use lab_primitives::{
         run_ipv4_slot, systemd_limits, validate_definition, validate_exclude_list,
         vm_memory_budget_mb, RequestState, SYSTEMD_LIMIT_PROPERTIES,
     },
-    validate::{is_valid_run_name, parse_run_number, MAX_RUN_NUMBER},
+    validate::{is_valid_hex16, is_valid_run_name, parse_run_number, MAX_RUN_NUMBER},
 };
 use rules::Start;
 use serde_json::{json, Map, Value};
@@ -46,19 +50,26 @@ use std::{
     },
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant},
 };
 
 /// Computers that can be put together at once. `make.slice` in `computers.nix` has room for as many.
 pub const BUILD_SLOTS: usize = 8;
-const BUILD_SLOT_POLL: Duration = Duration::from_millis(50);
+const BUILD_SLOT_POLL_MIN_MS: u64 = 5;
+const BUILD_SLOT_POLL_MAX_MS: u64 = 25;
 const GUEST_BOOT_TIMEOUT: Duration = Duration::from_secs(30);
-const GUEST_BOOT_POLL: Duration = Duration::from_millis(50);
+const GUEST_BOOT_POLL_MIN_MS: u64 = 5;
+const GUEST_BOOT_POLL_MAX_MS: u64 = 20;
 /// How often a guest that doesn't answer yet is checked for having died. Every launch would ask
 /// systemd, which is what launches wait for.
 const GUEST_DEATH_POLL: Duration = Duration::from_secs(1);
+/// Maximum number of full parsed `manifest.json` `Value` trees retained in `RunIndex` at once.
+/// Lightweight `(identity, computer_id)` metadata is kept for up to `MAX_INDEXED_MANIFESTS` runs
+/// so `find()` never reparses historical runs while RAM stays strictly bounded.
+const MAX_CACHED_DEFINITIONS: usize = 128;
+const MAX_INDEXED_MANIFESTS: usize = 32_768;
 
 pub fn state_path(path: &str) -> PathBuf {
     Path::new(LAB_STATE_ROOT).join(path)
@@ -101,7 +112,7 @@ fn chmod_tree_group_rw_reject_symlinks(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A file on which this process holds the exclusive flock.
+/// A file on which this process holds a flock (exclusive or shared).
 struct Flock(File);
 
 impl Drop for Flock {
@@ -114,17 +125,25 @@ impl Drop for Flock {
 }
 
 fn lock_file(path: &Path, flags: libc::c_int) -> io::Result<Option<Flock>> {
+    lock_file_op(path, libc::LOCK_EX | flags)
+}
+
+fn lock_file_op(path: &Path, op: libc::c_int) -> io::Result<Option<Flock>> {
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(false);
-    lock(opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?, flags)
+    lock_op(opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path)?, op)
 }
 
 /// Takes the exclusive flock of `file` (retrying on `EINTR`), which ends with the `Flock` or us.
 /// With `LOCK_NB`, returns `None` when another holds it.
 fn lock(file: File, flags: libc::c_int) -> io::Result<Option<Flock>> {
+    lock_op(file, libc::LOCK_EX | flags)
+}
+
+fn lock_op(file: File, op: libc::c_int) -> io::Result<Option<Flock>> {
     loop {
         // SAFETY: `flock` on a valid descriptor owned exclusively by `file`.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | flags) } == 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
             return Ok(Some(Flock(file)));
         }
         let err = io::Error::last_os_error();
@@ -142,6 +161,15 @@ pub fn acquire_lab_lock() -> io::Result<impl Drop> {
     lock_file(&state_path(".lock"), 0)?.ok_or_else(|| io_error("a blocking lock was refused"))
 }
 
+/// Acquires the global `/srv/lab/.lock` shared flock, letting independent per-run operations
+/// (such as launching agents on distinct computers, each serialized by its own run lock) run in
+/// parallel while remaining mutually exclusive with lab-wide exclusive operations (`start`,
+/// `create`, `status`, `snapshot`, `archive`, `discard`).
+pub fn acquire_lab_shared_lock() -> io::Result<impl Drop> {
+    lock_file_op(&state_path(".lock"), libc::LOCK_SH)?
+        .ok_or_else(|| io_error("a blocking lock was refused"))
+}
+
 /// Lets one process at a time stop a computer, seal its evidence or turn it on. A second stop, which may
 /// be late, then sees what the first left, and doesn't hit a computer that someone turned on in between.
 /// Take it after the lab lock, if both are needed.
@@ -150,29 +178,43 @@ pub fn acquire_run_lock(run_name: &str) -> io::Result<impl Drop> {
     lock(run_dir, 0)?.ok_or_else(|| io_error("a blocking lock was refused"))
 }
 
+/// Non-blocking variant of `acquire_run_lock`: returns `Ok(None)` if another process/thread holds
+/// the per-run lock, letting `LOCK_SH` callers release `/srv/lab/.lock` before retrying so
+/// exclusive lab operations are never starved behind a long `stop`/`seal`.
+pub fn try_acquire_run_lock(run_name: &str) -> io::Result<Option<impl Drop>> {
+    let run_dir = File::open(state_path("runs").join(run_name))?;
+    lock(run_dir, libc::LOCK_NB)
+}
+
+fn build_slot_signal() -> &'static (Mutex<u64>, Condvar) {
+    static SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+    SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+fn notify_build_slot_freed() {
+    let (mu, cv) = build_slot_signal();
+    let mut gen = mu.lock().unwrap_or_else(PoisonError::into_inner);
+    *gen = gen.wrapping_add(1);
+    cv.notify_all();
+}
+
 /// One of `BUILD_SLOTS` places, `building/{n}`, where a computer is put together by `make@{n}`
 /// before it appears whole in `runs/`. If its holder dies, the next one clears what it left.
 struct BuildSlot {
     dir: PathBuf,
     make_unit: String,
-    _lock: Flock,
+    _lock: Option<Flock>,
 }
 
 impl BuildSlot {
     /// Waits for a free slot and empties it.
     fn acquire() -> io::Result<Self> {
         let building = state_path("building");
-        fs::create_dir_all(&building)?;
-        let (n, _lock) = loop {
-            if let Some(free) = Self::lock_free_slot(&building)? {
-                break free;
-            }
-            thread::sleep(BUILD_SLOT_POLL);
-        };
+        let (n, lock) = Self::acquire_slot_in(&building)?;
         let slot = Self {
             dir: building.join(n.to_string()),
             make_unit: format!("make@{n}"),
-            _lock,
+            _lock: Some(lock),
         };
         if slot.dir.symlink_metadata().is_ok() {
             // Its last holder was killed, and may have left its machine running on these very files.
@@ -181,6 +223,25 @@ impl BuildSlot {
         }
         fs::create_dir(&slot.dir)?;
         Ok(slot)
+    }
+
+    /// Acquires one exclusive build slot flock in `building`, waking immediately on intra-process
+    /// releases via a condition variable and falling back to bounded backoff for cross-process peers.
+    fn acquire_slot_in(building: &Path) -> io::Result<(usize, Flock)> {
+        fs::create_dir_all(building)?;
+        let (mu, cv) = build_slot_signal();
+        let mut poll = PollBackoff::new(BUILD_SLOT_POLL_MIN_MS, BUILD_SLOT_POLL_MAX_MS);
+        loop {
+            let gen = *mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(free) = Self::lock_free_slot(building)? {
+                return Ok(free);
+            }
+            let delay = poll.next_delay();
+            let guard = mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if *guard == gen {
+                let _ = cv.wait_timeout(guard, delay);
+            }
+        }
     }
 
     /// Prefers one that a killed holder left something in, so that nothing stays there for long.
@@ -204,9 +265,12 @@ impl BuildSlot {
 }
 
 impl Drop for BuildSlot {
-    /// Does nothing after success: the directory is the run by then. The lock is let go after this.
+    /// Does nothing after success: the directory is the run by then. Releases the slot flock
+    /// BEFORE notifying intra-process waiters so the next wave claims the slot immediately.
     fn drop(&mut self) {
         let _ = self.clear();
+        self._lock.take();
+        notify_build_slot_freed();
     }
 }
 
@@ -390,39 +454,143 @@ impl ManifestIdentity {
 struct IndexedManifest {
     identity: ManifestIdentity,
     computer_id: String,
-    definition: Arc<Value>,
+    definition: Option<Arc<Value>>,
+    last_used: u64,
 }
 
 impl IndexedManifest {
-    /// Opens the manifest of the run in `dir`, and parses it unless `known` is that very file.
-    fn open(dir: &Path, known: Option<Self>) -> io::Result<Self> {
+    /// Opens the manifest of the run in `dir`, returning both the indexed record and the parsed
+    /// `definition`, reusing `known`'s cached `Value` when its file identity is unchanged.
+    fn open_with_def(
+        dir: &Path,
+        known: Option<Self>,
+        clock: u64,
+    ) -> io::Result<(Self, Arc<Value>)> {
         let mut file = open_regular_nofollow(&dir.join("manifest.json"))?;
         // Taken before reading: a write during the read makes the next scan reparse.
         let identity = ManifestIdentity::of(&file)?;
-        if let Some(known) = known.filter(|m| m.identity == identity) {
-            return Ok(known);
+        if let Some(mut known) = known.filter(|m| m.identity == identity) {
+            if let Some(def) = known.definition.clone() {
+                known.last_used = clock;
+                return Ok((known, def));
+            }
         }
         let definition = Arc::new(read_manifest_definition(&mut file)?);
+        let entry = Self {
+            identity,
+            computer_id: computer_id(&definition),
+            definition: Some(Arc::clone(&definition)),
+            last_used: clock,
+        };
+        Ok((entry, definition))
+    }
+
+    /// Opens the manifest of the run in `dir` for ID lookup only, keeping lightweight
+    /// `(identity, computer_id)` metadata without retaining heavy `definition` JSON in memory.
+    fn open_meta(dir: &Path, known: Option<Self>, clock: u64) -> io::Result<Self> {
+        let mut file = open_regular_nofollow(&dir.join("manifest.json"))?;
+        let identity = ManifestIdentity::of(&file)?;
+        if let Some(mut known) = known.filter(|m| m.identity == identity) {
+            known.last_used = clock;
+            return Ok(known);
+        }
+        let definition = read_manifest_definition(&mut file)?;
         Ok(Self {
             identity,
             computer_id: computer_id(&definition),
-            definition,
+            definition: None,
+            last_used: clock,
         })
     }
 }
 
-/// Remembers parsed manifests, because history is long and a manifest is written once.
+/// Remembers parsed manifests in an explicit bounded arena, because history is long and a manifest
+/// is written once.
 ///
-/// Holds only what `manifest.json` says. Each look at a run, in a scan of them all or on its own with
-/// `inspect_one`, reopens its manifest with `O_NOFOLLOW` and reparses it unless its identity is
-/// unchanged; discards, requests, exits and units are always read afresh. A scan forgets the runs that
-/// are gone.
+/// Holds only what `manifest.json` says, retaining at most `MAX_CACHED_DEFINITIONS` full parsed
+/// JSON trees (LRU-evicted to metadata-only) and at most `MAX_INDEXED_MANIFESTS` metadata entries.
+/// Each look at a run, in a scan of them all or on its own with `inspect_one`, reopens its
+/// manifest with `O_NOFOLLOW` and reparses it unless its identity is unchanged; discards,
+/// requests, exits and units are always read afresh. Both `scan` and `find` forget runs that are
+/// gone or discarded.
 #[derive(Default)]
 pub struct RunIndex {
     manifests: BTreeMap<String, IndexedManifest>,
+    cached_definitions: usize,
+    clock: u64,
 }
 
 impl RunIndex {
+    fn next_clock(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn take_entry(&mut self, run: &str) -> Option<IndexedManifest> {
+        let entry = self.manifests.remove(run)?;
+        if entry.definition.is_some() {
+            self.cached_definitions = self.cached_definitions.saturating_sub(1);
+        }
+        Some(entry)
+    }
+
+    fn put_entry(&mut self, run: String, entry: IndexedManifest) {
+        if let Some(prev) = self.manifests.insert(run, entry) {
+            if prev.definition.is_some() {
+                self.cached_definitions = self.cached_definitions.saturating_sub(1);
+            }
+        }
+        self.cached_definitions = self
+            .manifests
+            .values()
+            .filter(|m| m.definition.is_some())
+            .count();
+        self.evict_over_budget();
+    }
+
+    fn evict_over_budget(&mut self) {
+        while self.cached_definitions > MAX_CACHED_DEFINITIONS {
+            let oldest = self
+                .manifests
+                .iter()
+                .filter(|(_, m)| m.definition.is_some())
+                .min_by_key(|(_, m)| m.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(key) = oldest else {
+                self.cached_definitions = 0;
+                break;
+            };
+            if let Some(entry) = self.manifests.get_mut(&key) {
+                if entry.definition.take().is_some() {
+                    self.cached_definitions = self.cached_definitions.saturating_sub(1);
+                }
+            }
+        }
+        while self.manifests.len() > MAX_INDEXED_MANIFESTS {
+            let oldest = self
+                .manifests
+                .iter()
+                .min_by_key(|(_, m)| m.last_used)
+                .map(|(k, _)| k.clone());
+            let Some(key) = oldest else {
+                break;
+            };
+            let _ = self.take_entry(&key);
+        }
+    }
+
+    /// Reads the `definition` from `runs_dir/{run}/manifest.json`, reusing the cached parsed JSON
+    /// when the file's `ManifestIdentity` is unchanged. Does not skip `discarded` runs because a
+    /// discarded run whose VM is still active still holds slice memory.
+    fn definition_in(&mut self, runs_dir: &Path, run: &str) -> io::Result<Arc<Value>> {
+        let dir = runs_dir.join(run);
+        let known = self.take_entry(run);
+        let tick = self.next_clock();
+        let (manifest, def) = IndexedManifest::open_with_def(&dir, known, tick)?;
+        self.put_entry(run.to_owned(), manifest);
+        Ok(def)
+    }
+
     /// Inspects one known run without scanning the rest of `runs/`. Returns `Ok(None)` if it is
     /// missing or discarded. Reuses the cached manifest when unchanged on disk.
     pub fn inspect_one(
@@ -441,17 +609,19 @@ impl RunIndex {
     ) -> io::Result<Option<(String, ComputerRun)>> {
         let dir = runs_dir.join(run);
         if dir.join("discarded").exists() {
-            self.manifests.remove(run);
+            let _ = self.take_entry(run);
             return Ok(None);
         }
-        let manifest = match IndexedManifest::open(&dir, self.manifests.remove(run)) {
-            Ok(m) => m,
+        let known = self.take_entry(run);
+        let tick = self.next_clock();
+        let (manifest, def) = match IndexedManifest::open_with_def(&dir, known, tick) {
+            Ok(pair) => pair,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         let cid = manifest.computer_id.clone();
-        let c = observe_run(&dir, run, Arc::clone(&manifest.definition), active_units);
-        self.manifests.insert(run.to_owned(), manifest);
+        let c = observe_run(&dir, run, def, active_units);
+        self.put_entry(run.to_owned(), manifest);
         Ok(Some((cid, c)))
     }
 
@@ -468,6 +638,7 @@ impl RunIndex {
         let mut found = BTreeMap::new();
         // Entries move across only when seen again, so runs that are gone are forgotten.
         let mut known = std::mem::take(&mut self.manifests);
+        self.cached_definitions = 0;
         for entry in fs::read_dir(runs_dir)? {
             let entry = entry?;
             let dir = entry.path();
@@ -481,18 +652,25 @@ impl RunIndex {
             if !is_valid_run_name(&name) {
                 continue;
             }
-            let manifest = IndexedManifest::open(&dir, known.remove(&name))?;
-            let c = observe_run(&dir, &name, Arc::clone(&manifest.definition), active_units);
+            let tick = self.next_clock();
+            let (manifest, def) = IndexedManifest::open_with_def(&dir, known.remove(&name), tick)?;
+            let c = observe_run(&dir, &name, def, active_units);
             found.insert(manifest.computer_id.clone(), c);
+            if manifest.definition.is_some() {
+                self.cached_definitions += 1;
+            }
             self.manifests.insert(name, manifest);
         }
+        self.evict_over_budget();
         Ok(found)
     }
 
     /// The name of the run that computer `id` was made as, if it was made and not discarded.
     ///
     /// Much cheaper than a scan, because the lab lock is held around it: of the runs already
-    /// remembered it opens only those said to be `id`, and it reads the manifests of new ones.
+    /// remembered it opens only those said to be `id`, and it reads the manifests of new ones
+    /// (retaining only lightweight `(identity, computer_id)` metadata, never bloating RAM with
+    /// historical definitions, and pruning vanished or discarded entries).
     ///
     /// Any new run without a readable manifest is an error, except `ours`, which the caller is making.
     pub fn find(&mut self, id: &str, ours: Option<&str>) -> io::Result<Option<String>> {
@@ -506,17 +684,30 @@ impl RunIndex {
         ours: Option<&str>,
     ) -> io::Result<Option<String>> {
         let is_discarded = |name: &str| runs_dir.join(name).join("discarded").exists();
+        let mut seen = BTreeSet::new();
         for entry in fs::read_dir(runs_dir)? {
             let entry = entry?;
             let Ok(name) = entry.file_name().into_string() else {
                 return Err(io_error("not a run"));
             };
-            let is_new = is_valid_run_name(&name) && !self.manifests.contains_key(&name);
-            if is_new && ours != Some(name.as_str()) && !is_discarded(&name) {
-                let manifest = IndexedManifest::open(&entry.path(), None)?;
-                self.manifests.insert(name, manifest);
+            if !is_valid_run_name(&name) || ours == Some(name.as_str()) || is_discarded(&name) {
+                continue;
             }
+            if !self.manifests.contains_key(&name) {
+                let tick = self.next_clock();
+                let manifest = IndexedManifest::open_meta(&entry.path(), None, tick)?;
+                self.manifests.insert(name.clone(), manifest);
+            }
+            seen.insert(name);
         }
+        self.manifests.retain(|name, _| seen.contains(name));
+        self.cached_definitions = self
+            .manifests
+            .values()
+            .filter(|m| m.definition.is_some())
+            .count();
+        self.evict_over_budget();
+
         let said_to_be: Vec<String> = self
             .manifests
             .iter()
@@ -524,14 +715,15 @@ impl RunIndex {
             .map(|(name, _)| name.clone())
             .collect();
         for name in said_to_be {
-            let known = self.manifests.remove(&name);
+            let known = self.take_entry(&name);
             let dir = runs_dir.join(&name);
             if !dir.exists() || is_discarded(&name) {
                 continue;
             }
-            let manifest = IndexedManifest::open(&dir, known)?;
+            let tick = self.next_clock();
+            let manifest = IndexedManifest::open_meta(&dir, known, tick)?;
             let is_it = manifest.computer_id == id;
-            self.manifests.insert(name.clone(), manifest);
+            self.put_entry(name.clone(), manifest);
             if is_it {
                 return Ok(Some(name));
             }
@@ -559,19 +751,138 @@ pub fn slice_memory_max_mb(slice: &str) -> io::Result<u64> {
     Ok(max >> 20)
 }
 
+/// Queries both `lab.slice` and `agents.slice` `MemoryMax` limits in a single `systemctl show`
+/// invocation, failing closed if either slice is absent or unbounded.
+fn slice_memory_limits_mb() -> io::Result<(u64, u64)> {
+    let out = Command::new("systemctl")
+        .args([
+            "show",
+            "-p",
+            "Id",
+            "-p",
+            "MemoryMax",
+            "lab.slice",
+            "agents.slice",
+        ])
+        .output()?;
+    if !out.status.success() {
+        return Err(io_error("lab.slice and agents.slice could not be queried"));
+    }
+    parse_slice_memory_limits_mb(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_slice_memory_limits_mb(text: &str) -> io::Result<(u64, u64)> {
+    let mut lab_mb: Option<u64> = None;
+    let mut agents_mb: Option<u64> = None;
+    let mut cur_id: Option<&str> = None;
+    let mut cur_mem: Option<&str> = None;
+    let mut commit = |id: Option<&str>, mem: Option<&str>| -> io::Result<()> {
+        let Some(slice) = id else {
+            if mem.is_some() {
+                return Err(io_error("unexpected MemoryMax without slice Id"));
+            }
+            return Ok(());
+        };
+        let raw = mem.ok_or_else(|| io_error(format!("{slice} has no limit")))?;
+        let bytes: u64 = raw
+            .parse()
+            .map_err(|_| io_error(format!("{slice} has no limit")))?;
+        if bytes == u64::MAX {
+            return Err(io_error(format!("{slice} has unbounded MemoryMax")));
+        }
+        let mb = bytes >> 20;
+        match slice {
+            "lab.slice" => {
+                if lab_mb.replace(mb).is_some() {
+                    return Err(io_error("duplicate lab.slice entry"));
+                }
+            }
+            "agents.slice" => {
+                if agents_mb.replace(mb).is_some() {
+                    return Err(io_error("duplicate agents.slice entry"));
+                }
+            }
+            other => return Err(io_error(format!("unexpected slice in output: {other}"))),
+        }
+        Ok(())
+    };
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            commit(cur_id.take(), cur_mem.take())?;
+            continue;
+        }
+        if let Some(id) = trimmed.strip_prefix("Id=") {
+            if cur_id.is_some() {
+                commit(cur_id.take(), cur_mem.take())?;
+            }
+            cur_id = Some(id);
+        } else if let Some(mem) = trimmed.strip_prefix("MemoryMax=") {
+            if cur_mem.replace(mem).is_some() {
+                return Err(io_error("duplicate MemoryMax property in slice record"));
+            }
+        }
+    }
+    commit(cur_id.take(), cur_mem.take())?;
+    let lab = lab_mb.ok_or_else(|| io_error("lab.slice could not be queried"))?;
+    let agents = agents_mb.ok_or_else(|| io_error("agents.slice could not be queried"))?;
+    Ok((lab, agents))
+}
+
+fn load_definition_in(
+    runs_dir: &Path,
+    run: &str,
+    index: Option<&Mutex<RunIndex>>,
+) -> io::Result<Arc<Value>> {
+    if let Some(index) = index {
+        index
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .definition_in(runs_dir, run)
+    } else {
+        let mut manifest = open_regular_nofollow(&runs_dir.join(run).join("manifest.json"))?;
+        Ok(Arc::new(read_manifest_definition(&mut manifest)?))
+    }
+}
+
 /// MiB promised to the computers in `units`, in `lab.slice` and `agents.slice`.
-/// Reads only their runs, and refuses to guess when one of them has no readable manifest.
+/// Reads only their manifests (reusing verified `RunIndex` entries when available), and refuses
+/// to guess when one of them has no readable manifest.
+#[cfg_attr(not(test), allow(dead_code))]
 fn promised_memory_mb(runs_dir: &Path, units: &BTreeSet<String>) -> io::Result<(u64, u64)> {
+    promised_memory_mb_in(runs_dir, units, None)
+}
+
+fn promised_memory_mb_in(
+    runs_dir: &Path,
+    units: &BTreeSet<String>,
+    index: Option<&Mutex<RunIndex>>,
+) -> io::Result<(u64, u64)> {
     let (mut vm_mb, mut agents_mb) = (0u64, 0u64);
-    for run in units
-        .iter()
-        .filter_map(|u| u.strip_prefix("computer@"))
-        .filter(|run| is_valid_run_name(run))
-    {
-        let c = inspect_run_in(runs_dir, run, units)
-            .map_err(|e| io_error(format!("{run} is on but its memory is not known: {e}")))?;
-        vm_mb = vm_mb.saturating_add(vm_memory_budget_mb(&c.definition));
-        agents_mb = agents_mb.saturating_add(agent_cli_memory_budget_mb(&c.definition));
+    if let Some(index) = index {
+        let mut idx = index.lock().unwrap_or_else(PoisonError::into_inner);
+        for run in units
+            .iter()
+            .filter_map(|u| u.strip_prefix("computer@"))
+            .filter(|run| is_valid_run_name(run))
+        {
+            let def = idx
+                .definition_in(runs_dir, run)
+                .map_err(|e| io_error(format!("{run} is on but its memory is not known: {e}")))?;
+            vm_mb = vm_mb.saturating_add(vm_memory_budget_mb(&def));
+            agents_mb = agents_mb.saturating_add(agent_cli_memory_budget_mb(&def));
+        }
+    } else {
+        for run in units
+            .iter()
+            .filter_map(|u| u.strip_prefix("computer@"))
+            .filter(|run| is_valid_run_name(run))
+        {
+            let def = load_definition_in(runs_dir, run, None)
+                .map_err(|e| io_error(format!("{run} is on but its memory is not known: {e}")))?;
+            vm_mb = vm_mb.saturating_add(vm_memory_budget_mb(&def));
+            agents_mb = agents_mb.saturating_add(agent_cli_memory_budget_mb(&def));
+        }
     }
     Ok((vm_mb, agents_mb))
 }
@@ -628,14 +939,137 @@ pub fn extract_last_agent_message(path: &Path) -> Option<String> {
         })
 }
 
+/// Runtime board-port attachment specification for one member computer of a `KvmLive` board.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardPortSpec {
+    pub group16: String,
+    pub group_hex: String,
+    pub member: String,
+    pub attempt: u64,
+    pub mode: String,
+}
+
+impl BoardPortSpec {
+    fn validate(&self) -> io::Result<()> {
+        if !is_valid_hex16(&self.group16) {
+            return Err(invalid_data_error(format!(
+                "invalid board group16: {}",
+                self.group16
+            )));
+        }
+        if decode_hex_32(&self.group_hex).is_none() || !self.group_hex.starts_with(&self.group16) {
+            return Err(invalid_data_error(format!(
+                "invalid board group_hex for {}",
+                self.group16
+            )));
+        }
+        if !is_valid_board_name(&self.member) {
+            return Err(invalid_data_error(format!(
+                "invalid board member: {}",
+                self.member
+            )));
+        }
+        if self.mode != "live" {
+            return Err(invalid_data_error(format!(
+                "unsupported board port mode: {}",
+                self.mode
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Extracts `(group16, group_hex, member)` from a computer definition carrying a `board` binding.
+pub(crate) fn board_member_binding(definition: &Value) -> Option<(String, String, String)> {
+    let board = definition.get("board")?.as_object()?;
+    let group_hex = board.get("group")?.as_str()?;
+    let member = board.get("member")?.as_str()?;
+    decode_hex_32(group_hex)?;
+    if !is_valid_board_name(member) {
+        return None;
+    }
+    Some((group_hex[..16].to_owned(), group_hex.to_owned(), member.to_owned()))
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedClosedBoard {
+    pub group_hex: String,
+    pub runs: BTreeMap<String, String>,
+}
+
+/// Strictly verifies via privilege-separated `board-op verify` + `board-op inspect` that
+/// `/srv/lab/boards/<group16>` is a clean `Closed(Normal)` board and returns its verified full
+/// group digest and bound `member -> run` table. Root never parses WAL/CAS bytes in-process.
+pub(crate) fn verify_closed_normal_board(group16: &str) -> io::Result<Option<VerifiedClosedBoard>> {
+    if !is_valid_hex16(group16) {
+        return Ok(None);
+    }
+    let board_dir = state_path("boards").join(group16);
+    if !board_dir.join("board.wal").exists() {
+        return Ok(None);
+    }
+    let dir_str = path_to_str(&board_dir)?;
+    let verified = match exec_board_op(&["verify", dir_str], None) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if verified["ok"] != Value::Bool(true)
+        || verified["status"].as_str() != Some("closed")
+        || verified["close_reason"].as_str() != Some("normal")
+    {
+        return Ok(None);
+    }
+    let insp = match exec_board_op(&["inspect", dir_str], None) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    if insp["closed"] != Value::Bool(true) || insp["had_failure"] == Value::Bool(true) {
+        return Ok(None);
+    }
+    let Some(group_hex) = insp["group"].as_str().filter(|g| {
+        decode_hex_32(g).is_some() && g.starts_with(group16)
+    }) else {
+        return Ok(None);
+    };
+    let mut runs = BTreeMap::new();
+    if let Some(members) = insp["members"].as_object() {
+        for (m, mv) in members {
+            if let Some(run_name) = mv["run"].as_str().filter(|r| is_valid_run_name(r)) {
+                runs.insert(m.clone(), run_name.to_owned());
+            }
+        }
+    }
+    Ok(Some(VerifiedClosedBoard {
+        group_hex: group_hex.to_owned(),
+        runs,
+    }))
+}
+
 /// Returns structured status for every non-discarded computer run. One is "active" once it can be
 /// used: it has started, and agents may connect to it.
 pub fn collect_runs_status() -> io::Result<Value> {
     let _lock = acquire_lab_lock()?;
+    let mut verified_boards: BTreeMap<String, Option<VerifiedClosedBoard>> = BTreeMap::new();
     Ok(list_runs()?
         .into_iter()
         .map(|(id, c)| {
             let dir = state_path("runs").join(&c.run);
+            let board_closed_normal =
+                if let Some((group16, group_hex, member)) = board_member_binding(&c.definition) {
+                    let cached = if let Some(found) = verified_boards.get(&group16) {
+                        found.as_ref()
+                    } else {
+                        let verified = verify_closed_normal_board(&group16).ok().flatten();
+                        verified_boards.insert(group16.clone(), verified);
+                        verified_boards.get(&group16).and_then(Option::as_ref)
+                    };
+                    cached.is_some_and(|b| {
+                        b.group_hex == group_hex
+                            && b.runs.get(&member).map(String::as_str) == Some(c.run.as_str())
+                    })
+                } else {
+                    false
+                };
             let agents: Map<String, Value> = c
                 .agents
                 .iter()
@@ -649,13 +1083,20 @@ pub fn collect_runs_status() -> io::Result<Value> {
                             &dir.join(format!("conversations/{a}/{}.jsonl", reqs.len())),
                         )
                     };
+                    let asked = if board_closed_normal {
+                        reqs.len()
+                    } else {
+                        c.definition["agents"][a]["requests"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                    };
                     (
                         a.clone(),
                         json!({
                             "cli": c.definition["agents"][a]["cli"],
                             "commands": commands,
                             "said": said,
-                            "asked": c.definition["agents"][a]["requests"].as_array().map_or(0, Vec::len),
+                            "asked": asked,
                             "requests": reqs.iter().map(|r| match r {
                                 RequestState::Running => json!("running"),
                                 RequestState::Finished => json!("finished"),
@@ -907,6 +1348,28 @@ fn find_parent(
             let run = find(p)?
                 .ok_or_else(|| io_error("the computer it inherits from does not exist"))?;
             let p = inspect_run(&run)?;
+            if let Some((group16, group_hex, member)) = board_member_binding(&p.definition) {
+                let complete = verify_closed_normal_board(&group16)?.is_some_and(|b| {
+                    b.group_hex == group_hex
+                        && b.runs.get(&member).map(String::as_str) == Some(p.run.as_str())
+                }) && p
+                    .agents
+                    .values()
+                    .flatten()
+                    .all(|r| *r == RequestState::Finished);
+                if p.active && complete {
+                    let why = format!("{} is on, and is to be inherited from", p.run);
+                    return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
+                }
+                if p.active || !complete {
+                    return Err(io_error(format!(
+                        "{} has not ended. Inherit from a snapshot of it instead",
+                        p.run
+                    )));
+                }
+                exec_checked("systemctl", ["stop", &format!("computer@{run}")])?;
+                return Ok(Some(state_path("runs").join(&p.run)));
+            }
             if p.active && is_run_complete(&p) {
                 // Someone turned it on again to look at it.
                 let why = format!("{} is on, and is to be inherited from", p.run);
@@ -960,6 +1423,7 @@ pub fn create_run_indexed(input: impl Read, index: &Mutex<RunIndex>) -> io::Resu
     let slot = BuildSlot::acquire()?;
     let new = slot.dir.clone();
     let disk = new.join("work.img");
+    let parent_copy = new.join("parent.img");
     let (name, parent, old) = {
         // Nothing starts while this is held, so a parent that has ended keeps its disk as it is.
         let _lock = acquire_lab_lock()?;
@@ -968,16 +1432,17 @@ pub fn create_run_indexed(input: impl Read, index: &Mutex<RunIndex>) -> io::Resu
         }
         let parent = find_parent(&d, |parent_id| find(parent_id, None))?;
         let old = parent.as_ref().map(|p| p.join("work.img"));
-        let parent_copy = new.join("parent.img");
-        match &old {
-            Some(p) => exec_checked(
+        if let Some(p) = &old {
+            exec_checked(
                 "cp",
                 ["--reflink=always", path_to_str(p)?, path_to_str(&parent_copy)?],
-            )?,
-            None => File::create(&parent_copy)?.set_len(1 << 20)?,
+            )?;
         }
         (allocate_run_id()?, parent, old)
     };
+    if old.is_none() {
+        File::create(&parent_copy)?.set_len(1 << 20)?;
+    }
     let folder = old
         .as_ref()
         .map(|_| d["inherits"]["folder"].as_str().unwrap_or("."));
@@ -1153,10 +1618,728 @@ pub enum Started {
     Over,
 }
 
+/// Per-run start prerequisites prepared safely outside `/srv/lab/.lock`.
+/// Binds preparation to the exact `jobs/{run}/limit`, `limits.conf`, and optional `board.conf`
+/// payload bytes so `start_within_memory` / `start_runs_batch` never trust stale pre-lock prep.
+#[derive(Clone, Debug, Default)]
+struct PreStart {
+    jobs_limit_bytes: Option<Vec<u8>>,
+    limits_conf_bytes: Option<Vec<u8>>,
+    board_conf_bytes: Option<Vec<u8>>,
+}
+
+fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
+    let mut f = open_regular_nofollow(path)?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Removes a freshly created `/run/lab/{run}` directory if `start_within_memory` fails before
+/// `systemctl start computer@{run}` succeeds.
+struct RuntimeDirGuard {
+    dir: Option<PathBuf>,
+}
+
+impl RuntimeDirGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn disarm(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for RuntimeDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn prepare_jobs_limit(run_name: &str, d: &Value) -> io::Result<Vec<u8>> {
+    let jobs_root = state_path("jobs");
+    fs::create_dir_all(&jobs_root)?;
+    let jobs = jobs_root.join(run_name);
+    match fs::create_dir(&jobs) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    // Validate `jobs/{run}` is a real directory without following symlinks BEFORE mutating owner/mode.
+    let _dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&jobs)?;
+    give(&jobs, "agents", "agents", 0o770)?;
+    let bytes = d["inkling"].to_string().into_bytes();
+    let limit_path = jobs.join("limit");
+    if read_regular_nofollow(&limit_path).ok().as_deref() != Some(bytes.as_slice()) {
+        write_file_atomic(&limit_path, &bytes)?;
+    }
+    Ok(bytes)
+}
+
+/// Prepares `jobs/{run}/limit` and systemd unit drop-in limits outside `/srv/lab/.lock` for an off,
+/// non-discarded run so concurrent starts do not serialize Btrfs fsyncs or `busctl`/`daemon-reload`
+/// under the global lab lock.
+fn prepare_start_outside_lock(
+    run_name: &str,
+    by: Option<&PlanOwner>,
+    index: Option<&Mutex<RunIndex>>,
+) -> io::Result<PreStart> {
+    let runs_dir = state_path("runs");
+    let run_dir = runs_dir.join(run_name);
+    if run_dir.join("discarded").exists() || lab::has_runtime_dir(run_name) {
+        return Ok(PreStart::default());
+    }
+    let def = load_definition_in(&runs_dir, run_name, index)?;
+    if by.is_some() {
+        let c = observe_run(&run_dir, run_name, Arc::clone(&def), &BTreeSet::new());
+        if c.is_complete() || c.agents.values().any(|r| !r.is_empty()) {
+            return Ok(PreStart::default());
+        }
+    }
+    let jobs_bytes = prepare_jobs_limit(run_name, &def)?;
+    let limits_bytes = format_systemd_limits_conf(&def).into_bytes();
+    set_unit_limits(run_name, &def)?;
+    Ok(PreStart {
+        jobs_limit_bytes: Some(jobs_bytes),
+        limits_conf_bytes: Some(limits_bytes),
+        board_conf_bytes: None,
+    })
+}
+
+/// Formats `/run/systemd/system/board-port@{run}.service.d/board.conf` binding ONLY
+/// `/srv/lab/boards/<group16>` and setting the exact `BOARD_*` environment variables.
+pub(crate) fn format_board_port_conf(spec: &BoardPortSpec) -> io::Result<String> {
+    spec.validate()?;
+    let board_dir = format!(
+        "{}/boards/{}",
+        lab_primitives::constants::LAB_STATE_ROOT,
+        spec.group16
+    );
+    Ok(format!(
+        "[Service]\nBindPaths={board_dir}\nEnvironment=BOARD_DIR={board_dir} BOARD_MEMBER={} BOARD_ATTEMPT={} BOARD_GROUP={} BOARD_MODE={}\n",
+        spec.member, spec.attempt, spec.group_hex, spec.mode
+    ))
+}
+
+/// Removes `/run/systemd/system/board-port@{run}.service.d/board.conf` (and the drop-in dir if
+/// empty) so a later manual `lab start` can never re-expose `vsock_4` with stale board bindings.
+pub(crate) fn remove_board_port_dropin(run_name: &str) -> io::Result<()> {
+    let dir = Path::new(SYSTEMD_RUNTIME_UNITS).join(format!("board-port@{run_name}.service.d"));
+    let conf = dir.join("board.conf");
+    match fs::remove_file(&conf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    match fs::remove_dir(&dir) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.kind() == io::ErrorKind::DirectoryNotEmpty
+                || e.raw_os_error() == Some(libc::ENOTEMPTY) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// RAII cleanup guard that removes freshly written `board.conf` drop-ins unless disarmed once the
+/// batch has committed its starts.
+struct BoardConfCleanupGuard {
+    runs: Vec<String>,
+}
+
+impl BoardConfCleanupGuard {
+    fn new() -> Self {
+        Self { runs: Vec::new() }
+    }
+
+    fn track(&mut self, run_name: &str) {
+        if !self.runs.iter().any(|r| r == run_name) {
+            self.runs.push(run_name.to_owned());
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.runs.clear();
+    }
+}
+
+impl Drop for BoardConfCleanupGuard {
+    fn drop(&mut self) {
+        for run in &self.runs {
+            let _ = remove_board_port_dropin(run);
+        }
+    }
+}
+
+fn daemon_reload_lock() -> &'static Mutex<()> {
+    static DAEMON_RELOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    DAEMON_RELOAD_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Extracts double-quoted tokens from a single `busctl get-property` output line.
+fn parse_busctl_quoted_strings(line: &str) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    s.push(bytes[i] as char);
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    s.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err(invalid_data_error(format!(
+                    "unterminated quoted string in busctl output: {line:?}"
+                )));
+            }
+            out.push(s);
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Verifies that `busctl get-property ... BindPaths Environment` on `board-port@{run}.service`
+/// reports the exact single `BindPaths=/srv/lab/boards/<group16>` and all five `BOARD_*` env vars.
+fn parse_busctl_board_port(text: &str, spec: &BoardPortSpec) -> io::Result<bool> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() != 2 {
+        return Err(invalid_data_error(format!(
+            "unexpected busctl board-port property output: {text:?}"
+        )));
+    }
+    let bp_line = lines[0];
+    let env_line = lines[1];
+    if !bp_line.starts_with("a(ssbt) ") || !env_line.starts_with("as ") {
+        return Err(invalid_data_error(format!(
+            "malformed busctl board-port property types: {text:?}"
+        )));
+    }
+    let board_dir = format!(
+        "{}/boards/{}",
+        lab_primitives::constants::LAB_STATE_ROOT,
+        spec.group16
+    );
+    let bp_strings = parse_busctl_quoted_strings(bp_line)?;
+    if bp_strings != [board_dir.as_str(), board_dir.as_str()] {
+        return Ok(false);
+    }
+    let env_strings = parse_busctl_quoted_strings(env_line)?;
+    let expected = [
+        format!("BOARD_DIR={board_dir}"),
+        format!("BOARD_MEMBER={}", spec.member),
+        format!("BOARD_ATTEMPT={}", spec.attempt),
+        format!("BOARD_GROUP={}", spec.group_hex),
+        format!("BOARD_MODE={}", spec.mode),
+    ];
+    let board_vars: Vec<&String> = env_strings
+        .iter()
+        .filter(|e| e.starts_with("BOARD_"))
+        .collect();
+    if board_vars.len() != expected.len() {
+        return Ok(false);
+    }
+    Ok(expected.iter().all(|want| env_strings.iter().any(|got| got == want)))
+}
+
+fn loaded_board_port_matches(run_name: &str, spec: &BoardPortSpec) -> io::Result<bool> {
+    let out = Command::new("busctl")
+        .args(["get-property", "org.freedesktop.systemd1"])
+        .arg(format!(
+            "/org/freedesktop/systemd1/unit/board_2dport_40{run_name}_2eservice"
+        ))
+        .args(["org.freedesktop.systemd1.Service", "BindPaths", "Environment"])
+        .output()?;
+    if !out.status.success() {
+        return Err(io_error(format!(
+            "systemd doesn't say the board-port config of {run_name}"
+        )));
+    }
+    parse_busctl_board_port(&String::from_utf8_lossy(&out.stdout), spec)
+}
+
+fn write_limits_dropin_file(run_name: &str, d: &Value) -> io::Result<Vec<u8>> {
+    let unit = Path::new(SYSTEMD_RUNTIME_UNITS).join(format!("computer@{run_name}.service.d"));
+    fs::create_dir_all(&unit)?;
+    let conf_path = unit.join("limits.conf");
+    let conf_bytes = format_systemd_limits_conf(d).into_bytes();
+    if read_regular_nofollow(&conf_path).ok().as_deref() != Some(conf_bytes.as_slice()) {
+        write_file_atomic(&conf_path, &conf_bytes)?;
+    }
+    Ok(conf_bytes)
+}
+
+fn write_board_port_dropin_file(run_name: &str, spec: &BoardPortSpec) -> io::Result<Vec<u8>> {
+    let unit = Path::new(SYSTEMD_RUNTIME_UNITS).join(format!("board-port@{run_name}.service.d"));
+    fs::create_dir_all(&unit)?;
+    let conf_path = unit.join("board.conf");
+    let conf_bytes = format_board_port_conf(spec)?.into_bytes();
+    if read_regular_nofollow(&conf_path).ok().as_deref() != Some(conf_bytes.as_slice()) {
+        write_file_atomic(&conf_path, &conf_bytes)?;
+    }
+    Ok(conf_bytes)
+}
+
+/// Verifies every `(run_name, definition, optional board spec)` drop-in via `busctl`, coalescing
+/// `systemctl daemon-reload` to at most one call for the whole batch.
+fn ensure_batch_dropins_loaded(checks: &[(&str, &Value, Option<&BoardPortSpec>)]) -> io::Result<()> {
+    let all_match = || -> io::Result<bool> {
+        for &(run_name, def, board_spec) in checks {
+            if loaded_unit_limits(run_name)? != systemd_limits(def) {
+                return Ok(false);
+            }
+            if let Some(spec) = board_spec {
+                if !loaded_board_port_matches(run_name, spec)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    };
+    if all_match()? {
+        return Ok(());
+    }
+    let _reload = daemon_reload_lock()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if all_match()? {
+        return Ok(());
+    }
+    exec_checked("systemctl", ["daemon-reload"])?;
+    for &(run_name, def, board_spec) in checks {
+        let wanted = systemd_limits(def);
+        let loaded = loaded_unit_limits(run_name)?;
+        if wanted != loaded {
+            return Err(io_error(format!(
+                "systemd would start {run_name} with limits {loaded:?}, not {wanted:?}"
+            )));
+        }
+        if let Some(spec) = board_spec {
+            if !loaded_board_port_matches(run_name, spec)? {
+                return Err(io_error(format!(
+                    "systemd would start board-port@{run_name} without its board drop-in"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rollback_started_unit(run_name: &str, has_board_port: bool) {
+    let unit = format!("computer@{run_name}");
+    let _ = Command::new("systemctl")
+        .args([
+            "stop",
+            &unit,
+            &format!("board-port@{run_name}.socket"),
+            &format!("board-port@{run_name}.service"),
+            &format!("queue@{run_name}.socket"),
+            &format!("queue@{run_name}"),
+            &format!("trace@{run_name}.socket"),
+            &format!("trace@{run_name}"),
+            &format!("net@{run_name}"),
+        ])
+        .status();
+    if has_board_port {
+        let _ = remove_board_port_dropin(run_name);
+    }
+}
+
+/// Starts a batch of computers (such as all `M` members of a `KvmLive` board) atomically under a
+/// single `/srv/lab/.lock` acquisition, checking aggregate `lab.slice` + `agents.slice` budgets,
+/// cross-member and active IPv4 collisions, `PlanOwner` ownership, and non-blocking per-run
+/// sealing locks, writing & `busctl`-verifying `board-port@{run}.service.d/board.conf` drop-ins
+/// with coalesced `daemon-reload`, rolling back every started unit on error, and booting all `M`
+/// guests side-by-side outside the lock.
+pub fn start_runs_batch(
+    runs: &[(&str, Option<&BoardPortSpec>)],
+    by: Option<&PlanOwner>,
+    index: Option<&Mutex<RunIndex>>,
+) -> io::Result<Started> {
+    if runs.is_empty() {
+        return Ok(Started::On);
+    }
+    let mut seen_names = BTreeSet::new();
+    for &(run_name, board_spec) in runs {
+        if !is_valid_run_name(run_name) {
+            return Err(io_error(format!("invalid run name: {run_name}")));
+        }
+        if !seen_names.insert(run_name) {
+            return Err(io_error(format!("duplicate run in batch: {run_name}")));
+        }
+        if let Some(spec) = board_spec {
+            spec.validate()?;
+        }
+    }
+
+    let runs_dir = state_path("runs");
+    let mut board_conf_guard = BoardConfCleanupGuard::new();
+
+    // 1. Prepare jobs limits and systemd drop-ins OUTSIDE `/srv/lab/.lock`, coalescing reload.
+    let mut pre_map: BTreeMap<String, PreStart> = BTreeMap::new();
+    let mut pre_defs: Vec<(String, Arc<Value>, Option<&BoardPortSpec>)> = Vec::new();
+    for &(run_name, board_spec) in runs {
+        let run_dir = runs_dir.join(run_name);
+        if run_dir.join("discarded").exists() || lab::has_runtime_dir(run_name) {
+            pre_map.insert(run_name.to_owned(), PreStart::default());
+            continue;
+        }
+        let def = load_definition_in(&runs_dir, run_name, index)?;
+        if by.is_some() {
+            let c = observe_run(&run_dir, run_name, Arc::clone(&def), &BTreeSet::new());
+            let was_used = if board_spec.is_some() {
+                c.agents.values().any(|r| !r.is_empty())
+            } else {
+                c.is_complete() || c.agents.values().any(|r| !r.is_empty())
+            };
+            if was_used {
+                pre_map.insert(run_name.to_owned(), PreStart::default());
+                continue;
+            }
+        }
+        let jobs_bytes = prepare_jobs_limit(run_name, &def)?;
+        let limits_bytes = write_limits_dropin_file(run_name, &def)?;
+        let board_bytes = match board_spec {
+            Some(spec) => {
+                board_conf_guard.track(run_name);
+                Some(write_board_port_dropin_file(run_name, spec)?)
+            }
+            None => None,
+        };
+        pre_map.insert(
+            run_name.to_owned(),
+            PreStart {
+                jobs_limit_bytes: Some(jobs_bytes),
+                limits_conf_bytes: Some(limits_bytes),
+                board_conf_bytes: board_bytes,
+            },
+        );
+        pre_defs.push((run_name.to_owned(), def, board_spec));
+    }
+    if !pre_defs.is_empty() {
+        let checks: Vec<(&str, &Value, Option<&BoardPortSpec>)> = pre_defs
+            .iter()
+            .map(|(r, d, b)| (r.as_str(), d.as_ref(), *b))
+            .collect();
+        ensure_batch_dropins_loaded(&checks)?;
+    }
+
+    // 2. Acquire `/srv/lab/.lock` ONCE for the whole batch: verify budgets, ownership, IPv4
+    //    uniqueness, and sealing locks before mutating any run, then start atomically.
+    let started_by_us: Vec<String>;
+    {
+        let _lock = acquire_lab_lock()?;
+        for &(run_name, _) in runs {
+            if runs_dir.join(run_name).join("discarded").exists() {
+                return Err(io_error(format!("{run_name} was discarded")));
+            }
+        }
+        let computers = computers_with_memory()?;
+        let holding: BTreeSet<String> = computers.into_keys().collect();
+        let (vm_promised, agents_promised) = promised_memory_mb_in(&runs_dir, &holding, index)?;
+
+        struct BatchEntry<'a> {
+            run_name: &'a str,
+            board_spec: Option<&'a BoardPortSpec>,
+            def: Arc<Value>,
+            on: bool,
+            was_used: bool,
+            stopped_stale: bool,
+        }
+        let mut entries = Vec::with_capacity(runs.len());
+        for &(run_name, board_spec) in runs {
+            let run_dir = runs_dir.join(run_name);
+            let unit = format!("computer@{run_name}");
+            let def = load_definition_in(&runs_dir, run_name, index)?;
+            let c = observe_run(&run_dir, run_name, Arc::clone(&def), &holding);
+            let mut stopped_stale = false;
+            if !holding.contains(&unit) && lab::has_runtime_dir(run_name) {
+                lab::stop_run(run_name, None)?;
+                stopped_stale = true;
+            }
+            let on = lab::has_runtime_dir(run_name);
+            let owner = PlanOwner::read(&run_dir)?;
+            let owned_by_caller =
+                by.is_none_or(|caller| owner.as_ref().is_some_and(|o| o.plan_id == caller.plan_id));
+            if on && !owned_by_caller {
+                let whom = owner.map_or_else(|| "a person".to_owned(), |o| format!("plan {}", o.plan_id));
+                return Err(io::Error::new(
+                    io::ErrorKind::ResourceBusy,
+                    format!("{run_name} is on for {whom}"),
+                ));
+            }
+            let was_used = if board_spec.is_some() {
+                c.agents.values().any(|r| !r.is_empty())
+            } else {
+                c.is_complete() || c.agents.values().any(|r| !r.is_empty())
+            };
+            entries.push(BatchEntry {
+                run_name,
+                board_spec,
+                def,
+                on,
+                was_used,
+                stopped_stale,
+            });
+        }
+
+        if entries.iter().all(|e| e.on) {
+            board_conf_guard.disarm();
+            started_by_us = Vec::new();
+        } else {
+            let any_on = entries.iter().any(|e| e.on);
+            if by.is_some() && entries.iter().any(|e| !e.on && e.was_used) {
+                if !any_on {
+                    return Ok(Started::Over);
+                }
+                return Err(io_error(
+                    "some batch members were already used while others are still active",
+                ));
+            }
+
+            let to_start: Vec<&BatchEntry<'_>> = entries.iter().filter(|e| !e.on).collect();
+            let (lab_max_mb, agents_max_mb) = slice_memory_limits_mb()?;
+            let need_vm_mb = to_start
+                .iter()
+                .map(|e| vm_memory_budget_mb(&e.def))
+                .fold(0u64, u64::saturating_add);
+            let need_agents_mb = to_start
+                .iter()
+                .map(|e| agent_cli_memory_budget_mb(&e.def))
+                .fold(0u64, u64::saturating_add);
+            if need_vm_mb > lab_max_mb.saturating_sub(vm_promised)
+                || need_agents_mb > agents_max_mb.saturating_sub(agents_promised)
+            {
+                return Ok(Started::NoRoom);
+            }
+
+            // Check both active host IPv4 collisions AND cross-member collisions within this batch.
+            let mut batch_ipv4_slots: BTreeMap<u32, &str> = BTreeMap::new();
+            for e in &to_start {
+                let n = parse_run_number(e.run_name)?;
+                if e.def["network"] == "internet" {
+                    if let Some(other) = active_ipv4_collision(
+                        &runs_dir,
+                        Path::new(LAB_RUNTIME_ROOT),
+                        &holding,
+                        e.run_name,
+                        n,
+                    )? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ResourceBusy,
+                            format!("{} shares IPv4 address with active {other}", e.run_name),
+                        ));
+                    }
+                    let slot = run_ipv4_slot(n);
+                    if let Some(other) = batch_ipv4_slots.insert(slot, e.run_name) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ResourceBusy,
+                            format!("{} shares IPv4 address with batch member {other}", e.run_name),
+                        ));
+                    }
+                }
+            }
+
+            // Acquire non-blocking sealing locks on all runs in sorted name order before mutating.
+            let mut lock_order: Vec<&str> = to_start.iter().map(|e| e.run_name).collect();
+            lock_order.sort_unstable();
+            let mut run_locks = Vec::with_capacity(lock_order.len());
+            for run_name in lock_order {
+                let run_dir = runs_dir.join(run_name);
+                let l = lock(File::open(&run_dir)?, libc::LOCK_NB)?.ok_or_else(|| {
+                    let why =
+                        format!("{run_name} is being stopped or its evidence sealed. Try again");
+                    io::Error::new(io::ErrorKind::ResourceBusy, why)
+                })?;
+                run_locks.push(l);
+            }
+
+            // Revalidate jobs limits, limits.conf, and board.conf BEFORE removing any seal,
+            // writing PlanOwner, sizing scratch.img, or creating /run/lab/{run}.
+            let mut need_dropin_check: Vec<(&str, &Value, Option<&BoardPortSpec>)> = Vec::new();
+            for e in &to_start {
+                let pre = pre_map.get(e.run_name);
+                let want_jobs = e.def["inkling"].to_string().into_bytes();
+                let jobs_path = state_path("jobs").join(e.run_name).join("limit");
+                let jobs_ok = pre.and_then(|p| p.jobs_limit_bytes.as_deref())
+                    == Some(want_jobs.as_slice())
+                    && read_regular_nofollow(&jobs_path).ok().as_deref()
+                        == Some(want_jobs.as_slice());
+                if !jobs_ok {
+                    prepare_jobs_limit(e.run_name, &e.def)?;
+                }
+
+                let limits_path = Path::new(SYSTEMD_RUNTIME_UNITS)
+                    .join(format!("computer@{}.service.d", e.run_name))
+                    .join("limits.conf");
+                let want_limits = format_systemd_limits_conf(&e.def).into_bytes();
+                let limits_ok = !e.stopped_stale
+                    && pre.and_then(|p| p.limits_conf_bytes.as_deref())
+                        == Some(want_limits.as_slice())
+                    && read_regular_nofollow(&limits_path).ok().as_deref()
+                        == Some(want_limits.as_slice());
+                if !limits_ok {
+                    write_limits_dropin_file(e.run_name, &e.def)?;
+                }
+
+                let mut board_ok = true;
+                if let Some(spec) = e.board_spec {
+                    let board_path = Path::new(SYSTEMD_RUNTIME_UNITS)
+                        .join(format!("board-port@{}.service.d", e.run_name))
+                        .join("board.conf");
+                    let want_board = format_board_port_conf(spec)?.into_bytes();
+                    board_ok = !e.stopped_stale
+                        && pre.and_then(|p| p.board_conf_bytes.as_deref())
+                            == Some(want_board.as_slice())
+                        && read_regular_nofollow(&board_path).ok().as_deref()
+                            == Some(want_board.as_slice());
+                    if !board_ok {
+                        board_conf_guard.track(e.run_name);
+                        write_board_port_dropin_file(e.run_name, spec)?;
+                    }
+                }
+                if !limits_ok || !board_ok {
+                    need_dropin_check.push((e.run_name, e.def.as_ref(), e.board_spec));
+                }
+            }
+            if !need_dropin_check.is_empty() {
+                ensure_batch_dropins_loaded(&need_dropin_check)?;
+            }
+
+            // Atomically start every member; roll back ALL started members on any error.
+            let mut started_guards: Vec<(&str, bool, RuntimeDirGuard)> =
+                Vec::with_capacity(to_start.len());
+            for e in &to_start {
+                let run_name = e.run_name;
+                let run_dir = runs_dir.join(run_name);
+                let n = parse_run_number(run_name)?;
+                let has_board = e.board_spec.is_some();
+
+                let start_one = || -> io::Result<RuntimeDirGuard> {
+                    match fs::remove_file(run_dir.join(evidence::SEAL)) {
+                        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                        _ => {}
+                    }
+                    PlanOwner::replace(&run_dir, by)?;
+                    let scratch = run_dir.join("scratch.img");
+                    let mut create = OpenOptions::new();
+                    create
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .custom_flags(libc::O_NOFOLLOW);
+                    create.open(&scratch)?.set_len(disk_size_bytes(&e.def))?;
+                    give(&scratch, "computers", "computers", 0o600)?;
+                    let lines = Path::new(LAB_RUNTIME_ROOT).join(run_name);
+                    fs::create_dir(&lines)?;
+                    let runtime_guard = RuntimeDirGuard::new(lines.clone());
+                    write_file_atomic(&lines.join("machine"), format_machine_env(&e.def, n).as_bytes())?;
+                    give(&lines, "computers", "agents", 0o750)?;
+                    if has_board {
+                        if let Err(err) = exec_checked(
+                            "systemctl",
+                            ["start", &format!("board-port@{run_name}.socket")],
+                        ) {
+                            rollback_started_unit(run_name, true);
+                            return Err(err);
+                        }
+                    }
+                    if let Err(err) = exec_checked("systemctl", ["start", &format!("computer@{run_name}")]) {
+                        rollback_started_unit(run_name, has_board);
+                        return Err(err);
+                    }
+                    Ok(runtime_guard)
+                };
+
+                match start_one() {
+                    Ok(guard) => started_guards.push((run_name, has_board, guard)),
+                    Err(err) => {
+                        for (prev_run, prev_board, prev_guard) in started_guards.drain(..).rev() {
+                            rollback_started_unit(prev_run, prev_board);
+                            drop(prev_guard);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+
+            started_by_us = started_guards
+                .iter()
+                .map(|(r, _, _)| (*r).to_owned())
+                .collect();
+            for (_, _, mut g) in started_guards {
+                g.disarm();
+            }
+            board_conf_guard.disarm();
+            drop(run_locks);
+        }
+    }
+
+    // 3. Boot all M guests side-by-side outside `/srv/lab/.lock`.
+    let results: Vec<io::Result<()>> = thread::scope(|s| {
+        let handles: Vec<_> = runs
+            .iter()
+            .map(|&(run_name, _)| s.spawn(move || wait_until_ready(run_name)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    });
+    if let Some(first_err) = results.into_iter().find_map(Result::err) {
+        let plan_id = by.map(|o| o.plan_id.as_str());
+        for run_name in &started_by_us {
+            let _ = lab::stop_run(run_name, plan_id);
+        }
+        return Err(first_err);
+    }
+    Ok(Started::On)
+}
+
 /// Starts a computer VM for a node of a plan, or for a person, when slice memory budgets permit, and
 /// waits until its guest answers. If another plan has it on, that is an error of kind `ResourceBusy`.
 pub fn start_run(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Started> {
-    let started = start_within_memory(run_name, by)?;
+    start_run_inner(run_name, by, None)
+}
+
+/// `start_run` for a caller that keeps a `RunIndex`, avoiding repeated `manifest.json` parses
+/// inside the global lab lock.
+pub fn start_run_indexed(
+    run_name: &str,
+    by: Option<&PlanOwner>,
+    index: &Mutex<RunIndex>,
+) -> io::Result<Started> {
+    start_run_inner(run_name, by, Some(index))
+}
+
+fn start_run_inner(
+    run_name: &str,
+    by: Option<&PlanOwner>,
+    index: Option<&Mutex<RunIndex>>,
+) -> io::Result<Started> {
+    let pre = prepare_start_outside_lock(run_name, by, index)?;
+    let started = start_within_memory(run_name, by, index, pre)?;
     if started == Started::On {
         wait_until_ready(run_name)?;
     }
@@ -1165,7 +2348,18 @@ pub fn start_run(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Started> 
 
 /// Promises memory to a computer and starts its unit, both under the lab lock. From then on the
 /// unit itself holds the promise, so the guest boots without the lock.
-fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Started> {
+///
+/// `systemctl start computer@{run}` remains synchronous inside the lab lock so `computer@{run}` is
+/// `active` (not queued/`activating`) before the lock drops: `computers_with_memory()` sees it
+/// directly in `list-units`, `wait_until_ready`'s death check never false-positives on slow `net@`,
+/// `wait_while_starting` (snapshot/archive) never misses a starting VM, and `net@` errors surface
+/// immediately.
+fn start_within_memory(
+    run_name: &str,
+    by: Option<&PlanOwner>,
+    index: Option<&Mutex<RunIndex>>,
+    pre: PreStart,
+) -> io::Result<Started> {
     let _lock = acquire_lab_lock()?;
     let run_dir = state_path("runs").join(run_name);
     if run_dir.join("discarded").exists() {
@@ -1175,10 +2369,13 @@ fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Sta
     let unit = format!("computer@{run_name}");
     let holding: BTreeSet<String> = computers.into_keys().collect();
     let runs_dir = state_path("runs");
-    let (vm_promised, agents_promised) = promised_memory_mb(&runs_dir, &holding)?;
-    let c = inspect_run_in(&runs_dir, run_name, &holding)?;
+    let (vm_promised, agents_promised) = promised_memory_mb_in(&runs_dir, &holding, index)?;
+    let def = load_definition_in(&runs_dir, run_name, index)?;
+    let c = observe_run(&run_dir, run_name, def, &holding);
+    let mut stopped_stale = false;
     if lab::has_runtime_dir(run_name) && !holding.contains(&unit) {
         lab::stop_run(run_name, None)?; // it ended by itself, and what served it is still there
+        stopped_stale = true;
     }
     let on = lab::has_runtime_dir(run_name);
     let was_used = c.is_complete() || c.agents.values().any(|r| !r.is_empty());
@@ -1186,10 +2383,13 @@ fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Sta
         return Ok(Started::Over);
     }
     let d = &c.definition;
-    let room = vm_memory_budget_mb(d)
-        <= slice_memory_max_mb("lab.slice")?.saturating_sub(vm_promised)
-        && agent_cli_memory_budget_mb(d)
-            <= slice_memory_max_mb("agents.slice")?.saturating_sub(agents_promised);
+    let room = if on {
+        false
+    } else {
+        let (lab_max_mb, agents_max_mb) = slice_memory_limits_mb()?;
+        vm_memory_budget_mb(d) <= lab_max_mb.saturating_sub(vm_promised)
+            && agent_cli_memory_budget_mb(d) <= agents_max_mb.saturating_sub(agents_promised)
+    };
     let owner = PlanOwner::read(&run_dir)?;
     // A person may use any computer that is on.
     let mine = by.is_none_or(|by| owner.as_ref().is_some_and(|o| o.plan_id == by.plan_id));
@@ -1225,15 +2425,33 @@ fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Sta
         let why = format!("{run_name} is being stopped or its evidence sealed. Try again");
         io::Error::new(io::ErrorKind::ResourceBusy, why)
     })?;
+    // Validate/apply jobs limit and systemd unit limits BEFORE removing evidence seal, claiming
+    // ownership, allocating scratch disk, or creating `/run/lab/{run}`, so any limits failure
+    // leaves the run cleanly untouched. Uses `read_regular_nofollow` to reject symlink spoofing.
+    let want_jobs_bytes = d["inkling"].to_string().into_bytes();
+    let jobs_limit_path = state_path("jobs").join(run_name).join("limit");
+    let jobs_matches = pre.jobs_limit_bytes.as_deref() == Some(want_jobs_bytes.as_slice())
+        && read_regular_nofollow(&jobs_limit_path).ok().as_deref()
+            == Some(want_jobs_bytes.as_slice());
+    if !jobs_matches {
+        prepare_jobs_limit(run_name, d)?;
+    }
+    let limits_conf = Path::new(SYSTEMD_RUNTIME_UNITS)
+        .join(format!("computer@{run_name}.service.d"))
+        .join("limits.conf");
+    let want_limits_bytes = format_systemd_limits_conf(d).into_bytes();
+    let limits_matches = !stopped_stale
+        && pre.limits_conf_bytes.as_deref() == Some(want_limits_bytes.as_slice())
+        && read_regular_nofollow(&limits_conf).ok().as_deref()
+            == Some(want_limits_bytes.as_slice());
+    if !limits_matches {
+        set_unit_limits(run_name, d)?;
+    }
     match fs::remove_file(run_dir.join(evidence::SEAL)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {} // its files may change from now on. The next line makes this durable
     }
     PlanOwner::replace(&run_dir, by)?; // before it counts as on
-    let jobs = state_path("jobs").join(run_name);
-    fs::create_dir_all(&jobs)?;
-    write_file_atomic(&jobs.join("limit"), d["inkling"].to_string().as_bytes())?;
-    give(&jobs, "agents", "agents", 0o770)?;
     let scratch = run_dir.join("scratch.img");
     // Each time, for the last start may have been cut off between the two.
     let mut create = OpenOptions::new();
@@ -1242,10 +2460,26 @@ fn start_within_memory(run_name: &str, by: Option<&PlanOwner>) -> io::Result<Sta
     give(&scratch, "computers", "computers", 0o600)?;
     let lines = Path::new(LAB_RUNTIME_ROOT).join(run_name);
     fs::create_dir(&lines)?;
+    let mut runtime_guard = RuntimeDirGuard::new(lines.clone());
     write_file_atomic(&lines.join("machine"), format_machine_env(d, n).as_bytes())?;
     give(&lines, "computers", "agents", 0o750)?;
-    set_unit_limits(run_name, d)?;
-    exec_checked("systemctl", ["start", &unit])?;
+    if let Err(err) = exec_checked("systemctl", ["start", &unit]) {
+        // Roll back any partially-started Requires= units while holding both the lab lock and
+        // per-run lock; `runtime_guard` removes `/run/lab/{run}` on return.
+        let _ = Command::new("systemctl")
+            .args([
+                "stop",
+                &unit,
+                &format!("queue@{run_name}.socket"),
+                &format!("queue@{run_name}"),
+                &format!("trace@{run_name}.socket"),
+                &format!("trace@{run_name}"),
+                &format!("net@{run_name}"),
+            ])
+            .status();
+        return Err(err);
+    }
+    runtime_guard.disarm();
     Ok(Started::On)
 }
 
@@ -1347,11 +2581,20 @@ fn give(path: &Path, user: &str, group: &str, mode: u32) -> io::Result<()> {
 fn set_unit_limits(run_name: &str, d: &Value) -> io::Result<()> {
     let unit = Path::new(SYSTEMD_RUNTIME_UNITS).join(format!("computer@{run_name}.service.d"));
     fs::create_dir_all(&unit)?;
-    write_file_atomic(
-        &unit.join("limits.conf"),
-        format_systemd_limits_conf(d).as_bytes(),
-    )?;
+    let conf_path = unit.join("limits.conf");
+    let conf_bytes = format_systemd_limits_conf(d).into_bytes();
+    if read_regular_nofollow(&conf_path).ok().as_deref() != Some(conf_bytes.as_slice()) {
+        write_file_atomic(&conf_path, &conf_bytes)?;
+    }
     let wanted = systemd_limits(d);
+    if loaded_unit_limits(run_name)? == wanted {
+        return Ok(());
+    }
+    // Coalesce concurrent `daemon-reload` calls across launch threads so one reload covers all
+    // already-written `limits.conf` drop-ins instead of hammering PID 1 in parallel.
+    let _reload = daemon_reload_lock()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if loaded_unit_limits(run_name)? == wanted {
         return Ok(());
     }
@@ -1401,6 +2644,7 @@ pub fn wait_until_ready(run_name: &str) -> io::Result<()> {
     }
     let (socket, console) = (lines.join("vsock"), lines.join("console"));
     let (began, mut next_check) = (Instant::now(), GUEST_DEATH_POLL);
+    let mut poll = PollBackoff::new(GUEST_BOOT_POLL_MIN_MS, GUEST_BOOT_POLL_MAX_MS);
     while began.elapsed() < GUEST_BOOT_TIMEOUT {
         if connect_guest_vsock(path_to_str(&socket)?, 1).is_ok() {
             return grant_agents_vsock_access(&lines);
@@ -1411,7 +2655,11 @@ pub fn wait_until_ready(run_name: &str) -> io::Result<()> {
             }
             next_check += GUEST_DEATH_POLL;
         }
-        thread::sleep(GUEST_BOOT_POLL);
+        let remaining = GUEST_BOOT_TIMEOUT.saturating_sub(began.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(poll.next_delay().min(remaining));
     }
     let said = read_console_tail(&console, 8192).unwrap_or_default();
     let last_lines = said
@@ -1426,19 +2674,62 @@ pub fn wait_until_ready(run_name: &str) -> io::Result<()> {
     Err(io_error(format!("{run_name} did not start: {last_lines}")))
 }
 
-/// Records request `n` for `agent` by atomically writing `{n}-prompt.txt` (`O_CREAT|O_EXCL|O_NOFOLLOW`).
-/// Caller holds `acquire_lab_lock()`.
-pub fn prepare_agent_request(
+/// Records request `n` for `agent` by atomically writing `{n}-prompt.txt` (`O_CREAT|O_EXCL|O_NOFOLLOW`),
+/// querying only `computer@{run_name}` (instead of enumerating every systemd unit), reusing verified
+/// `RunIndex` manifests when supplied, and optionally deferring `fsync_dir` when the caller creates
+/// `{n}.jsonl` and syncs the directory immediately after.
+///
+/// Caller holds `/srv/lab/.lock` (shared or exclusive) and the per-run lock on `runs/{run_name}`.
+pub(crate) fn prepare_agent_request_indexed(
     run_name: &str,
     agent: &str,
     n: usize,
+    index: Option<&Mutex<RunIndex>>,
+    sync_dir: bool,
 ) -> io::Result<AgentRequestSpec> {
-    let c = inspect_run(run_name)?;
+    let runs_dir = state_path("runs");
+    let dir = runs_dir.join(run_name);
+    let definition = load_definition_in(&runs_dir, run_name, index)?;
+    let active = lab::is_systemd_unit_active(&format!("computer@{run_name}"))?;
     let ready = is_ready(&Path::new(LAB_RUNTIME_ROOT).join(run_name))?;
     let agents_uid = lab::lookup_uid("agents")?;
     let agents_gid = lab::lookup_gid("agents")?;
+    let mut agents = BTreeMap::new();
+    for a in definition["agents"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(a, _)| a)
+    {
+        let mut requests = Vec::new();
+        if a == agent {
+            let trace = agent_trace_dir(&dir, a);
+            while dir
+                .join(format!("conversations/{a}/{}-prompt.txt", requests.len() + 1))
+                .exists()
+            {
+                let k = requests.len() + 1;
+                let exit_path = trace.join(format!("{a}-{k}.exit"));
+                requests.push(
+                    match fs::read_to_string(&exit_path).map(|s| s.trim().parse::<i64>()) {
+                        Ok(Ok(0)) => RequestState::Finished,
+                        Ok(Ok(code)) => RequestState::Failed(code),
+                        _ => RequestState::Unknown,
+                    },
+                );
+            }
+        }
+        agents.insert(a.clone(), requests);
+    }
+    let c = ComputerRun {
+        run: run_name.into(),
+        active,
+        share_active: false,
+        definition,
+        agents,
+    };
     prepare_agent_request_in(
-        &state_path("runs"),
+        &runs_dir,
         run_name,
         agent,
         n,
@@ -1446,6 +2737,7 @@ pub fn prepare_agent_request(
         ready,
         agents_uid,
         agents_gid,
+        sync_dir,
     )
 }
 
@@ -1459,6 +2751,7 @@ fn prepare_agent_request_in(
     ready: bool,
     agents_uid: u32,
     agents_gid: u32,
+    sync_dir: bool,
 ) -> io::Result<AgentRequestSpec> {
     let d = &c.definition;
     let asked = c
@@ -1525,7 +2818,9 @@ fn prepare_agent_request_in(
         }
     }
     f.sync_all()?;
-    fsync_dir(&folder)?;
+    if sync_dir {
+        fsync_dir(&folder)?;
+    }
 
     let inherited_native =
         fs::symlink_metadata(folder.join("native")).is_ok_and(|m| m.is_dir());
@@ -1810,13 +3105,13 @@ mod tests {
             agents: BTreeMap::from([("second".to_owned(), vec![])]),
         };
         let req1 =
-            prepare_agent_request_in(&runs_dir, "r0002", "second", 1, &run, true, uid, gid)
+            prepare_agent_request_in(&runs_dir, "r0002", "second", 1, &run, true, uid, gid, true)
                 .unwrap();
         assert!(!req1.continues, "new child agent must NOT continue incompatible parent session");
         // Second request within the same run still continues.
         run.agents.insert("second".to_owned(), vec![RequestState::Finished]);
         let req2 =
-            prepare_agent_request_in(&runs_dir, "r0002", "second", 2, &run, true, uid, gid)
+            prepare_agent_request_in(&runs_dir, "r0002", "second", 2, &run, true, uid, gid, true)
                 .unwrap();
         assert!(req2.continues, "n > 1 within the same run must still continue");
     }
@@ -1851,7 +3146,7 @@ mod tests {
             agents: BTreeMap::from([("first".to_owned(), vec![])]),
         };
         let req1 =
-            prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true, uid, gid).unwrap();
+            prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true, uid, gid, true).unwrap();
         assert!(req1.continues, "same-name same-CLI agent must continue parent session");
     }
 
@@ -1892,11 +3187,11 @@ mod tests {
             agents: BTreeMap::from([("first".to_owned(), vec![])]),
         };
         let req1 =
-            prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true, uid, gid).unwrap();
+            prepare_agent_request_in(&runs_dir, "r0002", "first", 1, &run, true, uid, gid, true).unwrap();
         assert!(!req1.continues, "same-name different-CLI agent must NOT continue");
         run.agents.insert("first".to_owned(), vec![RequestState::Finished]);
         let req2 =
-            prepare_agent_request_in(&runs_dir, "r0002", "first", 2, &run, true, uid, gid).unwrap();
+            prepare_agent_request_in(&runs_dir, "r0002", "first", 2, &run, true, uid, gid, true).unwrap();
         assert!(req2.continues, "n > 1 within the same run must still continue");
     }
 
@@ -1944,7 +3239,7 @@ mod tests {
             agents: BTreeMap::from([("i".to_owned(), vec![]), ("d".to_owned(), vec![])]),
         };
         let sampled =
-            prepare_agent_request_in(&runs_dir, "r0001", "i", 1, &run, true, uid, gid).unwrap();
+            prepare_agent_request_in(&runs_dir, "r0001", "i", 1, &run, true, uid, gid, true).unwrap();
         assert_eq!(sampled.sample, 3);
         assert_eq!(sampled.temperature, Some(0.6));
         assert_eq!(sampled.top_p, Some(0.95));
@@ -1952,7 +3247,7 @@ mod tests {
         assert_eq!(sampled.seed, Some(99));
 
         let default =
-            prepare_agent_request_in(&runs_dir, "r0001", "d", 1, &run, true, uid, gid).unwrap();
+            prepare_agent_request_in(&runs_dir, "r0001", "d", 1, &run, true, uid, gid, true).unwrap();
         assert_eq!(default.sample, 3);
         assert_eq!(default.temperature, None);
         assert_eq!(default.top_p, None);
@@ -2260,5 +3555,313 @@ mod tests {
         fs::write(runs.join("r10000/discarded"), "").unwrap();
         assert!(index.inspect_one_in(runs, "r10000", &on).unwrap().is_none());
         assert!(index.inspect_one_in(runs, "r99999", &on).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_slice_memory_limits_mb_parses_combined_show_and_fails_closed() {
+        let std_out = "Id=lab.slice\nMemoryMax=38654705664\n\nId=agents.slice\nMemoryMax=12884901888\n";
+        assert_eq!(parse_slice_memory_limits_mb(std_out).unwrap(), (36 * 1024, 12 * 1024));
+
+        // Contiguous stanzas without blank separator, reversed order, and MemoryMax before Id are handled.
+        let compact = "Id=agents.slice\nMemoryMax=12884901888\nId=lab.slice\nMemoryMax=38654705664\n";
+        assert_eq!(parse_slice_memory_limits_mb(compact).unwrap(), (36 * 1024, 12 * 1024));
+
+        for bad in [
+            "",
+            "Id=lab.slice\nMemoryMax=infinity\n\nId=agents.slice\nMemoryMax=12884901888\n",
+            "Id=lab.slice\nMemoryMax=38654705664\n",
+            "Id=agents.slice\nMemoryMax=12884901888\n",
+            "Id=lab.slice\nMemoryMax=38654705664\n\nId=lab.slice\nMemoryMax=38654705664\n\nId=agents.slice\nMemoryMax=12884901888\n",
+            "Id=make.slice\nMemoryMax=6442450944\n",
+            "MemoryMax=38654705664\n",
+        ] {
+            assert!(parse_slice_memory_limits_mb(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn shared_and_exclusive_lab_locks_allow_parallel_readers_and_exclude_writers() {
+        let dir = TempDir::new("rw-flock");
+        let path = dir.0.join(".lock");
+
+        // 8 concurrent shared holders must all enter simultaneously without blocking one another.
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        thread::scope(|s| {
+            for _ in 0..8 {
+                let p = path.clone();
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let _sh = lock_file_op(&p, libc::LOCK_SH).unwrap().expect("shared lock");
+                    b.wait();
+                    assert!(
+                        lock_file(&p, libc::LOCK_NB).unwrap().is_none(),
+                        "exclusive lock must be blocked while shared locks are held"
+                    );
+                });
+            }
+        });
+
+        // Dropping one shared lock does not release another shared holder's lock.
+        let sh1 = lock_file_op(&path, libc::LOCK_SH).unwrap().unwrap();
+        let sh2 = lock_file_op(&path, libc::LOCK_SH).unwrap().unwrap();
+        assert!(lock_file(&path, libc::LOCK_NB).unwrap().is_none());
+        drop(sh1);
+        assert!(lock_file(&path, libc::LOCK_NB).unwrap().is_none());
+        drop(sh2);
+
+        // Once all shared holders drop, exclusive lock succeeds and blocks shared lock.
+        let ex = lock_file(&path, libc::LOCK_NB).unwrap().expect("exclusive lock");
+        assert!(lock_file_op(&path, libc::LOCK_SH | libc::LOCK_NB).unwrap().is_none());
+        drop(ex);
+        assert!(lock_file_op(&path, libc::LOCK_SH | libc::LOCK_NB).unwrap().is_some());
+    }
+
+    #[test]
+    fn build_slots_pipeline_16_threads_strictly_bounds_8_and_wakes_immediately() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = TempDir::new("slots-pipeline-16");
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let wave1_ready = Arc::new(std::sync::Barrier::new(BUILD_SLOTS));
+        let wave1_release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let wake_latencies = Mutex::new(Vec::new());
+        let drop_time = Mutex::new(None::<Instant>);
+
+        thread::scope(|s| {
+            // Spawn 8 wave-1 holders that pin all BUILD_SLOTS simultaneously.
+            for _ in 0..BUILD_SLOTS {
+                let d = dir.0.clone();
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let ready = Arc::clone(&wave1_ready);
+                let release = Arc::clone(&wave1_release);
+                let drop_time = &drop_time;
+                s.spawn(move || {
+                    let (_n, flock) = BuildSlot::acquire_slot_in(&d).unwrap();
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    ready.wait();
+                    let (mu, cv) = &*release;
+                    let mut go = mu.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                    drop(go);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    {
+                        let mut dt = drop_time.lock().unwrap();
+                        if dt.is_none() {
+                            *dt = Some(Instant::now());
+                        }
+                    }
+                    drop(flock);
+                    notify_build_slot_freed();
+                });
+            }
+
+            // Wait until all 8 slots are held before spawning wave 2 so wave 2 must block.
+            while active.load(Ordering::SeqCst) < BUILD_SLOTS {
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            let mut wave2 = Vec::new();
+            for _ in 0..BUILD_SLOTS {
+                let d = dir.0.clone();
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let wake_latencies = &wake_latencies;
+                let drop_time = &drop_time;
+                wave2.push(s.spawn(move || {
+                    let (_n, flock) = BuildSlot::acquire_slot_in(&d).unwrap();
+                    if let Some(t0) = *drop_time.lock().unwrap() {
+                        wake_latencies.lock().unwrap().push(t0.elapsed());
+                    }
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(5));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    drop(flock);
+                    notify_build_slot_freed();
+                }));
+            }
+
+            // Let wave-2 threads enter wait_timeout, then release wave 1.
+            thread::sleep(Duration::from_millis(15));
+            {
+                let (mu, cv) = &*wave1_release;
+                *mu.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            for t in wave2 {
+                t.join().unwrap();
+            }
+        });
+
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            BUILD_SLOTS,
+            "concurrent build slots must reach and never exceed BUILD_SLOTS ({BUILD_SLOTS})"
+        );
+        let latencies = wake_latencies.into_inner().unwrap();
+        assert_eq!(latencies.len(), BUILD_SLOTS);
+        let first_wake = *latencies.iter().min().unwrap();
+        assert!(
+            first_wake < Duration::from_millis(20),
+            "wave 2 should wake promptly via condvar instead of 50ms poll (got {first_wake:?})"
+        );
+    }
+
+    #[test]
+    fn promised_memory_indexed_matches_unindexed_and_detects_edits() {
+        let tmp = TempDir::new("promised-indexed");
+        let runs = &tmp.0;
+        for (run, memory) in [("r0001", 1), ("r0002", 2), ("r0003", 4)] {
+            write_run(runs, run, memory, None);
+        }
+        // Discarded run that is still active in systemd MUST still count toward promised memory.
+        fs::write(runs.join("r0002/discarded"), "").unwrap();
+
+        let on = units(&["computer@r0001", "computer@r0002", "computer@r0003"]);
+        let index = Mutex::new(RunIndex::default());
+        let expected = promised_memory_mb(runs, &on).unwrap();
+        assert_eq!(promised_memory_mb_in(runs, &on, Some(&index)).unwrap(), expected);
+        // Second call hits warm RunIndex cache with identical result.
+        assert_eq!(promised_memory_mb_in(runs, &on, Some(&index)).unwrap(), expected);
+
+        // Editing r0001/manifest.json must be observed by the cached RunIndex via ManifestIdentity.
+        let m1 = runs.join("r0001/manifest.json");
+        let updated = fs::read_to_string(&m1).unwrap().replace("\"memory\":1", "\"memory\":3");
+        fs::write(&m1, updated).unwrap();
+        assert_eq!(
+            promised_memory_mb_in(runs, &on, Some(&index)).unwrap(),
+            promised_memory_mb(runs, &on).unwrap()
+        );
+
+        // Replacing manifest with a symlink or removing it must fail closed.
+        fs::remove_file(runs.join("r0003/manifest.json")).unwrap();
+        assert!(promised_memory_mb_in(runs, &on, Some(&index)).is_err());
+    }
+
+    #[test]
+    fn parse_slice_memory_limits_mb_rejects_duplicate_unbounded_and_missing() {
+        let valid = "Id=lab.slice\nMemoryMax=4294967296\n\nId=agents.slice\nMemoryMax=2147483648\n";
+        assert_eq!(parse_slice_memory_limits_mb(valid).unwrap(), (4096, 2048));
+
+        let dup_mem = "Id=lab.slice\nMemoryMax=4294967296\nMemoryMax=4294967296\n\nId=agents.slice\nMemoryMax=2147483648\n";
+        assert!(parse_slice_memory_limits_mb(dup_mem).is_err());
+
+        let unbounded = format!(
+            "Id=lab.slice\nMemoryMax={}\n\nId=agents.slice\nMemoryMax=2147483648\n",
+            u64::MAX
+        );
+        assert!(parse_slice_memory_limits_mb(&unbounded).is_err());
+
+        let missing = "Id=lab.slice\nMemoryMax=4294967296\n";
+        assert!(parse_slice_memory_limits_mb(missing).is_err());
+
+        let dup_slice = "Id=lab.slice\nMemoryMax=4294967296\n\nId=lab.slice\nMemoryMax=4294967296\n\nId=agents.slice\nMemoryMax=2147483648\n";
+        assert!(parse_slice_memory_limits_mb(dup_slice).is_err());
+    }
+
+    #[test]
+    fn run_index_bounds_cached_definitions_and_prunes_vanished_runs_in_find() {
+        let tmp = TempDir::new("run-index-arena");
+        let runs = &tmp.0;
+        let total = MAX_CACHED_DEFINITIONS + 24;
+        let mut ids = Vec::with_capacity(total);
+        for i in 1..=total {
+            let run = format!("r{i:04}");
+            let def = json!({"sample": i, "memory": 1, "agents": {}});
+            let dir = runs.join(&run);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("manifest.json"), json!({"definition": def}).to_string()).unwrap();
+            ids.push((run, computer_id(&def)));
+        }
+
+        let mut idx = RunIndex::default();
+        // scan_in returns all runs while bounding retained parsed definitions to MAX_CACHED_DEFINITIONS.
+        let scanned = idx.scan_in(runs, &BTreeSet::new()).unwrap();
+        assert_eq!(scanned.len(), total);
+        assert_eq!(idx.manifests.len(), total);
+        assert!(
+            idx.cached_definitions <= MAX_CACHED_DEFINITIONS,
+            "cached definitions {} exceeded cap {}",
+            idx.cached_definitions,
+            MAX_CACHED_DEFINITIONS
+        );
+
+        // Even an evicted early run reloads transparently on definition_in and stays findable via find_in.
+        let (first_run, first_cid) = &ids[0];
+        let def = idx.definition_in(runs, first_run).unwrap();
+        assert_eq!(def["sample"], 1);
+        assert!(idx.cached_definitions <= MAX_CACHED_DEFINITIONS);
+        assert_eq!(idx.find_in(runs, first_cid, None).unwrap().as_deref(), Some(first_run.as_str()));
+
+        // Deleting or discarding runs is pruned on the next find_in pass.
+        fs::remove_dir_all(runs.join(&ids[1].0)).unwrap();
+        fs::write(runs.join(&ids[2].0).join("discarded"), "").unwrap();
+        assert_eq!(idx.find_in(runs, &ids[1].1, None).unwrap(), None);
+        assert_eq!(idx.find_in(runs, &ids[2].1, None).unwrap(), None);
+        assert!(!idx.manifests.contains_key(&ids[1].0));
+        assert!(!idx.manifests.contains_key(&ids[2].0));
+        assert_eq!(idx.manifests.len(), total - 2);
+    }
+
+    #[test]
+    fn read_regular_nofollow_rejects_symlinks() {
+        let tmp = TempDir::new("read-nofollow");
+        let real = tmp.0.join("real");
+        let link = tmp.0.join("link");
+        fs::write(&real, b"hello").unwrap();
+        symlink(&real, &link).unwrap();
+        assert_eq!(read_regular_nofollow(&real).unwrap(), b"hello");
+        assert!(read_regular_nofollow(&link).is_err());
+    }
+
+    #[test]
+    fn board_port_conf_and_busctl_parser_validate_exact_bind_and_env() {
+        let group_hex = "a".repeat(64);
+        let spec = BoardPortSpec {
+            group16: "a".repeat(16),
+            group_hex: group_hex.clone(),
+            member: "alice".to_owned(),
+            attempt: 3,
+            mode: "live".to_owned(),
+        };
+        let conf = format_board_port_conf(&spec).unwrap();
+        assert_eq!(
+            conf,
+            format!(
+                "[Service]\nBindPaths=/srv/lab/boards/{0}\nEnvironment=BOARD_DIR=/srv/lab/boards/{0} BOARD_MEMBER=alice BOARD_ATTEMPT=3 BOARD_GROUP={1} BOARD_MODE=live\n",
+                spec.group16, group_hex
+            )
+        );
+
+        let good_busctl = format!(
+            "a(ssbt) 1 \"/srv/lab/boards/{0}\" \"/srv/lab/boards/{0}\" false 0\nas 5 \"BOARD_DIR=/srv/lab/boards/{0}\" \"BOARD_MEMBER=alice\" \"BOARD_ATTEMPT=3\" \"BOARD_GROUP={1}\" \"BOARD_MODE=live\"\n",
+            spec.group16, group_hex
+        );
+        assert!(parse_busctl_board_port(&good_busctl, &spec).unwrap());
+
+        // Empty / unloaded properties must return Ok(false).
+        assert!(!parse_busctl_board_port("a(ssbt) 0\nas 0\n", &spec).unwrap());
+        // Sibling board bind path or extra bind path must NOT match.
+        let extra_bind = format!(
+            "a(ssbt) 2 \"/srv/lab/boards/{0}\" \"/srv/lab/boards/{0}\" false 0 \"/srv/lab/boards/{2}\" \"/srv/lab/boards/{2}\" false 0\nas 5 \"BOARD_DIR=/srv/lab/boards/{0}\" \"BOARD_MEMBER=alice\" \"BOARD_ATTEMPT=3\" \"BOARD_GROUP={1}\" \"BOARD_MODE=live\"\n",
+            spec.group16, group_hex, "b".repeat(16)
+        );
+        assert!(!parse_busctl_board_port(&extra_bind, &spec).unwrap());
+        // Wrong attempt must NOT match.
+        let wrong_attempt = good_busctl.replace("BOARD_ATTEMPT=3", "BOARD_ATTEMPT=2");
+        assert!(!parse_busctl_board_port(&wrong_attempt, &spec).unwrap());
+        // Extra conflicting BOARD_* env var must NOT match.
+        let extra_env = format!(
+            "a(ssbt) 1 \"/srv/lab/boards/{0}\" \"/srv/lab/boards/{0}\" false 0\nas 6 \"BOARD_DIR=/srv/lab/boards/{0}\" \"BOARD_MEMBER=alice\" \"BOARD_ATTEMPT=3\" \"BOARD_GROUP={1}\" \"BOARD_MODE=live\" \"BOARD_EXTRA=1\"\n",
+            spec.group16, group_hex
+        );
+        assert!(!parse_busctl_board_port(&extra_env, &spec).unwrap());
     }
 }

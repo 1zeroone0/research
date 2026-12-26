@@ -1,24 +1,28 @@
 //! Inside a computer. Commands run as `WORK_UID`, so they cannot touch this daemon or the eBPF trace.
 //! The host reaches vsock port 1 (peer CID strictly verified == `VMADDR_CID_HOST`).
-//! From inside, vsock port 2 submits Inkling jobs and vsock port 3 streams the kernel eBPF trace once.
+//! From inside, vsock port 2 submits Inkling jobs, vsock port 3 streams the kernel eBPF trace once,
+//! and vsock port 4 speaks `rsc-board/1` when the host attaches a board socket for this run.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use lab_primitives::{
-    io_error, is_valid_checkpoint_name, is_valid_filename_component, is_valid_relative_subpath,
+    board::{
+        derived_post_key, is_valid_board_name, parse_strict_json, to_canonical_json,
+        BoardWireRequest, MAX_BOARD_REPLY_BYTES,
+    },
+    encode_hex, invalid_data_error, io_error, is_valid_checkpoint_name,
+    is_valid_filename_component, is_valid_relative_subpath, sha256, MAX_REQUESTS_PER_AGENT,
 };
 #[cfg(target_os = "linux")]
 use lab_primitives::{
     read_frame, read_json_line, read_truncated_excerpt, wait_process_group_timeout, write_frame,
     MAX_JOB_PAYLOAD_BYTES, WORK_GID, WORK_UID,
 };
-use serde_json::Value;
-#[cfg(target_os = "linux")]
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     ffi::CString,
     fmt::Write as FmtWrite,
     fs::File,
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
@@ -31,7 +35,6 @@ use std::{
     collections::HashSet,
     ffi::CStr,
     fs::{self, OpenOptions},
-    io::{BufReader, Read},
     net::Shutdown,
     os::unix::{
         fs::OpenOptionsExt,
@@ -61,6 +64,19 @@ pub const TRACE_EVENT_EXIT: u8 = 2;
 pub const TRACE_EVENT_OPEN: u8 = 3;
 pub const TRACE_EVENT_TCP: u8 = 4;
 pub const TRACE_EVENT_UDP: u8 = 5;
+
+pub const BOARD_VSOCK_PORT: u32 = 4;
+pub const MAX_BOARD_BODY_BYTES: u64 = 65_536;
+pub const MAX_BOARD_TURN: u64 = MAX_REQUESTS_PER_AGENT as u64;
+
+pub const BOARD_HELP_TEXT: &str = "\
+board read [--after I]                               posts you can see: number, sender, channel, size, sha256 (large output can be redirected to a file)
+board get I [--raw] > FILE                           exact bytes (tool output is cut at 30,000 bytes, so use a file; refuses TTY unless --raw)
+board post CHANNEL FILE [--key N] [--turn T]         publish 1..65536 bytes (FILE='-' for stdin; --turn defaults to $BOARD_TURN); repeating the same post is safe
+
+The list is fixed while your turn runs. Newer posts appear in your next turn, if you have one.
+Numbers are private to you. To refer to a post, quote its sha256.
+Limits for the whole run: 16 posts, 256 calls. read and get count as calls; calls equal to remaining posts are reserved for post.";
 
 #[cfg(target_os = "linux")]
 pub const TRACE_FLUSH_THRESHOLD_BYTES: usize = 128 * 1024;
@@ -245,6 +261,7 @@ pub(crate) struct CommandRequest<'a> {
     pub command: &'a str,
     pub name: &'a str,
     pub timeout: Option<Duration>,
+    pub board_turn: Option<u64>,
 }
 
 /// Validates a host vsock:1 command request BEFORE spawning anything.
@@ -284,10 +301,22 @@ pub(crate) fn parse_command_request(v: &Value) -> Result<CommandRequest<'_>, Str
         };
         Some(Duration::from_secs(secs))
     };
+    let board_turn = match v.get("board_turn") {
+        None | Some(Value::Null) => None,
+        Some(t) => match t.as_u64() {
+            Some(turn) if (1..=MAX_BOARD_TURN).contains(&turn) => Some(turn),
+            _ => {
+                return Err(format!(
+                    "invalid board_turn: must be an integer between 1 and {MAX_BOARD_TURN}"
+                ));
+            }
+        },
+    };
     Ok(CommandRequest {
         command,
         name,
         timeout,
+        board_turn,
     })
 }
 
@@ -1072,6 +1101,9 @@ pub fn handle_host_vsock_request(conn: &VsockStream) -> io::Result<Value> {
         .stdin(Stdio::null())
         .stdout(stdout_file)
         .stderr(file);
+    if let Some(turn) = req.board_turn {
+        c.env("BOARD_TURN", turn.to_string());
+    }
 
     let child = {
         let mut owned = managed_pids().lock().unwrap();
@@ -1295,14 +1327,412 @@ pub fn run_guest_model_cli(args: &[String]) -> io::Result<i32> {
     Ok(head["exit"].as_i64().unwrap_or(75) as i32)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BoardCliCommand {
+    Help,
+    Read {
+        after: u64,
+    },
+    Get {
+        i: u64,
+        allow_raw_tty: bool,
+    },
+    Post {
+        channel: String,
+        file: String,
+        key: Option<u64>,
+        turn: u64,
+    },
+}
+
+fn parse_board_u64_arg(label: &str, s: &str) -> io::Result<u64> {
+    s.parse::<u64>()
+        .map_err(|_| invalid_data_error(format!("invalid {label}: {s}")))
+}
+
+fn emit_board_json_err(stderr: &mut impl Write, code: &str, msg: &str) {
+    let payload = json!({
+        "ok": false,
+        "error": code,
+        "message": msg,
+    });
+    if let Ok(s) = to_canonical_json(&payload) {
+        let _ = writeln!(stderr, "{s}");
+    } else {
+        let _ = writeln!(stderr, "{{\"error\":\"internal\",\"ok\":false}}");
+    }
+    let _ = stderr.flush();
+}
+
+/// Parses and validates `board read|get|post|--help` CLI arguments before any file read or dial.
+pub(crate) fn parse_board_cli_args(
+    args: &[String],
+    env_turn: Option<&str>,
+) -> io::Result<BoardCliCommand> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match &words[..] {
+        [] | ["-h"] | ["--help"] | ["help"] => Ok(BoardCliCommand::Help),
+        ["read"] => Ok(BoardCliCommand::Read { after: 0 }),
+        ["read", "--after", val] => Ok(BoardCliCommand::Read {
+            after: parse_board_u64_arg("--after", val)?,
+        }),
+        ["read", ..] => Err(io_error("usage: board read [--after <u64>]")),
+        ["get", idx_s] => Ok(BoardCliCommand::Get {
+            i: parse_board_u64_arg("index", idx_s)?,
+            allow_raw_tty: false,
+        }),
+        ["get", idx_s, "--raw"] | ["get", "--raw", idx_s] => Ok(BoardCliCommand::Get {
+            i: parse_board_u64_arg("index", idx_s)?,
+            allow_raw_tty: true,
+        }),
+        ["get", ..] => Err(io_error("usage: board get <i:u64> [--raw]")),
+        ["post", channel, file_arg, rest @ ..] => {
+            if !is_valid_board_name(channel) {
+                return Err(invalid_data_error(format!("invalid channel name: {channel}")));
+            }
+            if file_arg.is_empty() {
+                return Err(invalid_data_error("post file path must not be empty"));
+            }
+            let mut explicit_key = None;
+            let mut explicit_turn = None;
+            let mut idx = 0;
+            while idx < rest.len() {
+                match rest[idx] {
+                    "--key" if explicit_key.is_none() && idx + 1 < rest.len() => {
+                        explicit_key = Some(parse_board_u64_arg("--key", rest[idx + 1])?);
+                        idx += 2;
+                    }
+                    "--turn" if explicit_turn.is_none() && idx + 1 < rest.len() => {
+                        explicit_turn = Some(parse_board_u64_arg("--turn", rest[idx + 1])?);
+                        idx += 2;
+                    }
+                    _ => {
+                        return Err(io_error(
+                            "usage: board post <channel> <file> [--key <u64>] [--turn <u64>]",
+                        ));
+                    }
+                }
+            }
+            let turn = match explicit_turn {
+                Some(t) => t,
+                None => match env_turn {
+                    Some(s) if !s.is_empty() => parse_board_u64_arg("BOARD_TURN", s)?,
+                    _ => {
+                        return Err(invalid_data_error(
+                            "missing --turn and BOARD_TURN is not set",
+                        ));
+                    }
+                },
+            };
+            Ok(BoardCliCommand::Post {
+                channel: (*channel).to_owned(),
+                file: (*file_arg).to_owned(),
+                key: explicit_key,
+                turn,
+            })
+        }
+        ["post", ..] => Err(io_error(
+            "usage: board post <channel> <file> [--key <u64>] [--turn <u64>]",
+        )),
+        _ => Err(io_error("invalid board arguments; run 'board --help'")),
+    }
+}
+
+/// Reads bounded payload (`<= 65537` bytes) BEFORE dialing `vsock:4`.
+/// Returns `(declared_bytes, wire_body)`: if `declared_bytes > 65536`, `wire_body` is empty so
+/// host `BoardCore` records `Refused { TooLarge }` cleanly without moving unbounded bytes.
+pub(crate) fn read_post_payload_from(
+    file_arg: &str,
+    stdin: &mut impl Read,
+) -> io::Result<(u64, Vec<u8>)> {
+    if file_arg == "-" {
+        let mut body = Vec::new();
+        Read::by_ref(stdin)
+            .take(MAX_BOARD_BODY_BYTES.saturating_add(1))
+            .read_to_end(&mut body)?;
+        let len = body.len() as u64;
+        if len > MAX_BOARD_BODY_BYTES {
+            return Ok((len, Vec::new()));
+        }
+        return Ok((len, body));
+    }
+    let f = File::open(file_arg)?;
+    let meta = f.metadata()?;
+    if meta.is_file() && meta.len() > MAX_BOARD_BODY_BYTES {
+        return Ok((meta.len(), Vec::new()));
+    }
+    let mut body = Vec::new();
+    f.take(MAX_BOARD_BODY_BYTES.saturating_add(1))
+        .read_to_end(&mut body)?;
+    let len = body.len() as u64;
+    if len > MAX_BOARD_BODY_BYTES {
+        return Ok((len, Vec::new()));
+    }
+    Ok((len, body))
+}
+
+struct BoardRawReply {
+    header_line: Vec<u8>,
+    header_val: Value,
+    ok: bool,
+    body: Vec<u8>,
+}
+
+fn read_board_wire_reply(stream: impl Read) -> io::Result<BoardRawReply> {
+    let mut reader = BufReader::new(stream);
+    let mut header_line = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_BOARD_REPLY_BYTES)
+        .read_until(b'\n', &mut header_line)?;
+    if header_line.is_empty() || !header_line.ends_with(b"\n") {
+        return Err(invalid_data_error(
+            "board reply header missing newline or exceeded 128 KiB limit",
+        ));
+    }
+    let header_body = &header_line[..header_line.len() - 1];
+    if header_body.contains(&b'\r') {
+        return Err(invalid_data_error("board reply header contains CR"));
+    }
+    let header_str = std::str::from_utf8(header_body)
+        .map_err(|_| invalid_data_error("board reply header is not valid UTF-8"))?;
+    let header_val = parse_strict_json(header_str)?;
+    let obj = header_val
+        .as_object()
+        .ok_or_else(|| invalid_data_error("board reply header must be a JSON object"))?;
+    let ok = obj
+        .get("ok")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid_data_error("board reply missing boolean 'ok'"))?;
+    let body_bytes = obj
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid_data_error("board reply missing unsigned 'bytes'"))?;
+    if (header_line.len() as u64).saturating_add(body_bytes) > MAX_BOARD_REPLY_BYTES {
+        return Err(invalid_data_error(
+            "board reply exceeds 128 KiB total frame ceiling",
+        ));
+    }
+    if !ok {
+        if body_bytes != 0 {
+            return Err(invalid_data_error(
+                "board error reply must have zero body bytes",
+            ));
+        }
+        if obj.get("error").and_then(Value::as_str).is_none() {
+            return Err(invalid_data_error("board error reply missing 'error' code"));
+        }
+    }
+    let mut body = if body_bytes > 0 {
+        Vec::with_capacity((body_bytes as usize).min(MAX_BOARD_BODY_BYTES as usize))
+    } else {
+        Vec::new()
+    };
+    if body_bytes > 0 {
+        let got = reader.by_ref().take(body_bytes).read_to_end(&mut body)? as u64;
+        if got != body_bytes {
+            return Err(invalid_data_error(format!(
+                "truncated board reply body: expected {body_bytes} bytes, got {got}"
+            )));
+        }
+    }
+    Ok(BoardRawReply {
+        header_line,
+        header_val,
+        ok,
+        body,
+    })
+}
+
+fn exchange_board_wire_frame<S: Read + Write>(
+    mut stream: S,
+    header: &[u8],
+    body: &[u8],
+) -> io::Result<BoardRawReply> {
+    stream.write_all(header)?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()?;
+    read_board_wire_reply(stream)
+}
+
+pub(crate) fn execute_board_cli<S: Read + Write>(
+    cmd: BoardCliCommand,
+    stdin: &mut impl Read,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+    stdout_is_tty: bool,
+    dial: impl FnOnce() -> io::Result<S>,
+) -> io::Result<i32> {
+    match cmd {
+        BoardCliCommand::Help => {
+            writeln!(stdout, "{BOARD_HELP_TEXT}")?;
+            stdout.flush()?;
+            Ok(0)
+        }
+        BoardCliCommand::Read { after } => {
+            let hdr = BoardWireRequest::Read { after }.encode_header_line()?;
+            let stream = dial()?;
+            let reply = exchange_board_wire_frame(stream, &hdr, b"")?;
+            if reply.ok {
+                if !reply.body.is_empty() {
+                    return Err(invalid_data_error(
+                        "board read reply had unexpected body bytes",
+                    ));
+                }
+                if !reply.header_val["entries"].is_array()
+                    || !reply.header_val["turn"].is_u64()
+                    || !reply.header_val["write"].is_array()
+                {
+                    return Err(invalid_data_error(
+                        "board read reply missing expected fields",
+                    ));
+                }
+                if let Some(rest) = reply.header_line.strip_prefix(b"{\"bytes\":0,") {
+                    stdout.write_all(b"{")?;
+                    stdout.write_all(rest)?;
+                } else {
+                    let mut obj = reply.header_val.as_object().cloned().unwrap_or_default();
+                    obj.remove("bytes");
+                    let s = to_canonical_json(&Value::Object(obj))?;
+                    stdout.write_all(s.as_bytes())?;
+                    stdout.write_all(b"\n")?;
+                }
+                stdout.flush()?;
+                Ok(0)
+            } else {
+                stdout.write_all(&reply.header_line)?;
+                stdout.flush()?;
+                Ok(1)
+            }
+        }
+        BoardCliCommand::Get { i, allow_raw_tty } => {
+            // Refuse raw peer bytes to a TTY unless `--raw` is explicit BEFORE dialing vsock:4!
+            if !allow_raw_tty && stdout_is_tty {
+                emit_board_json_err(
+                    stderr,
+                    "tty_refused",
+                    "stdout is a terminal; redirect to a file (get I > FILE) or pass --raw",
+                );
+                return Ok(1);
+            }
+            let hdr = BoardWireRequest::Get { i }.encode_header_line()?;
+            let stream = dial()?;
+            let reply = exchange_board_wire_frame(stream, &hdr, b"")?;
+            if reply.ok {
+                if reply.body.is_empty() || reply.body.len() as u64 > MAX_BOARD_BODY_BYTES {
+                    return Err(invalid_data_error(
+                        "board get reply body length out of range (1..=65536)",
+                    ));
+                }
+                stdout.write_all(&reply.body)?;
+                stdout.flush()?;
+                Ok(0)
+            } else {
+                stderr.write_all(&reply.header_line)?;
+                stderr.flush()?;
+                Ok(1)
+            }
+        }
+        BoardCliCommand::Post {
+            channel,
+            file,
+            key: explicit_key,
+            turn,
+        } => {
+            // Read bounded payload (<= 65537 B) BEFORE dialing vsock:4!
+            let (declared_bytes, wire_body) = read_post_payload_from(&file, stdin)?;
+            let key = match explicit_key {
+                Some(k) => k,
+                None if declared_bytes > MAX_BOARD_BODY_BYTES => {
+                    derived_post_key(&channel, &declared_bytes.to_le_bytes())
+                }
+                None => derived_post_key(&channel, &wire_body),
+            };
+            let hdr = BoardWireRequest::Post {
+                channel,
+                key,
+                turn,
+                bytes: declared_bytes,
+            }
+            .encode_header_line()?;
+            let stream = dial()?;
+            let reply = exchange_board_wire_frame(stream, &hdr, &wire_body)?;
+            if reply.ok {
+                if !reply.body.is_empty() {
+                    return Err(invalid_data_error(
+                        "board post reply had unexpected body bytes",
+                    ));
+                }
+                if declared_bytes == 0 || declared_bytes > MAX_BOARD_BODY_BYTES {
+                    return Err(invalid_data_error(
+                        "board server accepted out-of-range post payload",
+                    ));
+                }
+                if reply.header_val.get("key").and_then(Value::as_u64) != Some(key) {
+                    return Err(invalid_data_error(
+                        "board post reply key did not match request key",
+                    ));
+                }
+                let out = to_canonical_json(&json!({
+                    "ok": true,
+                    "key": key,
+                    "bytes": declared_bytes,
+                    "sha256": encode_hex(&sha256(&wire_body)),
+                }))?;
+                writeln!(stdout, "{out}")?;
+                stdout.flush()?;
+                Ok(0)
+            } else {
+                stdout.write_all(&reply.header_line)?;
+                stdout.flush()?;
+                Ok(1)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn run_guest_board_cli(args: &[String]) -> io::Result<i32> {
+    let env_turn = std::env::var("BOARD_TURN").ok();
+    // SAFETY: isatty on STDOUT_FILENO is a pure POSIX query with no pointer arguments.
+    let stdout_is_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) != 0 };
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let mut stderr = io::stderr().lock();
+    let res = parse_board_cli_args(args, env_turn.as_deref()).and_then(|cmd| {
+        execute_board_cli(
+            cmd,
+            &mut stdin,
+            &mut stdout,
+            &mut stderr,
+            stdout_is_tty,
+            || VsockStream::connect_with_cid_port(VMADDR_CID_HOST, BOARD_VSOCK_PORT),
+        )
+    });
+    match res {
+        Ok(code) => Ok(code),
+        Err(e) => {
+            emit_board_json_err(&mut stderr, "error", &e.to_string());
+            Ok(1)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lab_primitives::WORK_UID;
-    use serde_json::json;
-    use std::os::unix::fs::symlink;
+    use lab_primitives::{
+        board::{
+            parse_wire_request_header, BoardErrorCode, BoardLimits, BoardWireReply, ReadEntryJson,
+        },
+        WORK_UID,
+    };
+    use std::os::unix::{fs::symlink, net::UnixStream};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::thread;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1489,11 +1919,40 @@ mod tests {
         assert_eq!(ok.command, "echo hi");
         assert_eq!(ok.name, "a-1");
         assert_eq!(ok.timeout, Some(Duration::from_secs(30)));
+        assert_eq!(ok.board_turn, None);
 
-        // Omitted timeout defaults to 120s.
+        // Omitted timeout defaults to 120s; omitted or null board_turn yields None (solo parity).
         let default_json = json!({"command": "true", "name": "a-2"});
         let default_t = parse_command_request(&default_json).unwrap();
         assert_eq!(default_t.timeout, Some(Duration::from_secs(120)));
+        assert_eq!(default_t.board_turn, None);
+
+        let null_turn_json = json!({"command": "true", "name": "a-2", "board_turn": null});
+        assert_eq!(parse_command_request(&null_turn_json).unwrap().board_turn, None);
+
+        // Valid board_turn bounds: 1..=100.
+        for valid_turn in [1u64, 2, 50, 100] {
+            let bt_json = json!({"command": "board read", "name": "a-1", "board_turn": valid_turn});
+            assert_eq!(parse_command_request(&bt_json).unwrap().board_turn, Some(valid_turn));
+        }
+
+        // Invalid board_turn values are rejected before execution.
+        for bad_turn in [
+            json!(0),
+            json!(101),
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            let bad = json!({"command": "true", "name": "a-1", "board_turn": bad_turn});
+            assert!(
+                parse_command_request(&bad).is_err(),
+                "expected rejection for board_turn={bad_turn}"
+            );
+        }
 
         // Explicit no_timeout (host-only for cli="shell") yields unbounded execution.
         let unbounded_json = json!({"command": "model ...", "name": "s-1", "no_timeout": true});
@@ -1631,5 +2090,718 @@ mod tests {
         assert!(is_err_ptr((-4095isize) as usize as *const u8));
         let x: u8 = 0;
         assert!(!is_err_ptr(&x as *const u8));
+    }
+
+    #[test]
+    fn board_constants_match_primitives_defaults() {
+        assert_eq!(MAX_BOARD_BODY_BYTES, BoardLimits::default().max_body_bytes);
+        assert_eq!(MAX_BOARD_TURN, 100);
+        assert_eq!(BOARD_VSOCK_PORT, 4);
+    }
+
+    #[test]
+    fn parse_board_cli_args_covers_valid_and_invalid_invocations() {
+        let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|&x| x.to_owned()).collect() };
+
+        for h in [&[][..], &["-h"], &["--help"], &["help"]] {
+            assert_eq!(parse_board_cli_args(&s(h), None).unwrap(), BoardCliCommand::Help);
+        }
+
+        assert_eq!(
+            parse_board_cli_args(&s(&["read"]), None).unwrap(),
+            BoardCliCommand::Read { after: 0 }
+        );
+        assert_eq!(
+            parse_board_cli_args(&s(&["read", "--after", "12"]), None).unwrap(),
+            BoardCliCommand::Read { after: 12 }
+        );
+        assert!(parse_board_cli_args(&s(&["read", "--after"]), None).is_err());
+        assert!(parse_board_cli_args(&s(&["read", "--after", "-1"]), None).is_err());
+        assert!(parse_board_cli_args(&s(&["read", "extra"]), None).is_err());
+
+        assert_eq!(
+            parse_board_cli_args(&s(&["get", "3"]), None).unwrap(),
+            BoardCliCommand::Get {
+                i: 3,
+                allow_raw_tty: false,
+            }
+        );
+        assert_eq!(
+            parse_board_cli_args(&s(&["get", "3", "--raw"]), None).unwrap(),
+            BoardCliCommand::Get {
+                i: 3,
+                allow_raw_tty: true,
+            }
+        );
+        assert_eq!(
+            parse_board_cli_args(&s(&["get", "--raw", "3"]), None).unwrap(),
+            BoardCliCommand::Get {
+                i: 3,
+                allow_raw_tty: true,
+            }
+        );
+        assert!(parse_board_cli_args(&s(&["get"]), None).is_err());
+        assert!(parse_board_cli_args(&s(&["get", "--raw"]), None).is_err());
+        assert!(parse_board_cli_args(&s(&["get", "abc"]), None).is_err());
+
+        // `post` defaults `--turn` from BOARD_TURN env var; explicit `--turn` overrides it.
+        assert_eq!(
+            parse_board_cli_args(&s(&["post", "notes", "msg.txt"]), Some("4")).unwrap(),
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: "msg.txt".into(),
+                key: None,
+                turn: 4,
+            }
+        );
+        assert_eq!(
+            parse_board_cli_args(
+                &s(&["post", "notes", "-", "--turn", "7", "--key", "99"]),
+                Some("4"),
+            )
+            .unwrap(),
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: "-".into(),
+                key: Some(99),
+                turn: 7,
+            }
+        );
+        assert_eq!(
+            parse_board_cli_args(
+                &s(&["post", "notes", "f", "--key", "11", "--turn", "2"]),
+                None,
+            )
+            .unwrap(),
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: "f".into(),
+                key: Some(11),
+                turn: 2,
+            }
+        );
+
+        // Missing turn (no --turn and no/empty BOARD_TURN), bad BOARD_TURN, bad channel, duplicate flags rejected.
+        assert!(parse_board_cli_args(&s(&["post", "notes", "f"]), None).is_err());
+        assert!(parse_board_cli_args(&s(&["post", "notes", "f"]), Some("")).is_err());
+        assert!(parse_board_cli_args(&s(&["post", "notes", "f"]), Some("bad")).is_err());
+        assert!(parse_board_cli_args(&s(&["post", "BAD!", "f", "--turn", "1"]), None).is_err());
+        assert!(parse_board_cli_args(&s(&["post", "notes", "", "--turn", "1"]), None).is_err());
+        assert!(
+            parse_board_cli_args(&s(&["post", "notes", "f", "--key", "1", "--key", "2", "--turn", "1"]), None)
+                .is_err()
+        );
+        assert!(
+            parse_board_cli_args(&s(&["post", "notes", "f", "--turn", "1", "--turn", "2"]), None)
+                .is_err()
+        );
+        assert!(parse_board_cli_args(&s(&["watch"]), None).is_err());
+    }
+
+    #[test]
+    fn board_help_and_tty_refusal_never_dial_transport() {
+        // 1. `--help` prints factual help and never dials.
+        let dialed = AtomicBool::new(false);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Help,
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            true,
+            || -> io::Result<UnixStream> {
+                dialed.store(true, Ordering::SeqCst);
+                Err(io_error("must not dial on --help"))
+            },
+        )
+        .unwrap();
+        assert_eq!(rc, 0);
+        assert!(!dialed.load(Ordering::SeqCst));
+        let help = String::from_utf8(stdout).unwrap();
+        assert!(help.contains("30,000 bytes"));
+        assert!(help.contains("quote its sha256"));
+        assert!(help.contains("BOARD_TURN"));
+
+        // 2. `get I` with TTY stdout and without `--raw` refuses BEFORE dialing!
+        let dialed = AtomicBool::new(false);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Get {
+                i: 1,
+                allow_raw_tty: false,
+            },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            true,
+            || -> io::Result<UnixStream> {
+                dialed.store(true, Ordering::SeqCst);
+                Err(io_error("must not dial when refusing TTY"))
+            },
+        )
+        .unwrap();
+        assert_eq!(rc, 1);
+        assert!(!dialed.load(Ordering::SeqCst));
+        assert!(stdout.is_empty());
+        let err_v = parse_strict_json(std::str::from_utf8(&stderr).unwrap().trim()).unwrap();
+        assert_eq!(err_v["ok"], false);
+        assert_eq!(err_v["error"], "tty_refused");
+    }
+
+    #[test]
+    fn board_read_get_and_post_wire_round_trip_over_unix_socketpair() {
+        let dir = TempDir::new("board-wire");
+
+        // 1. `read --after 2` -> wire request matches `rsc-board/1`; stdout omits wire `"bytes":0`.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let sample_sha = sha256(b"peer-hello");
+        let server_t = thread::spawn(move || {
+            let mut line = Vec::new();
+            BufReader::new(&mut server).read_until(b'\n', &mut line).unwrap();
+            assert_eq!(
+                parse_wire_request_header(&line).unwrap(),
+                BoardWireRequest::Read { after: 2 }
+            );
+            let reply = BoardWireReply::Read {
+                turn: 3,
+                write: vec!["notes"],
+                entries: vec![ReadEntryJson {
+                    i: 3,
+                    from: "peer",
+                    channel: "findings",
+                    bytes: 10,
+                    sha256: sample_sha,
+                }],
+            }
+            .encode_header()
+            .unwrap();
+            server.write_all(&reply).unwrap();
+            server.flush().unwrap();
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Read { after: 2 },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            false,
+            || Ok(client),
+        )
+        .unwrap();
+        server_t.join().unwrap();
+        assert_eq!(rc, 0);
+        assert!(stderr.is_empty());
+        let read_v = parse_strict_json(std::str::from_utf8(&stdout).unwrap().trim()).unwrap();
+        assert!(read_v.get("bytes").is_none(), "read output must omit wire bytes:0: {read_v}");
+        assert_eq!(read_v["ok"], true);
+        assert_eq!(read_v["turn"], 3);
+        assert_eq!(read_v["write"][0], "notes");
+        assert_eq!(read_v["entries"][0]["i"], 3);
+        assert_eq!(read_v["entries"][0]["sha256"], encode_hex(&sample_sha));
+
+        // 2. `get 3 --raw` (even with `stdout_is_tty = true`) returns exact raw binary bytes.
+        let raw_payload = b"\x00\xffbinary\npayload\r\n";
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_t = thread::spawn(move || {
+            let mut line = Vec::new();
+            BufReader::new(&mut server).read_until(b'\n', &mut line).unwrap();
+            assert_eq!(
+                parse_wire_request_header(&line).unwrap(),
+                BoardWireRequest::Get { i: 3 }
+            );
+            let reply = BoardWireReply::Get {
+                body_bytes: raw_payload.len() as u64,
+            }
+            .encode_header()
+            .unwrap();
+            server.write_all(&reply).unwrap();
+            server.write_all(raw_payload).unwrap();
+            server.flush().unwrap();
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Get {
+                i: 3,
+                allow_raw_tty: true,
+            },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            true,
+            || Ok(client),
+        )
+        .unwrap();
+        server_t.join().unwrap();
+        assert_eq!(rc, 0);
+        assert_eq!(stdout, raw_payload);
+        assert!(stderr.is_empty());
+
+        // 3. `get 99` server error writes JSON to stderr (never polluting stdout!).
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_t = thread::spawn(move || {
+            let mut line = Vec::new();
+            BufReader::new(&mut server).read_until(b'\n', &mut line).unwrap();
+            let reply = BoardWireReply::Error(BoardErrorCode::Invalid)
+                .encode_header()
+                .unwrap();
+            server.write_all(&reply).unwrap();
+            server.flush().unwrap();
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Get {
+                i: 99,
+                allow_raw_tty: false,
+            },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            false,
+            || Ok(client),
+        )
+        .unwrap();
+        server_t.join().unwrap();
+        assert_eq!(rc, 1);
+        assert!(stdout.is_empty());
+        let get_err = parse_strict_json(std::str::from_utf8(&stderr).unwrap().trim()).unwrap();
+        assert_eq!(get_err["error"], "invalid");
+
+        // 4. `post notes <file>` with default derived key & BOARD_TURN prints `{bytes, key, ok, sha256}`.
+        let msg_path = dir.0.join("post.bin");
+        let msg_bytes = b"exact\x00post-bytes\n";
+        std::fs::write(&msg_path, msg_bytes).unwrap();
+        let expected_key = derived_post_key("notes", msg_bytes);
+        let expected_sha = encode_hex(&sha256(msg_bytes));
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_t = thread::spawn(move || {
+            let mut br = BufReader::new(&mut server);
+            let mut line = Vec::new();
+            br.read_until(b'\n', &mut line).unwrap();
+            assert_eq!(
+                parse_wire_request_header(&line).unwrap(),
+                BoardWireRequest::Post {
+                    channel: "notes".into(),
+                    key: expected_key,
+                    turn: 5,
+                    bytes: msg_bytes.len() as u64,
+                }
+            );
+            let mut got_body = vec![0u8; msg_bytes.len()];
+            br.read_exact(&mut got_body).unwrap();
+            assert_eq!(got_body, msg_bytes);
+            let reply = BoardWireReply::Post { key: expected_key }
+                .encode_header()
+                .unwrap();
+            server.write_all(&reply).unwrap();
+            server.flush().unwrap();
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: msg_path.to_str().unwrap().to_owned(),
+                key: None,
+                turn: 5,
+            },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            false,
+            || Ok(client),
+        )
+        .unwrap();
+        server_t.join().unwrap();
+        assert_eq!(rc, 0);
+        assert!(stderr.is_empty());
+        let post_line = std::str::from_utf8(&stdout).unwrap().trim();
+        assert_eq!(
+            post_line,
+            format!(
+                "{{\"bytes\":{},\"key\":{},\"ok\":true,\"sha256\":\"{}\"}}",
+                msg_bytes.len(),
+                expected_key,
+                expected_sha
+            )
+        );
+    }
+
+    #[test]
+    fn board_post_oversize_sends_declared_bytes_with_zero_body_and_records_too_large() {
+        let dir = TempDir::new("board-oversize");
+
+        // 1. Oversize regular file (> 65536 B): sends exact file length in header and ZERO body bytes.
+        let big_file = dir.0.join("big.bin");
+        let big_len = 70_000usize;
+        std::fs::write(&big_file, vec![b'X'; big_len]).unwrap();
+        let expected_key = derived_post_key("notes", &(big_len as u64).to_le_bytes());
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_t = thread::spawn(move || {
+            let mut br = BufReader::new(&mut server);
+            let mut line = Vec::new();
+            br.read_until(b'\n', &mut line).unwrap();
+            // Wire header fails `parse_wire_request_header` with `TooLarge`, and body is 0 bytes!
+            assert_eq!(parse_wire_request_header(&line), Err(BoardErrorCode::TooLarge));
+            let hdr_v = parse_strict_json(std::str::from_utf8(&line).unwrap().trim()).unwrap();
+            assert_eq!(hdr_v["bytes"].as_u64(), Some(big_len as u64));
+            assert_eq!(hdr_v["key"].as_u64(), Some(expected_key));
+            assert_eq!(hdr_v["turn"].as_u64(), Some(2));
+            let reply = BoardWireReply::Error(BoardErrorCode::TooLarge)
+                .encode_header()
+                .unwrap();
+            br.get_mut().write_all(&reply).unwrap();
+            br.get_mut().flush().unwrap();
+            // After client finishes and closes, verify client sent ZERO extra body bytes!
+            let mut trailing = Vec::new();
+            br.read_to_end(&mut trailing).unwrap();
+            assert!(
+                trailing.is_empty(),
+                "oversize post must send 0 body bytes, got {} bytes",
+                trailing.len()
+            );
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: big_file.to_str().unwrap().to_owned(),
+                key: None,
+                turn: 2,
+            },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            false,
+            || Ok(client),
+        )
+        .unwrap();
+        server_t.join().unwrap();
+        assert_eq!(rc, 1);
+        assert!(stderr.is_empty());
+        let err_v = parse_strict_json(std::str::from_utf8(&stdout).unwrap().trim()).unwrap();
+        assert_eq!(err_v["ok"], false);
+        assert_eq!(err_v["error"], "too_large");
+
+        // 2. Oversize streaming stdin (`-`): reads at most 65537 bytes (never consumes unbounded stdin!)
+        //    and sends declared `bytes: 65537` with 0 wire body bytes!
+        let mut huge_stdin = io::repeat(b'A').take(200_000);
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_t = thread::spawn(move || {
+            let mut br = BufReader::new(&mut server);
+            let mut line = Vec::new();
+            br.read_until(b'\n', &mut line).unwrap();
+            assert_eq!(parse_wire_request_header(&line), Err(BoardErrorCode::TooLarge));
+            let hdr_v = parse_strict_json(std::str::from_utf8(&line).unwrap().trim()).unwrap();
+            assert_eq!(hdr_v["bytes"].as_u64(), Some(MAX_BOARD_BODY_BYTES + 1));
+            let reply = BoardWireReply::Error(BoardErrorCode::TooLarge)
+                .encode_header()
+                .unwrap();
+            br.get_mut().write_all(&reply).unwrap();
+            br.get_mut().flush().unwrap();
+            let mut trailing = Vec::new();
+            br.read_to_end(&mut trailing).unwrap();
+            assert!(trailing.is_empty());
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: "-".into(),
+                key: Some(7),
+                turn: 1,
+            },
+            &mut huge_stdin,
+            &mut stdout,
+            &mut stderr,
+            false,
+            || Ok(client),
+        )
+        .unwrap();
+        server_t.join().unwrap();
+        assert_eq!(rc, 1);
+        // Verify we stopped after reading at most 65,537 bytes of the 200,000-byte stdin!
+        assert_eq!(huge_stdin.limit(), 200_000 - (MAX_BOARD_BODY_BYTES + 1));
+
+        // 3. Missing file fails BEFORE dialing transport!
+        let dialed = AtomicBool::new(false);
+        let missing = dir.0.join("does-not-exist.bin");
+        let err = execute_board_cli(
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: missing.to_str().unwrap().to_owned(),
+                key: None,
+                turn: 1,
+            },
+            &mut io::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            false,
+            || -> io::Result<UnixStream> {
+                dialed.store(true, Ordering::SeqCst);
+                Err(io_error("must not dial when input file cannot be opened"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(!dialed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn board_wire_reply_rejects_malformed_and_oversize_replies() {
+        // Oversize body declared (> 128 KiB total) rejected before allocation.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || {
+            let mut line = Vec::new();
+            let _ = BufReader::new(&mut server).read_until(b'\n', &mut line);
+            let _ = server.write_all(b"{\"bytes\":999999,\"ok\":true}\n");
+        });
+        let err = execute_board_cli(
+            BoardCliCommand::Get {
+                i: 1,
+                allow_raw_tty: false,
+            },
+            &mut io::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            false,
+            || Ok(client),
+        )
+        .unwrap_err();
+        t.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Truncated `get` body rejected.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || {
+            let mut line = Vec::new();
+            let _ = BufReader::new(&mut server).read_until(b'\n', &mut line);
+            let _ = server.write_all(b"{\"bytes\":10,\"ok\":true}\nabc");
+        });
+        let err = execute_board_cli(
+            BoardCliCommand::Get {
+                i: 1,
+                allow_raw_tty: false,
+            },
+            &mut io::empty(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            false,
+            || Ok(client),
+        )
+        .unwrap_err();
+        t.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Post reply key mismatch rejected.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || {
+            let mut br = BufReader::new(&mut server);
+            let mut line = Vec::new();
+            br.read_until(b'\n', &mut line).unwrap();
+            let mut body = [0u8; 2];
+            br.read_exact(&mut body).unwrap();
+            let _ = server.write_all(b"{\"bytes\":0,\"key\":999,\"ok\":true}\n");
+        });
+        let mut stdin = &b"hi"[..];
+        let err = execute_board_cli(
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: "-".into(),
+                key: Some(42),
+                turn: 1,
+            },
+            &mut stdin,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            false,
+            || Ok(client),
+        )
+        .unwrap_err();
+        t.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn board_post_exact_65536_boundary_and_empty_payload_framing() {
+        let dir = TempDir::new("board-boundary");
+
+        // 1. Exact 65,536-byte boundary succeeds with full body + matching sha256 & derived key.
+        let exact_body: Vec<u8> = (0..MAX_BOARD_BODY_BYTES as usize)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let exact_file = dir.0.join("exact64k.bin");
+        std::fs::write(&exact_file, &exact_body).unwrap();
+        let expected_key = derived_post_key("notes", &exact_body);
+        let expected_sha = encode_hex(&sha256(&exact_body));
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let exact_clone = exact_body.clone();
+        let t = thread::spawn(move || {
+            let mut br = BufReader::new(&mut server);
+            let mut line = Vec::new();
+            br.read_until(b'\n', &mut line).unwrap();
+            assert_eq!(
+                parse_wire_request_header(&line).unwrap(),
+                BoardWireRequest::Post {
+                    channel: "notes".into(),
+                    key: expected_key,
+                    turn: 1,
+                    bytes: MAX_BOARD_BODY_BYTES,
+                }
+            );
+            let mut got = vec![0u8; MAX_BOARD_BODY_BYTES as usize];
+            br.read_exact(&mut got).unwrap();
+            assert_eq!(got, exact_clone);
+            let reply = BoardWireReply::Post { key: expected_key }
+                .encode_header()
+                .unwrap();
+            br.get_mut().write_all(&reply).unwrap();
+            br.get_mut().flush().unwrap();
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: exact_file.to_str().unwrap().to_owned(),
+                key: None,
+                turn: 1,
+            },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            false,
+            || Ok(client),
+        )
+        .unwrap();
+        t.join().unwrap();
+        assert_eq!(rc, 0);
+        assert!(stderr.is_empty());
+        let v = parse_strict_json(std::str::from_utf8(&stdout).unwrap().trim()).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["bytes"].as_u64(), Some(MAX_BOARD_BODY_BYTES));
+        assert_eq!(v["key"].as_u64(), Some(expected_key));
+        assert_eq!(v["sha256"].as_str(), Some(expected_sha.as_str()));
+
+        // 2. Empty post (0 bytes) sends `"bytes":0` and 0 body bytes; host replies `invalid`.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || {
+            let mut br = BufReader::new(&mut server);
+            let mut line = Vec::new();
+            br.read_until(b'\n', &mut line).unwrap();
+            assert_eq!(parse_wire_request_header(&line), Err(BoardErrorCode::Invalid));
+            let hdr_v = parse_strict_json(std::str::from_utf8(&line).unwrap().trim()).unwrap();
+            assert_eq!(hdr_v["bytes"].as_u64(), Some(0));
+            let reply = BoardWireReply::Error(BoardErrorCode::Invalid)
+                .encode_header()
+                .unwrap();
+            br.get_mut().write_all(&reply).unwrap();
+            br.get_mut().flush().unwrap();
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Post {
+                channel: "notes".into(),
+                file: "-".into(),
+                key: None,
+                turn: 1,
+            },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            false,
+            || Ok(client),
+        )
+        .unwrap();
+        t.join().unwrap();
+        assert_eq!(rc, 1);
+        assert!(stderr.is_empty());
+        let v = parse_strict_json(std::str::from_utf8(&stdout).unwrap().trim()).unwrap();
+        assert_eq!(v["error"], "invalid");
+
+        // 3. `read` error reply (`exhausted`) goes to stdout with exit 1, matching `lab-board`.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || {
+            let mut line = Vec::new();
+            BufReader::new(&mut server).read_until(b'\n', &mut line).unwrap();
+            let reply = BoardWireReply::Error(BoardErrorCode::Exhausted)
+                .encode_header()
+                .unwrap();
+            server.write_all(&reply).unwrap();
+            server.flush().unwrap();
+        });
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Read { after: 0 },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            false,
+            || Ok(client),
+        )
+        .unwrap();
+        t.join().unwrap();
+        assert_eq!(rc, 1);
+        assert!(stderr.is_empty());
+        let v = parse_strict_json(std::str::from_utf8(&stdout).unwrap().trim()).unwrap();
+        assert_eq!(v["error"], "exhausted");
+    }
+
+    #[test]
+    fn board_tty_detection_refuses_real_pty_fd_without_raw() {
+        // Verify real OS PTY detection via openpty + isatty feeds cleanly into `execute_board_cli`.
+        // SAFETY: openpty writes two valid fds on success; OwnedFd closes both on drop.
+        let (master_fd, slave_fd) = unsafe {
+            let mut master: libc::c_int = -1;
+            let mut slave: libc::c_int = -1;
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+            (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        };
+        let is_tty = unsafe { libc::isatty(slave_fd.as_raw_fd()) != 0 };
+        assert!(is_tty, "openpty slave fd must report isatty == true");
+        let dialed = AtomicBool::new(false);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let rc = execute_board_cli(
+            BoardCliCommand::Get {
+                i: 1,
+                allow_raw_tty: false,
+            },
+            &mut io::empty(),
+            &mut stdout,
+            &mut stderr,
+            is_tty,
+            || -> io::Result<UnixStream> {
+                dialed.store(true, Ordering::SeqCst);
+                Err(io_error("must not dial"))
+            },
+        )
+        .unwrap();
+        assert_eq!(rc, 1);
+        assert!(!dialed.load(Ordering::SeqCst));
+        let err_v = parse_strict_json(std::str::from_utf8(&stderr).unwrap().trim()).unwrap();
+        assert_eq!(err_v["error"], "tty_refused");
+        drop(slave_fd);
+        drop(master_fd);
     }
 }

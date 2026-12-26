@@ -19,12 +19,19 @@
 //! the `worker_epoch` in its WALs is always 0. Research work has no arbitrary stall timeout.
 
 use lab_primitives::{
+    board::{
+        is_valid_board_name, AgentSlotConfig, BoardLimits, BoardOpenConfig, ChannelConfig,
+        MemberConfig, TrustDomain, MAX_ALLOWLIST_PER_CHANNEL,
+    },
     hash::{decode_hex_32, encode_hex, sha256_length_prefixed},
     io::{create_new_nofollow, fsync_dir, invalid_data_error, io_error, open_regular_nofollow},
     schema::{computer_id, validate_definition, vm_memory_budget_mb},
     validate::is_valid_hex16,
 };
-use rules::{NodeSpec, NodeState, PlanCore, Pool, PoolCounts};
+use rules::{
+    board::{BoardMode, MAX_BOARD_CHANNELS, MAX_BOARD_MEMBERS},
+    NodeSpec, NodeState, PlanCore, Pool, PoolCounts,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -167,6 +174,28 @@ impl CostModel {
     }
 }
 
+/// Validated static specification of a composite `KvmLive` board node in a plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardPlanSpec {
+    /// 16-hex prefix key (`plan.boards.<group16>`), also stored in `PlanIndex::computer_ids[node]`.
+    pub group16: String,
+    /// Full 32-byte canonical board group hash (`plan.boards.<group16>.group`, `BoardBindings.group`).
+    pub group: [u8; 32],
+    /// Sorted member name -> 16-hex computer ID (`plan.boards.<group16>.members`).
+    pub members: BTreeMap<String, String>,
+    /// Sorted member name -> full validated member computer definition JSON.
+    pub member_definitions: BTreeMap<String, Value>,
+    /// Ready-to-open `BoardOpenConfig` (already validated via `compile(TrustDomain::KvmComputer)`).
+    pub open_config: BoardOpenConfig,
+}
+
+/// Whether a `PlanIndex` node represents a single solo computer or a composite multi-VM board.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Computer,
+    Board(BoardPlanSpec),
+}
+
 /// Deterministic, cycle-free indexed representation of a plan ready for `PlanCore` and `Engine`.
 #[derive(Clone, Debug)]
 pub struct PlanIndex {
@@ -175,8 +204,176 @@ pub struct PlanIndex {
     pub computer_ids: Vec<String>,
     pub id_to_node: BTreeMap<String, usize>,
     pub definitions: Vec<Value>,
+    pub node_kinds: Vec<NodeKind>,
     pub specs: Vec<NodeSpec>,
     pub uses_mac_worker: Vec<bool>,
+}
+
+fn computer_demands(def: &Value) -> PoolCounts {
+    let vm_ram = vm_memory_budget_mb(def);
+    let (mut claude, mut codex, mut agy) = (0u64, 0u64, 0u64);
+    let mut has_inkling_agent = false;
+    if let Some(agents) = def["agents"].as_object() {
+        for a in agents.values() {
+            match a["cli"].as_str() {
+                Some("claude") => claude += 1,
+                Some("codex") => codex += 1,
+                Some("agy") => agy += 1,
+                Some("inkling") => has_inkling_agent = true,
+                _ => {}
+            }
+        }
+    }
+    let inkling = if def["inkling"].as_u64().unwrap_or(0) > 0 || has_inkling_agent {
+        1
+    } else {
+        0
+    };
+    PoolCounts {
+        vm_ram,
+        claude,
+        codex,
+        agy,
+        inkling,
+    }
+}
+
+fn add_pool_counts(a: PoolCounts, b: PoolCounts) -> io::Result<PoolCounts> {
+    let add = |x: u64, y: u64| {
+        x.checked_add(y)
+            .ok_or_else(|| io_error("board pool demand overflow"))
+    };
+    Ok(PoolCounts {
+        vm_ram: add(a.vm_ram, b.vm_ram)?,
+        claude: add(a.claude, b.claude)?,
+        codex: add(a.codex, b.codex)?,
+        agy: add(a.agy, b.agy)?,
+        inkling: add(a.inkling, b.inkling)?,
+    })
+}
+
+fn parse_board_channels(v: &Value) -> io::Result<Vec<ChannelConfig>> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| io_error("board.channels must be a JSON array"))?;
+    if arr.len() > MAX_BOARD_CHANNELS {
+        return Err(io_error(format!(
+            "board.channels exceeds {MAX_BOARD_CHANNELS}"
+        )));
+    }
+    let mut channels = Vec::with_capacity(arr.len());
+    for ch_v in arr {
+        let obj = ch_v
+            .as_object()
+            .ok_or_else(|| io_error("board channel entry must be an object"))?;
+        let has_allow = obj.contains_key("allow");
+        let expected_len = if has_allow { 5 } else { 4 };
+        if obj.len() != expected_len {
+            return Err(io_error(
+                "board channel must have fields name, from, to, wake (and optional allow)",
+            ));
+        }
+        let req_str = |k: &str| -> io::Result<String> {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| io_error(format!("board channel missing string field '{k}'")))
+        };
+        let req_str_vec = |k: &str| -> io::Result<Vec<String>> {
+            let list = obj
+                .get(k)
+                .and_then(Value::as_array)
+                .ok_or_else(|| io_error(format!("board channel missing array field '{k}'")))?;
+            if list.len() > MAX_BOARD_MEMBERS {
+                return Err(io_error(format!(
+                    "board channel '{k}' exceeds {MAX_BOARD_MEMBERS}"
+                )));
+            }
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| io_error(format!("board channel '{k}' entries must be strings")))?;
+                out.push(s.to_owned());
+            }
+            Ok(out)
+        };
+        let name = req_str("name")?;
+        let from = req_str("from")?;
+        let to = req_str_vec("to")?;
+        let wake = req_str_vec("wake")?;
+        let allow = match obj.get("allow") {
+            None | Some(Value::Null) => None,
+            Some(av) => {
+                let list = av
+                    .as_array()
+                    .ok_or_else(|| io_error("board channel.allow must be null or an array"))?;
+                if list.len() > MAX_ALLOWLIST_PER_CHANNEL {
+                    return Err(io_error("board channel.allow exceeds v1 limit"));
+                }
+                let mut hashes = Vec::with_capacity(list.len());
+                for hv in list {
+                    let hs = hv
+                        .as_str()
+                        .ok_or_else(|| io_error("board channel.allow entries must be 64-hex strings"))?;
+                    let digest = decode_hex_32(hs)
+                        .ok_or_else(|| io_error("board channel.allow invalid 64-hex digest"))?;
+                    hashes.push(digest);
+                }
+                Some(hashes)
+            }
+        };
+        channels.push(ChannelConfig {
+            name,
+            from,
+            to,
+            wake,
+            allow,
+        });
+    }
+    Ok(channels)
+}
+
+fn parse_board_limits(v: &Value) -> io::Result<BoardLimits> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| io_error("board.limits must be a JSON object"))?;
+    if obj.len() != 3 {
+        return Err(io_error(
+            "board.limits must have exact fields max_posts_per_member, max_calls_per_member, max_body_bytes",
+        ));
+    }
+    let req_u64 = |k: &str| -> io::Result<u64> {
+        obj.get(k)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| io_error(format!("board.limits missing u64 field '{k}'")))
+    };
+    Ok(BoardLimits {
+        max_posts_per_member: req_u64("max_posts_per_member")?,
+        max_calls_per_member: req_u64("max_calls_per_member")?,
+        max_body_bytes: req_u64("max_body_bytes")?,
+    })
+}
+
+fn member_agent_slots(def: &Value) -> io::Result<Vec<AgentSlotConfig>> {
+    let agents_obj = def["agents"]
+        .as_object()
+        .ok_or_else(|| io_error("board member missing agents object"))?;
+    let sorted: BTreeMap<&str, &Value> = agents_obj
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    let mut slots = Vec::with_capacity(sorted.len());
+    for (name, a) in sorted {
+        let reqs = a["requests"]
+            .as_array()
+            .ok_or_else(|| io_error(format!("board member agent '{name}' missing requests")))?;
+        slots.push(AgentSlotConfig {
+            name: name.to_owned(),
+            max_requests: reqs.len() as u64,
+        });
+    }
+    Ok(slots)
 }
 
 fn validate_dag(specs: &[NodeSpec]) -> io::Result<()> {
@@ -232,22 +429,200 @@ impl PlanIndex {
             .ok_or_else(|| io_error("the plan has no computers"))?;
 
         // Explicit BTreeMap ordering ensures determinism independent of serde_json map backend.
-        let mut sorted: BTreeMap<String, &Value> = BTreeMap::new();
+        let mut sorted_computers: BTreeMap<String, &Value> = BTreeMap::new();
         for (name, def) in computers_obj {
             validate_definition(def)?;
             if computer_id(def) != *name {
                 return Err(io_error(format!("{name} is not the id of its definition")));
             }
-            sorted.insert(name.clone(), def);
+            sorted_computers.insert(name.clone(), def);
         }
 
-        let mut computer_ids = Vec::with_capacity(sorted.len());
+        // Parse optional top-level `plan["boards"]` and enforce strict bijection with member
+        // computers carrying `board`.
+        let mut parsed_boards: BTreeMap<String, (BoardPlanSpec, Value)> = BTreeMap::new();
+        let mut claimed_cids: BTreeMap<String, (String, String)> = BTreeMap::new();
+        if let Some(boards_val) = v.get("boards") {
+            let boards_obj = boards_val
+                .as_object()
+                .ok_or_else(|| io_error("plan.boards must be a JSON object"))?;
+            let sorted_boards: BTreeMap<&str, &Value> =
+                boards_obj.iter().map(|(k, b)| (k.as_str(), b)).collect();
+            for (group16, board_val) in sorted_boards {
+                if !is_valid_hex16(group16) {
+                    return Err(io_error(format!(
+                        "board key '{group16}' is not a valid lowercase 16-hex id"
+                    )));
+                }
+                let bo = board_val
+                    .as_object()
+                    .ok_or_else(|| io_error(format!("board '{group16}' must be a JSON object")))?;
+                if bo.len() != 4
+                    || !bo.contains_key("group")
+                    || !bo.contains_key("members")
+                    || !bo.contains_key("channels")
+                    || !bo.contains_key("limits")
+                {
+                    return Err(io_error(format!(
+                        "board '{group16}' must have exact fields group, members, channels, limits"
+                    )));
+                }
+                let group_hex = bo["group"]
+                    .as_str()
+                    .ok_or_else(|| io_error(format!("board '{group16}' missing string group")))?;
+                let group = decode_hex_32(group_hex).ok_or_else(|| {
+                    io_error(format!(
+                        "board '{group16}' group must be a 64-character lowercase hex digest"
+                    ))
+                })?;
+                if encode_hex(&group[..8]) != group16 {
+                    return Err(io_error(format!(
+                        "board key '{group16}' does not match prefix of group '{group_hex}'"
+                    )));
+                }
+                let members_obj = bo["members"].as_object().ok_or_else(|| {
+                    io_error(format!("board '{group16}'.members must be a JSON object"))
+                })?;
+                if members_obj.len() < 2 || members_obj.len() > MAX_BOARD_MEMBERS {
+                    return Err(io_error(format!(
+                        "board '{group16}' must declare 2 to {MAX_BOARD_MEMBERS} members"
+                    )));
+                }
+                let mut members = BTreeMap::new();
+                let mut member_definitions = BTreeMap::new();
+                let mut member_cfgs = Vec::with_capacity(members_obj.len());
+                let sorted_members: BTreeMap<&str, &Value> =
+                    members_obj.iter().map(|(k, c)| (k.as_str(), c)).collect();
+                for (m_name, cid_val) in sorted_members {
+                    if !is_valid_board_name(m_name) {
+                        return Err(io_error(format!(
+                            "board '{group16}' has invalid member name '{m_name}'"
+                        )));
+                    }
+                    let cid = cid_val
+                        .as_str()
+                        .filter(|c| is_valid_hex16(c))
+                        .ok_or_else(|| {
+                            io_error(format!(
+                                "board '{group16}' member '{m_name}' must map to a 16-hex computer id"
+                            ))
+                        })?;
+                    if let Some((prev_g, prev_m)) =
+                        claimed_cids.insert(cid.to_owned(), (group16.to_owned(), m_name.to_owned()))
+                    {
+                        return Err(io_error(format!(
+                            "computer '{cid}' is claimed by multiple board members: ({prev_g}, {prev_m}) and ({group16}, {m_name})"
+                        )));
+                    }
+                    let Some(&def) = sorted_computers.get(cid) else {
+                        return Err(io_error(format!(
+                            "board '{group16}' member '{m_name}' references missing computer '{cid}'"
+                        )));
+                    };
+                    let Some(binding) = def.get("board").and_then(Value::as_object) else {
+                        return Err(io_error(format!(
+                            "board '{group16}' member '{m_name}' computer '{cid}' is missing board binding"
+                        )));
+                    };
+                    if binding.get("group").and_then(Value::as_str) != Some(group_hex)
+                        || binding.get("member").and_then(Value::as_str) != Some(m_name)
+                        || binding.get("mode").and_then(Value::as_str) != Some("live")
+                    {
+                        return Err(io_error(format!(
+                            "board '{group16}' member '{m_name}' binding disagrees with computer '{cid}'"
+                        )));
+                    }
+                    let agents = member_agent_slots(def)?;
+                    members.insert(m_name.to_owned(), cid.to_owned());
+                    member_definitions.insert(m_name.to_owned(), def.clone());
+                    member_cfgs.push(MemberConfig {
+                        name: m_name.to_owned(),
+                        agents,
+                    });
+                }
+
+                let channels = parse_board_channels(&bo["channels"])?;
+                let limits = parse_board_limits(&bo["limits"])?;
+                let open_config = BoardOpenConfig {
+                    mode: BoardMode::KvmLive,
+                    channels,
+                    members: member_cfgs,
+                    limits,
+                    replay: None,
+                };
+                open_config.compile(TrustDomain::KvmComputer).map_err(|e| {
+                    io_error(format!("board '{group16}' invalid board config: {e}"))
+                })?;
+
+                parsed_boards.insert(
+                    group16.to_owned(),
+                    (
+                        BoardPlanSpec {
+                            group16: group16.to_owned(),
+                            group,
+                            members,
+                            member_definitions,
+                            open_config,
+                        },
+                        board_val.clone(),
+                    ),
+                );
+            }
+        }
+
+        // Complete strict bijection: reject any computer carrying `board` that was not claimed by
+        // its exact `(group, member)` in `plan.boards`.
+        enum PendingNode<'a> {
+            Computer(&'a Value),
+            Board(BoardPlanSpec, Value),
+        }
+        let mut ordered_nodes: BTreeMap<String, PendingNode<'_>> = BTreeMap::new();
+        for (cid, &def) in &sorted_computers {
+            if def.get("board").is_some() {
+                if !claimed_cids.contains_key(cid) {
+                    return Err(io_error(format!(
+                        "computer '{cid}' carries a board binding not declared in plan.boards"
+                    )));
+                }
+            } else {
+                ordered_nodes.insert(cid.clone(), PendingNode::Computer(def));
+            }
+        }
+        for (group16, (spec, board_val)) in parsed_boards {
+            if ordered_nodes.contains_key(&group16) || sorted_computers.contains_key(&group16) {
+                return Err(io_error(format!(
+                    "board id '{group16}' collides with a computer id in plan.computers"
+                )));
+            }
+            ordered_nodes.insert(group16, PendingNode::Board(spec, board_val));
+        }
+
+        let mut computer_ids = Vec::with_capacity(ordered_nodes.len());
         let mut id_to_node = BTreeMap::new();
-        let mut definitions = Vec::with_capacity(sorted.len());
-        for (idx, (name, def)) in sorted.iter().enumerate() {
-            computer_ids.push(name.clone());
-            id_to_node.insert(name.clone(), idx);
-            definitions.push((*def).clone());
+        let mut definitions = Vec::with_capacity(ordered_nodes.len());
+        let mut node_kinds = Vec::with_capacity(ordered_nodes.len());
+        for (idx, (node_id, node)) in ordered_nodes.into_iter().enumerate() {
+            computer_ids.push(node_id.clone());
+            if id_to_node.insert(node_id.clone(), idx).is_some() {
+                return Err(io_error(format!("duplicate node id '{node_id}'")));
+            }
+            match node {
+                PendingNode::Computer(def) => {
+                    definitions.push(def.clone());
+                    node_kinds.push(NodeKind::Computer);
+                }
+                PendingNode::Board(spec, board_val) => {
+                    for member_cid in spec.members.values() {
+                        if id_to_node.insert(member_cid.clone(), idx).is_some() {
+                            return Err(io_error(format!(
+                                "duplicate member computer id '{member_cid}' in plan index"
+                            )));
+                        }
+                    }
+                    definitions.push(board_val);
+                    node_kinds.push(NodeKind::Board(spec));
+                }
+            }
         }
 
         let overrides = match v.get("max_cost_micros") {
@@ -270,61 +645,119 @@ impl PlanIndex {
         let mut specs = Vec::with_capacity(definitions.len());
         let mut uses_mac_worker = Vec::with_capacity(definitions.len());
 
-        for (idx, def) in definitions.iter().enumerate() {
+        for (idx, kind) in node_kinds.iter().enumerate() {
             let name = &computer_ids[idx];
-            let parent = match def["inherits"]["computer"].as_str() {
-                Some(parent_id) => {
-                    let Some(&p_idx) = id_to_node.get(parent_id) else {
-                        return Err(io_error(format!(
-                            "{name} inherits from a computer that isn't in the plan"
-                        )));
+            match kind {
+                NodeKind::Computer => {
+                    let def = &definitions[idx];
+                    let parent = match def["inherits"]["computer"].as_str() {
+                        Some(parent_id) => {
+                            if !sorted_computers.contains_key(parent_id) {
+                                return Err(io_error(format!(
+                                    "{name} inherits from a computer that isn't in the plan"
+                                )));
+                            }
+                            let Some(&p_idx) = id_to_node.get(parent_id) else {
+                                return Err(io_error(format!(
+                                    "{name} inherits from a computer that isn't in the plan"
+                                )));
+                            };
+                            Some(p_idx)
+                        }
+                        None => None,
                     };
-                    Some(p_idx)
+
+                    let demands = computer_demands(def);
+                    let max_cost_micros = match overrides.and_then(|m| m.get(name)) {
+                        Some(ov) => ov.as_u64().ok_or_else(|| {
+                            io_error(format!("max_cost_micros override for {name} must be u64"))
+                        })?,
+                        None => cost_model.estimate_max_cost(def)?,
+                    };
+
+                    specs.push(NodeSpec {
+                        parent,
+                        demands,
+                        max_cost_micros,
+                    });
+                    uses_mac_worker.push(demands.inkling > 0);
                 }
-                None => None,
-            };
+                NodeKind::Board(board_spec) => {
+                    let mut parent_cids = BTreeSet::new();
+                    let mut demands = PoolCounts {
+                        vm_ram: 0,
+                        claude: 0,
+                        codex: 0,
+                        agy: 0,
+                        inkling: 0,
+                    };
+                    let board_override = overrides.and_then(|m| m.get(name));
+                    let mut member_cost_sum = 0u64;
 
-            let vm_ram = vm_memory_budget_mb(def);
-
-            let (mut claude, mut codex, mut agy) = (0u64, 0u64, 0u64);
-            let mut has_inkling_agent = false;
-            if let Some(agents) = def["agents"].as_object() {
-                for a in agents.values() {
-                    match a["cli"].as_str() {
-                        Some("claude") => claude += 1,
-                        Some("codex") => codex += 1,
-                        Some("agy") => agy += 1,
-                        Some("inkling") => has_inkling_agent = true,
-                        _ => {}
+                    for (m_name, m_cid) in &board_spec.members {
+                        let def = &board_spec.member_definitions[m_name];
+                        if let Some(parent_id) = def["inherits"]["computer"].as_str() {
+                            if !sorted_computers.contains_key(parent_id) {
+                                return Err(io_error(format!(
+                                    "board {name} member {m_name} ({m_cid}) inherits from a computer that isn't in the plan"
+                                )));
+                            }
+                            parent_cids.insert(parent_id);
+                        }
+                        demands = add_pool_counts(demands, computer_demands(def))?;
+                        if let Some(m_ov) = overrides.and_then(|m| m.get(m_cid)) {
+                            if board_override.is_some() {
+                                return Err(io_error(format!(
+                                    "max_cost_micros specifies both board '{name}' and member '{m_cid}'"
+                                )));
+                            }
+                            let c = m_ov.as_u64().ok_or_else(|| {
+                                io_error(format!("max_cost_micros override for {m_cid} must be u64"))
+                            })?;
+                            member_cost_sum = member_cost_sum
+                                .checked_add(c)
+                                .ok_or_else(|| io_error("board cost estimate overflow"))?;
+                        } else if board_override.is_none() {
+                            let c = cost_model.estimate_max_cost(def)?;
+                            member_cost_sum = member_cost_sum
+                                .checked_add(c)
+                                .ok_or_else(|| io_error("board cost estimate overflow"))?;
+                        }
                     }
+
+                    if parent_cids.len() > 1 {
+                        return Err(io_error(format!(
+                            "board {name} may depend on at most 1 distinct in-plan parent computer, found {}",
+                            parent_cids.len()
+                        )));
+                    }
+                    let parent = match parent_cids.iter().next().copied() {
+                        Some(parent_id) => {
+                            let Some(&p_idx) = id_to_node.get(parent_id) else {
+                                return Err(io_error(format!(
+                                    "board {name} inherits from a computer that isn't in the plan"
+                                )));
+                            };
+                            Some(p_idx)
+                        }
+                        None => None,
+                    };
+
+                    let max_cost_micros = match board_override {
+                        Some(ov) => ov.as_u64().ok_or_else(|| {
+                            io_error(format!("max_cost_micros override for {name} must be u64"))
+                        })?,
+                        None => member_cost_sum,
+                    };
+
+                    specs.push(NodeSpec {
+                        parent,
+                        demands,
+                        max_cost_micros,
+                    });
+                    uses_mac_worker.push(demands.inkling > 0);
                 }
             }
-            let inkling = if def["inkling"].as_u64().unwrap_or(0) > 0 || has_inkling_agent {
-                1
-            } else {
-                0
-            };
-            let demands = PoolCounts {
-                vm_ram,
-                claude,
-                codex,
-                agy,
-                inkling,
-            };
-
-            let max_cost_micros = match overrides.and_then(|m| m.get(name)) {
-                Some(ov) => ov.as_u64().ok_or_else(|| {
-                    io_error(format!("max_cost_micros override for {name} must be u64"))
-                })?,
-                None => cost_model.estimate_max_cost(def)?,
-            };
-
-            specs.push(NodeSpec {
-                parent,
-                demands,
-                max_cost_micros,
-            });
-            uses_mac_worker.push(demands.inkling > 0);
         }
 
         validate_dag(&specs)?;
@@ -352,6 +785,7 @@ impl PlanIndex {
             computer_ids,
             id_to_node,
             definitions,
+            node_kinds,
             specs,
             uses_mac_worker,
         })
@@ -367,6 +801,7 @@ impl PlanIndex {
         let mut computer_ids = Vec::with_capacity(specs.len());
         let mut id_to_node = BTreeMap::new();
         let mut definitions = Vec::with_capacity(specs.len());
+        let mut node_kinds = Vec::with_capacity(specs.len());
         let mut uses_mac_worker = Vec::with_capacity(specs.len());
         let mut spec_json = Vec::with_capacity(specs.len());
 
@@ -381,6 +816,7 @@ impl PlanIndex {
                 "max_cost_micros": s.max_cost_micros,
             });
             definitions.push(d.clone());
+            node_kinds.push(NodeKind::Computer);
             spec_json.push(d);
             uses_mac_worker.push(s.demands.inkling > 0);
         }
@@ -392,6 +828,7 @@ impl PlanIndex {
             computer_ids,
             id_to_node,
             definitions,
+            node_kinds,
             specs,
             uses_mac_worker,
         })
@@ -1693,7 +2130,7 @@ impl Default for EngineConfig {
             backoff_base_ms: 1_000,
             backoff_max_ms: 60_000,
             mac_worker_id: "mac".to_owned(),
-            launch_width: 8,
+            launch_width: 16,
             no_room_retry_ms: 1_000,
             busy_retry_ms: 5_000,
         }
@@ -3009,6 +3446,436 @@ mod tests {
             "computers": { &root_id: root }
         });
         assert!(PlanIndex::from_plan_value(&upper_plan, &cost_model).is_err());
+    }
+
+    fn board_member_computer(
+        group_hex: &str,
+        member: &str,
+        sample: u64,
+        cli: &str,
+        inkling: u64,
+        inherits: Value,
+    ) -> Value {
+        let mut c = base_computer(sample, cli, inkling, inherits);
+        c["board"] = json!({
+            "group": group_hex,
+            "member": member,
+            "mode": "live",
+        });
+        c
+    }
+
+    fn symmetric_board_entry(group_hex: &str, members: &[(&str, &str)]) -> Value {
+        let member_names: Vec<&str> = members.iter().map(|(m, _)| *m).collect();
+        let channels: Vec<Value> = member_names
+            .iter()
+            .map(|&m| {
+                let others: Vec<&str> = member_names.iter().copied().filter(|&o| o != m).collect();
+                json!({
+                    "name": m,
+                    "from": m,
+                    "to": others,
+                    "wake": others,
+                    "allow": null,
+                })
+            })
+            .collect();
+        let members_map: serde_json::Map<String, Value> = members
+            .iter()
+            .map(|(m, cid)| ((*m).to_owned(), json!(cid)))
+            .collect();
+        json!({
+            "group": group_hex,
+            "members": members_map,
+            "channels": channels,
+            "limits": {
+                "max_posts_per_member": 16,
+                "max_calls_per_member": 256,
+                "max_body_bytes": 65536,
+            }
+        })
+    }
+
+    #[test]
+    fn plan_index_builds_composite_board_nodes_and_resolves_downstream_inherits() {
+        let cost_model = CostModel::default();
+
+        // 2-member board whose members inherit two distinct snapshots + 1 shared in-plan parent,
+        // and a downstream solo computer inheriting from member `neon`.
+        let root = base_computer(1, "shell", 0, Value::Null);
+        let root_id = computer_id(&root);
+
+        let group2 = "11".repeat(32);
+        let group2_16 = &group2[..16];
+        let neon = board_member_computer(
+            &group2,
+            "neon",
+            1,
+            "claude",
+            2,
+            json!({"computer": root_id, "folder": "."}),
+        );
+        let opus = board_member_computer(
+            &group2,
+            "opus",
+            1,
+            "codex",
+            0,
+            json!({"snapshot": "r0001-1", "folder": "."}),
+        );
+        let neon_id = computer_id(&neon);
+        let opus_id = computer_id(&opus);
+
+        let downstream = base_computer(
+            2,
+            "agy",
+            0,
+            json!({"computer": neon_id, "folder": "."}),
+        );
+        let downstream_id = computer_id(&downstream);
+
+        let plan_2 = json!({
+            "name": "board-2-peer",
+            "id": "fedcba9876543210",
+            "computers": {
+                &root_id: root.clone(),
+                &neon_id: neon.clone(),
+                &opus_id: opus.clone(),
+                &downstream_id: downstream.clone(),
+            },
+            "boards": {
+                group2_16: symmetric_board_entry(&group2, &[("neon", &neon_id), ("opus", &opus_id)]),
+            }
+        });
+
+        let idx = PlanIndex::from_plan_value(&plan_2, &cost_model).unwrap();
+        // 3 nodes total: root (solo), board (composite), downstream (solo).
+        assert_eq!(idx.computer_ids.len(), 3);
+        let root_node = idx.id_to_node[&root_id];
+        let board_node = idx.id_to_node[group2_16];
+        let down_node = idx.id_to_node[&downstream_id];
+        assert_eq!(idx.id_to_node[&neon_id], board_node);
+        assert_eq!(idx.id_to_node[&opus_id], board_node);
+        assert_eq!(idx.computer_ids[board_node], group2_16);
+        assert!(matches!(idx.node_kinds[root_node], NodeKind::Computer));
+        assert!(matches!(idx.node_kinds[down_node], NodeKind::Computer));
+        match &idx.node_kinds[board_node] {
+            NodeKind::Board(bs) => {
+                assert_eq!(bs.group16, group2_16);
+                assert_eq!(bs.group, [0x11; 32]);
+                assert_eq!(bs.members.len(), 2);
+                assert_eq!(bs.members["neon"], neon_id);
+                assert_eq!(bs.members["opus"], opus_id);
+                assert_eq!(bs.open_config.mode, BoardMode::KvmLive);
+            }
+            NodeKind::Computer => panic!("expected Board node kind"),
+        }
+        // Parent chain: root -> board -> downstream.
+        assert_eq!(idx.specs[root_node].parent, None);
+        assert_eq!(idx.specs[board_node].parent, Some(root_node));
+        assert_eq!(idx.specs[down_node].parent, Some(board_node));
+        // Summed demands and max_cost_micros across both members.
+        assert_eq!(
+            idx.specs[board_node].demands,
+            PoolCounts {
+                vm_ram: vm_memory_budget_mb(&neon) + vm_memory_budget_mb(&opus),
+                claude: 1,
+                codex: 1,
+                agy: 0,
+                inkling: 1,
+            }
+        );
+        assert!(idx.uses_mac_worker[board_node]);
+        assert_eq!(
+            idx.specs[board_node].max_cost_micros,
+            cost_model.estimate_max_cost(&neon).unwrap()
+                + cost_model.estimate_max_cost(&opus).unwrap()
+        );
+
+        // 3-member board where each member inherits a distinct snapshot (0 in-plan parents).
+        let group3 = "22".repeat(32);
+        let group3_16 = &group3[..16];
+        let m_a = board_member_computer(
+            &group3,
+            "alpha",
+            1,
+            "claude",
+            1,
+            json!({"snapshot": "r0001-1", "folder": "."}),
+        );
+        let m_b = board_member_computer(
+            &group3,
+            "beta",
+            1,
+            "codex",
+            0,
+            json!({"snapshot": "r0002-1", "folder": "."}),
+        );
+        let m_c = board_member_computer(
+            &group3,
+            "gamma",
+            1,
+            "inkling",
+            0,
+            json!({"snapshot": "r0003-2", "folder": "."}),
+        );
+        let (a_id, b_id, c_id) = (computer_id(&m_a), computer_id(&m_b), computer_id(&m_c));
+        let plan_3 = json!({
+            "name": "board-3-peer",
+            "id": "1234567890abcdef",
+            "computers": {
+                &a_id: m_a.clone(),
+                &b_id: m_b.clone(),
+                &c_id: m_c.clone(),
+            },
+            "boards": {
+                group3_16: symmetric_board_entry(&group3, &[("alpha", &a_id), ("beta", &b_id), ("gamma", &c_id)]),
+            }
+        });
+        let idx3 = PlanIndex::from_plan_value(&plan_3, &cost_model).unwrap();
+        assert_eq!(idx3.computer_ids.len(), 1);
+        assert_eq!(idx3.specs[0].parent, None);
+        assert_eq!(idx3.id_to_node[group3_16], 0);
+        assert_eq!(idx3.id_to_node[&a_id], 0);
+        assert_eq!(idx3.id_to_node[&b_id], 0);
+        assert_eq!(idx3.id_to_node[&c_id], 0);
+        assert_eq!(
+            idx3.specs[0].demands,
+            PoolCounts {
+                vm_ram: vm_memory_budget_mb(&m_a)
+                    + vm_memory_budget_mb(&m_b)
+                    + vm_memory_budget_mb(&m_c),
+                claude: 1,
+                codex: 1,
+                agy: 0,
+                inkling: 2,
+            }
+        );
+        assert!(idx3.uses_mac_worker[0]);
+    }
+
+    #[test]
+    fn plan_index_rejects_board_bijection_orphan_and_multi_parent_errors() {
+        let cost_model = CostModel::default();
+        let group = "33".repeat(32);
+        let group16 = &group[..16];
+        let a = board_member_computer(&group, "a", 1, "claude", 0, Value::Null);
+        let b = board_member_computer(&group, "b", 1, "codex", 0, Value::Null);
+        let (a_id, b_id) = (computer_id(&a), computer_id(&b));
+
+        // 1. Orphan board computer (has `board` field, but `plan.boards` omitted).
+        let orphan_comp_plan = json!({
+            "name": "orphan-comp",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": { &a_id: a.clone(), &b_id: b.clone() }
+        });
+        assert!(PlanIndex::from_plan_value(&orphan_comp_plan, &cost_model).is_err());
+
+        // 2. Orphan board def (member `b` missing from `plan.computers`).
+        let orphan_board_plan = json!({
+            "name": "orphan-board",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": { &a_id: a.clone() },
+            "boards": { group16: symmetric_board_entry(&group, &[("a", &a_id), ("b", &b_id)]) }
+        });
+        assert!(PlanIndex::from_plan_value(&orphan_board_plan, &cost_model).is_err());
+
+        // 3. Mismatched member name (`plan.boards` swaps `a` and `b` cids).
+        let swapped_plan = json!({
+            "name": "swapped",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": { &a_id: a.clone(), &b_id: b.clone() },
+            "boards": { group16: symmetric_board_entry(&group, &[("a", &b_id), ("b", &a_id)]) }
+        });
+        assert!(PlanIndex::from_plan_value(&swapped_plan, &cost_model).is_err());
+
+        // 4. Duplicate member cid claimed twice in `plan.boards`.
+        let dup_cid_plan = json!({
+            "name": "dup-cid",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": { &a_id: a.clone(), &b_id: b.clone() },
+            "boards": { group16: symmetric_board_entry(&group, &[("a", &a_id), ("b", &a_id)]) }
+        });
+        assert!(PlanIndex::from_plan_value(&dup_cid_plan, &cost_model).is_err());
+
+        // 5. Extra unclaimed board computer carrying same group.
+        let c = board_member_computer(&group, "c", 1, "shell", 0, Value::Null);
+        let c_id = computer_id(&c);
+        let extra_member_plan = json!({
+            "name": "extra-member",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": { &a_id: a.clone(), &b_id: b.clone(), &c_id: c },
+            "boards": { group16: symmetric_board_entry(&group, &[("a", &a_id), ("b", &b_id)]) }
+        });
+        assert!(PlanIndex::from_plan_value(&extra_member_plan, &cost_model).is_err());
+
+        // 6. Solo computer claimed by `plan.boards` (missing `board` binding on computer def).
+        let solo = base_computer(9, "shell", 0, Value::Null);
+        let solo_id = computer_id(&solo);
+        let solo_claimed_plan = json!({
+            "name": "solo-claimed",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": { &a_id: a.clone(), &solo_id: solo },
+            "boards": { group16: symmetric_board_entry(&group, &[("a", &a_id), ("b", &solo_id)]) }
+        });
+        assert!(PlanIndex::from_plan_value(&solo_claimed_plan, &cost_model).is_err());
+
+        // 7. Board key `group16` disagrees with `group` prefix.
+        let bad_key_plan = json!({
+            "name": "bad-key",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": { &a_id: a.clone(), &b_id: b.clone() },
+            "boards": { "deadbeefdeadbeef": symmetric_board_entry(&group, &[("a", &a_id), ("b", &b_id)]) }
+        });
+        assert!(PlanIndex::from_plan_value(&bad_key_plan, &cost_model).is_err());
+
+        // 8. Multi-parent rejection: two members inherit from two distinct in-plan computers.
+        let p1 = base_computer(1, "shell", 0, Value::Null);
+        let p2 = base_computer(2, "shell", 0, Value::Null);
+        let (p1_id, p2_id) = (computer_id(&p1), computer_id(&p2));
+        let mp_group = "44".repeat(32);
+        let mp_a = board_member_computer(
+            &mp_group,
+            "a",
+            1,
+            "claude",
+            0,
+            json!({"computer": p1_id, "folder": "."}),
+        );
+        let mp_b = board_member_computer(
+            &mp_group,
+            "b",
+            1,
+            "codex",
+            0,
+            json!({"computer": p2_id, "folder": "."}),
+        );
+        let (mp_a_id, mp_b_id) = (computer_id(&mp_a), computer_id(&mp_b));
+        let multi_parent_plan = json!({
+            "name": "multi-parent",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": {
+                &p1_id: p1,
+                &p2_id: p2,
+                &mp_a_id: mp_a,
+                &mp_b_id: mp_b,
+            },
+            "boards": {
+                &mp_group[..16]: symmetric_board_entry(&mp_group, &[("a", &mp_a_id), ("b", &mp_b_id)]),
+            }
+        });
+        let err = PlanIndex::from_plan_value(&multi_parent_plan, &cost_model).unwrap_err();
+        assert!(err.to_string().contains("at most 1 distinct in-plan parent"), "{err}");
+
+        // 9. Self-cycle inside a board (member `b` inherits from sibling `a` in same board).
+        let cyc_group = "55".repeat(32);
+        let cyc_a = board_member_computer(&cyc_group, "a", 1, "claude", 0, Value::Null);
+        let cyc_a_id = computer_id(&cyc_a);
+        let cyc_b = board_member_computer(
+            &cyc_group,
+            "b",
+            1,
+            "codex",
+            0,
+            json!({"computer": cyc_a_id, "folder": "."}),
+        );
+        let cyc_b_id = computer_id(&cyc_b);
+        let cyc_plan = json!({
+            "name": "board-self-cycle",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": { &cyc_a_id: cyc_a, &cyc_b_id: cyc_b },
+            "boards": {
+                &cyc_group[..16]: symmetric_board_entry(&cyc_group, &[("a", &cyc_a_id), ("b", &cyc_b_id)]),
+            }
+        });
+        let err = PlanIndex::from_plan_value(&cyc_plan, &cost_model).unwrap_err();
+        assert!(err.to_string().contains("cycle"), "{err}");
+
+        // 10. Solo computer cannot inherit directly from bare `group16` (must name a member cid).
+        let bad_down = base_computer(1, "shell", 0, json!({"computer": group16, "folder": "."}));
+        let bad_down_id = computer_id(&bad_down);
+        let bad_down_plan = json!({
+            "name": "bad-down",
+            "id": "aaaaaaaaaaaaaaaa",
+            "computers": { &a_id: a, &b_id: b, &bad_down_id: bad_down },
+            "boards": { group16: symmetric_board_entry(&group, &[("a", &a_id), ("b", &b_id)]) }
+        });
+        assert!(PlanIndex::from_plan_value(&bad_down_plan, &cost_model).is_err());
+    }
+
+    #[test]
+    fn plan_index_accepts_exact_nix_evaluated_board_plans() {
+        let cost_model = CostModel::default();
+
+        // Exact JSON emitted by `nix eval` for `lib/default.nix` (`root -> 2-member board -> fork`).
+        let nix_plan_2: Value = serde_json::from_str(r#"{
+          "atMost":{"agents":2,"computers":4,"inklingJobs":0,"requests":7},
+          "boards":{"4f818437f4167946":{
+            "channels":[
+              {"allow":null,"from":"neon","name":"neon","to":["opus"],"wake":["opus"]},
+              {"allow":null,"from":"opus","name":"opus","to":["neon"],"wake":["neon"]}
+            ],
+            "group":"4f818437f4167946296b13980256a3ab677cd83b10ee0ffbf76a7f325b6463b6",
+            "limits":{"max_body_bytes":65536,"max_calls_per_member":256,"max_posts_per_member":16},
+            "members":{"neon":"4a9b7cf81f1c5028","opus":"d258bfde2e3ee4e2"}
+          }},
+          "computers":{
+            "28fa66e6d53c98c6":{"agents":{"synth":{"cli":"shell","effort":"none","model":"none","requests":["echo synth"]}},"conversation":false,"disk":20,"inherits":{"computer":"4a9b7cf81f1c5028","folder":"."},"inkling":0,"memory":4,"minutes":30,"network":"none","processors":2,"sample":1,"work":{}},
+            "4a9b7cf81f1c5028":{"agents":{"main":{"cli":"claude","effort":"high","model":"claude-opus-5-6","requests":["open","turn 2","turn 3"]}},"board":{"group":"4f818437f4167946296b13980256a3ab677cd83b10ee0ffbf76a7f325b6463b6","member":"neon","mode":"live"},"conversation":false,"disk":20,"inherits":{"computer":"b2f16465601b23ec","folder":"."},"inkling":0,"memory":4,"minutes":30,"network":"none","processors":2,"sample":1,"work":{}},
+            "b2f16465601b23ec":{"agents":{"prep":{"cli":"shell","effort":"none","model":"none","requests":["echo prep"]}},"conversation":false,"disk":20,"inherits":null,"inkling":0,"memory":4,"minutes":15,"network":"none","processors":2,"sample":1,"work":{}},
+            "d258bfde2e3ee4e2":{"agents":{"main":{"cli":"codex","effort":"high","model":"gpt-6.3-astra","requests":["check board","check board"]}},"board":{"group":"4f818437f4167946296b13980256a3ab677cd83b10ee0ffbf76a7f325b6463b6","member":"opus","mode":"live"},"conversation":false,"disk":20,"inherits":{"folder":".","snapshot":"r0001-1"},"inkling":0,"memory":4,"minutes":30,"network":"none","processors":2,"sample":1,"work":{}}
+          },
+          "id":"c2ecc9d148047fb3",
+          "name":"board-direct",
+          "names":{"after":{"synth":"28fa66e6d53c98c6"},"debate":{"neon":"4a9b7cf81f1c5028","opus":"d258bfde2e3ee4e2"},"setup":{"root":"b2f16465601b23ec"}}
+        }"#).unwrap();
+
+        let idx2 = PlanIndex::from_plan_value(&nix_plan_2, &cost_model).unwrap();
+        assert_eq!(idx2.computer_ids.len(), 3);
+        let root_i = idx2.id_to_node["b2f16465601b23ec"];
+        let board_i = idx2.id_to_node["4f818437f4167946"];
+        let synth_i = idx2.id_to_node["28fa66e6d53c98c6"];
+        assert_eq!(idx2.id_to_node["4a9b7cf81f1c5028"], board_i);
+        assert_eq!(idx2.id_to_node["d258bfde2e3ee4e2"], board_i);
+        assert_eq!(idx2.specs[root_i].parent, None);
+        assert_eq!(idx2.specs[board_i].parent, Some(root_i));
+        assert_eq!(idx2.specs[synth_i].parent, Some(board_i));
+
+        // Exact JSON emitted by `nix eval` for 3-member custom-channel/allowlist/limits board.
+        let nix_plan_3: Value = serde_json::from_str(r#"{
+          "atMost":{"agents":3,"computers":3,"inklingJobs":0,"requests":6},
+          "boards":{"32a45f01751ac292":{
+            "channels":[
+              {"allow":null,"from":"alpha","name":"broadcast","to":["beta","gamma"],"wake":["beta"]},
+              {"allow":["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],"from":"beta","name":"reply","to":["alpha"],"wake":["alpha"]}
+            ],
+            "group":"32a45f01751ac292eb89ddf0f4854614acffd85c966b80283ce835038c3d290f",
+            "limits":{"max_body_bytes":4096,"max_calls_per_member":128,"max_posts_per_member":8},
+            "members":{"alpha":"872fdb878770f885","beta":"841968f5c04cee59","gamma":"57e20998253ae07f"}
+          }},
+          "computers":{
+            "57e20998253ae07f":{"agents":{"main":{"cli":"codex","effort":"high","model":"gpt-6.3-astra","requests":["check board","check board"]}},"board":{"group":"32a45f01751ac292eb89ddf0f4854614acffd85c966b80283ce835038c3d290f","member":"gamma","mode":"live"},"conversation":false,"disk":20,"inherits":{"folder":".","snapshot":"r0001-1"},"inkling":0,"memory":4,"minutes":30,"network":"none","processors":2,"sample":1,"work":{}},
+            "841968f5c04cee59":{"agents":{"main":{"cli":"codex","effort":"high","model":"gpt-6.3-astra","requests":["check board","check board"]}},"board":{"group":"32a45f01751ac292eb89ddf0f4854614acffd85c966b80283ce835038c3d290f","member":"beta","mode":"live"},"conversation":false,"disk":20,"inherits":{"folder":".","snapshot":"r0001-1"},"inkling":0,"memory":4,"minutes":30,"network":"none","processors":2,"sample":1,"work":{}},
+            "872fdb878770f885":{"agents":{"main":{"cli":"codex","effort":"high","model":"gpt-6.3-astra","requests":["check board","check board"]}},"board":{"group":"32a45f01751ac292eb89ddf0f4854614acffd85c966b80283ce835038c3d290f","member":"alpha","mode":"live"},"conversation":false,"disk":20,"inherits":{"folder":".","snapshot":"r0001-1"},"inkling":0,"memory":4,"minutes":30,"network":"none","processors":2,"sample":1,"work":{}}
+          },
+          "id":"9b3ffd0a60c9f912",
+          "name":"board-3-custom",
+          "names":{"triad":{"alpha":"872fdb878770f885","beta":"841968f5c04cee59","gamma":"57e20998253ae07f"}}
+        }"#).unwrap();
+
+        let idx3 = PlanIndex::from_plan_value(&nix_plan_3, &cost_model).unwrap();
+        assert_eq!(idx3.computer_ids.len(), 1);
+        assert_eq!(idx3.specs[0].parent, None);
+        match &idx3.node_kinds[0] {
+            NodeKind::Board(bs) => {
+                assert_eq!(bs.open_config.channels.len(), 2);
+                assert_eq!(bs.open_config.limits.max_posts_per_member, 8);
+                assert_eq!(bs.open_config.limits.max_calls_per_member, 128);
+                assert_eq!(bs.open_config.limits.max_body_bytes, 4096);
+                assert!(bs.open_config.channels[1].allow.is_some());
+            }
+            NodeKind::Computer => panic!("expected Board"),
+        }
     }
 
     #[test]

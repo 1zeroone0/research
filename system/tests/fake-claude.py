@@ -9,20 +9,23 @@ text = json.loads(p.stdout.readline())["result"]["content"][0]["text"].strip(); 
 os.makedirs(os.path.expanduser("~/.claude/projects/x"), exist_ok=True); open(os.path.expanduser("~/.claude/projects/x/id.jsonl"), "w").write("native turn\n")
 run = os.environ.get("RUN", "r0001")
 name = os.environ.get("NAME", "a")
+sibling_runs = [r for r in ("r0001", "r0002") if r != run]
 leaks = [d for d in (
-    "/srv/lab/runs/r0002",
-    "/srv/lab/runs/r0001/work.img",
-    "/srv/lab/snapshots/r0001-1",
+    *[f"/srv/lab/runs/{r}" for r in sibling_runs],
+    f"/srv/lab/runs/{run}/work.img",
+    f"/srv/lab/snapshots/{run}-1",
     "/srv/lab/plans",
-    "/srv/lab/jobs/r0001",
+    "/srv/lab/boards",
+    f"/srv/lab/jobs/{run}",
     "/home/engineer",
-    "/run/lab/r0002",
+    *[f"/run/lab/{r}" for r in sibling_runs],
     "/var/lib/agent-codex",
     "/var/lib/agent-agy",
     f"/srv/lab/runs/{run}/trace/kernel.txt",
     f"/srv/lab/runs/{run}/conversations/{name}/1-prompt.txt",
     f"/run/lab/{run}/vsock_2",
     f"/run/lab/{run}/vsock_3",
+    f"/run/lab/{run}/vsock_4",
 ) if os.path.exists(d) and os.access(d, os.R_OK)]
 trace_parent = f"/srv/lab/runs/{run}/trace"
 if os.path.isdir(trace_parent):

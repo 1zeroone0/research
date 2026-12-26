@@ -12,7 +12,8 @@
 use crate::evidence;
 use lab_primitives::{
     constants::{
-        MAX_JOB_RESULT_BYTES, MAX_JSON_LINE_BYTES, MAX_KERNEL_TRACE_BYTES, MAX_PENDING_INKLING_JOBS,
+        MAX_JOB_RESULT_BYTES, MAX_JSON_LINE_BYTES, MAX_KERNEL_TRACE_BYTES,
+        MAX_PENDING_INKLING_JOBS, MAX_REQUESTS_PER_AGENT,
     },
     frame::{job_content_hash, read_frame, read_frame_bounded, read_json_line, write_frame},
     hash::{encode_hex, sha256_length_prefixed},
@@ -370,6 +371,98 @@ pub fn stream_conversations_to_guest(socket: &str, dir: &str) -> io::Result<()> 
     }
 }
 
+/// Parsed CLI arguments for `lab-host execute`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecuteCliArgs<'a> {
+    pub run: &'a str,
+    pub agent: &'a str,
+    pub socket: &'a str,
+    pub log: &'a str,
+    pub about: &'a str,
+    pub allow_unbounded: bool,
+    pub board_turn: Option<u64>,
+}
+
+/// Validates an optional `board_turn` against `1..=MAX_REQUESTS_PER_AGENT` (`1..=100`).
+pub fn validate_board_turn(board_turn: Option<u64>) -> io::Result<Option<u64>> {
+    match board_turn {
+        None => Ok(None),
+        Some(t) if (1..=MAX_REQUESTS_PER_AGENT as u64).contains(&t) => Ok(Some(t)),
+        Some(t) => Err(invalid_data_error(format!(
+            "invalid board_turn: {t} (must be 1..={MAX_REQUESTS_PER_AGENT})"
+        ))),
+    }
+}
+
+/// Parses `execute` CLI arguments: optional `--unbounded` and optional `--board-turn <N>`
+/// (leading or trailing) around the 5 required positionals `RUN AGENT SOCKET LOG ABOUT`.
+pub fn parse_execute_cli_args<'a>(args: &[&'a str]) -> io::Result<ExecuteCliArgs<'a>> {
+    const EXEC_USAGE: &str =
+        "usage: lab-host execute [--unbounded] [--board-turn N] RUN AGENT SOCKET LOG ABOUT";
+    let mut allow_unbounded = false;
+    let mut board_turn: Option<u64> = None;
+    let mut i = 0usize;
+
+    let parse_flag = |slice: &[&'a str],
+                      idx: &mut usize,
+                      allow_unbounded: &mut bool,
+                      board_turn: &mut Option<u64>|
+     -> io::Result<bool> {
+        match slice.get(*idx).copied() {
+            Some("--unbounded") => {
+                if *allow_unbounded {
+                    return Err(io_error("duplicate --unbounded flag"));
+                }
+                *allow_unbounded = true;
+                *idx += 1;
+                Ok(true)
+            }
+            Some("--board-turn") => {
+                if board_turn.is_some() {
+                    return Err(io_error("duplicate --board-turn flag"));
+                }
+                let val_s = slice
+                    .get(*idx + 1)
+                    .copied()
+                    .ok_or_else(|| io_error("--board-turn requires a turn number"))?;
+                let parsed = val_s
+                    .parse::<u64>()
+                    .map_err(|_| invalid_data_error(format!("invalid --board-turn: {val_s}")))?;
+                *board_turn = validate_board_turn(Some(parsed))?;
+                *idx += 2;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    };
+
+    while parse_flag(args, &mut i, &mut allow_unbounded, &mut board_turn)? {}
+    if args.len().saturating_sub(i) < 5 {
+        return Err(io_error(EXEC_USAGE));
+    }
+    let [run, agent, socket, log, about] = [
+        args[i],
+        args[i + 1],
+        args[i + 2],
+        args[i + 3],
+        args[i + 4],
+    ];
+    i += 5;
+    while parse_flag(args, &mut i, &mut allow_unbounded, &mut board_turn)? {}
+    if i != args.len() {
+        return Err(io_error(EXEC_USAGE));
+    }
+    Ok(ExecuteCliArgs {
+        run,
+        agent,
+        socket,
+        log,
+        about,
+        allow_unbounded,
+        board_turn,
+    })
+}
+
 /// MCP JSON-RPC server exposing the single `execute` tool backed by `Journal`.
 /// `allow_unbounded` is set ONLY by host-owned `cli = "shell"` (`--unbounded`) so deterministic
 /// stage scripts waiting in the Mac GPU FIFO queue are not killed by an arbitrary 3600 s wall-clock
@@ -381,7 +474,9 @@ pub fn serve_mcp_execute_tool(
     log: &str,
     about: &str,
     allow_unbounded: bool,
+    board_turn: Option<u64>,
 ) -> io::Result<()> {
+    let board_turn = validate_board_turn(board_turn)?;
     let caller = parse_run_number(run)?;
     let journal = Arc::new(Mutex::new(Journal::open(Path::new(log))?));
     let out = Arc::new(Mutex::new(io::stdout()));
@@ -438,6 +533,7 @@ Commands may run at the same time as each other. If a reply says the outcome is 
                         &socket,
                         args,
                         allow_unbounded,
+                        board_turn,
                     )
                     .unwrap_or_else(|e| {
                         (format!("The computer could not be used: {e}"), true)
@@ -476,14 +572,16 @@ Commands may run at the same time as each other. If a reply says the outcome is 
     Ok(())
 }
 
-fn invoke_guest_command_over_stream(
+pub(crate) fn invoke_guest_command_over_stream(
     journal: &Mutex<Journal>,
     caller: u32,
     agent: &str,
     conn: &UnixStream,
     args: &Value,
     allow_unbounded: bool,
+    board_turn: Option<u64>,
 ) -> io::Result<(String, bool)> {
+    let board_turn = validate_board_turn(board_turn)?;
     let command = args["command"]
         .as_str()
         .ok_or_else(|| io_error("command must be text"))?;
@@ -501,17 +599,20 @@ fn invoke_guest_command_over_stream(
         let mut j = journal.lock().unwrap();
         let key = j.next_key();
         let input_hash = sha256_length_prefixed(&[command.as_bytes()]);
-        let meta = match timeout {
+        let mut meta = match timeout {
             Some(secs) => json!({"command": command, "timeout": secs}),
             None => json!({"command": command, "no_timeout": true}),
         };
+        if let Some(turn) = board_turn {
+            meta["board_turn"] = json!(turn);
+        }
         match j.admit(caller, key, &input_hash, meta)? {
             JournalAdmission::Fresh(p) => (key, p),
             _ => return Err(io_error("request number was used before")),
         }
     };
 
-    let wire_req = match timeout {
+    let mut wire_req = match timeout {
         Some(secs) => json!({
             "command": command,
             "timeout": secs,
@@ -523,6 +624,9 @@ fn invoke_guest_command_over_stream(
             "name": format!("{agent}-{key}")
         }),
     };
+    if let Some(turn) = board_turn {
+        wire_req["board_turn"] = json!(turn);
+    }
     let answer = (|| {
         (&*conn).write_all(format!("{wire_req}\n").as_bytes())?;
         read_json_line(&mut BufReader::new(conn))
@@ -580,6 +684,7 @@ fn invoke_guest_command_over_stream(
 
 /// Executes one guest command with WAL-before-effect `Journal` admission and explicit
 /// distinction between pre-execution `"rejected"`, post-admission `"unknown"`, and completed `"exit"`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn invoke_guest_command(
     journal: &Mutex<Journal>,
     caller: u32,
@@ -587,23 +692,33 @@ pub fn invoke_guest_command(
     socket: &str,
     args: &Value,
 ) -> io::Result<(String, bool)> {
-    invoke_guest_command_with_mode(journal, caller, agent, socket, args, false)
+    invoke_guest_command_with_mode(journal, caller, agent, socket, args, false, None)
 }
 
-fn invoke_guest_command_with_mode(
+pub fn invoke_guest_command_with_mode(
     journal: &Mutex<Journal>,
     caller: u32,
     agent: &str,
     socket: &str,
     args: &Value,
     allow_unbounded: bool,
+    board_turn: Option<u64>,
 ) -> io::Result<(String, bool)> {
     // Validate arguments and dial BEFORE journal admission so pre-send errors leave zero ambiguity.
+    let board_turn = validate_board_turn(board_turn)?;
     let _ = args["command"]
         .as_str()
         .ok_or_else(|| io_error("command must be text"))?;
     let conn = connect_guest_vsock(socket, 1)?;
-    invoke_guest_command_over_stream(journal, caller, agent, &conn, args, allow_unbounded)
+    invoke_guest_command_over_stream(
+        journal,
+        caller,
+        agent,
+        &conn,
+        args,
+        allow_unbounded,
+        board_turn,
+    )
 }
 
 /// Accepts guest vsock:2 connections (from guest `model`) and bridges them to `/srv/lab/jobs/{run}`.
@@ -854,6 +969,7 @@ mod tests {
             &c1,
             &json!({"command": "x"}),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(txt, "Not run: bad command");
@@ -873,6 +989,7 @@ mod tests {
             &c2,
             &json!({"command": "y"}),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(txt, "Outcome unknown: syncfs failed");
@@ -892,6 +1009,7 @@ mod tests {
             &c_drop,
             &json!({"command": "d"}),
             false,
+            None,
         )
         .unwrap();
         assert!(txt.starts_with("Outcome unknown:"));
@@ -911,6 +1029,7 @@ mod tests {
             &c3,
             &json!({"command": "z"}),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(txt, "ok\n");
@@ -943,6 +1062,7 @@ mod tests {
             &c1,
             &json!({"command": "echo hi", "no_timeout": true}),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(txt, "bounded\n");
@@ -966,6 +1086,7 @@ mod tests {
             &c2,
             &json!({"command": "model ...", "no_timeout": true}),
             true,
+            None,
         )
         .unwrap();
         assert_eq!(txt, "unbounded\n");
@@ -1126,5 +1247,216 @@ mod tests {
         let (rh, rb) = read_frame(&client).unwrap();
         assert_eq!(rh["status"], "done");
         assert_eq!(rb, b"fast");
+    }
+
+    #[test]
+    fn parse_execute_cli_args_handles_unbounded_and_board_turn_positions() {
+        let solo = parse_execute_cli_args(&["r0001", "a", "/vsock", "/log", "about"]).unwrap();
+        assert_eq!(
+            solo,
+            ExecuteCliArgs {
+                run: "r0001",
+                agent: "a",
+                socket: "/vsock",
+                log: "/log",
+                about: "about",
+                allow_unbounded: false,
+                board_turn: None,
+            }
+        );
+
+        let unbounded =
+            parse_execute_cli_args(&["--unbounded", "r0001", "s", "/vsock", "/log", "about"])
+                .unwrap();
+        assert!(unbounded.allow_unbounded);
+        assert_eq!(unbounded.board_turn, None);
+
+        let trailing = parse_execute_cli_args(&[
+            "r0001",
+            "a",
+            "/vsock",
+            "/log",
+            "about",
+            "--board-turn",
+            "3",
+        ])
+        .unwrap();
+        assert!(!trailing.allow_unbounded);
+        assert_eq!(trailing.board_turn, Some(3));
+
+        let both_shell = parse_execute_cli_args(&[
+            "--unbounded",
+            "r0001",
+            "s",
+            "/vsock",
+            "/log",
+            "about",
+            "--board-turn",
+            "100",
+        ])
+        .unwrap();
+        assert!(both_shell.allow_unbounded);
+        assert_eq!(both_shell.board_turn, Some(100));
+
+        let both_leading = parse_execute_cli_args(&[
+            "--board-turn",
+            "1",
+            "--unbounded",
+            "r0001",
+            "s",
+            "/vsock",
+            "/log",
+            "about",
+        ])
+        .unwrap();
+        assert!(both_leading.allow_unbounded);
+        assert_eq!(both_leading.board_turn, Some(1));
+
+        for bad in [
+            &["r0001", "a", "/vsock", "/log", "about", "--board-turn", "0"][..],
+            &["r0001", "a", "/vsock", "/log", "about", "--board-turn", "101"],
+            &["r0001", "a", "/vsock", "/log", "about", "--board-turn", "-1"],
+            &["r0001", "a", "/vsock", "/log", "about", "--board-turn", "abc"],
+            &["r0001", "a", "/vsock", "/log", "about", "--board-turn"],
+            &[
+                "--board-turn",
+                "1",
+                "r0001",
+                "a",
+                "/vsock",
+                "/log",
+                "about",
+                "--board-turn",
+                "2",
+            ],
+            &[
+                "--unbounded",
+                "r0001",
+                "a",
+                "/vsock",
+                "/log",
+                "about",
+                "--unbounded",
+            ],
+            &["r0001", "a", "/vsock", "/log"],
+            &["r0001", "a", "/vsock", "/log", "about", "--unknown"],
+        ] {
+            assert!(
+                parse_execute_cli_args(bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invoke_guest_command_plumbs_or_omits_board_turn_over_vsock() {
+        let dir = TempDir::new("board-turn-wire");
+        let log_path = dir.0.join("a.jsonl");
+        let journal = Mutex::new(Journal::open(&log_path).unwrap());
+
+        // 1. board_turn = None omits `board_turn` key (byte-identical solo request).
+        let (c1, mut s1) = UnixStream::pair().unwrap();
+        let t1 = thread::spawn(move || {
+            let req = read_json_line(&mut BufReader::new(&s1)).unwrap();
+            assert!(req.get("board_turn").is_none());
+            assert_eq!(req["command"], "echo solo");
+            writeln!(s1, "{{\"exit\":0,\"timed_out\":false,\"output\":\"solo\\n\"}}").unwrap();
+        });
+        let (out1, err1) = invoke_guest_command_over_stream(
+            &journal,
+            1,
+            "a",
+            &c1,
+            &json!({"command": "echo solo"}),
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(out1, "solo\n");
+        assert!(!err1);
+        t1.join().unwrap();
+
+        // 2. board_turn = Some(3) sends `"board_turn": 3`.
+        let (c2, mut s2) = UnixStream::pair().unwrap();
+        let t2 = thread::spawn(move || {
+            let req = read_json_line(&mut BufReader::new(&s2)).unwrap();
+            assert_eq!(req["board_turn"], 3);
+            assert_eq!(req["command"], "board read");
+            writeln!(s2, "{{\"exit\":0,\"timed_out\":false,\"output\":\"ok\\n\"}}").unwrap();
+        });
+        let (out2, err2) = invoke_guest_command_over_stream(
+            &journal,
+            1,
+            "a",
+            &c2,
+            &json!({"command": "board read"}),
+            false,
+            Some(3),
+        )
+        .unwrap();
+        assert_eq!(out2, "ok\n");
+        assert!(!err2);
+        t2.join().unwrap();
+
+        // 3. Unbounded shell + board_turn = Some(100) sends both `no_timeout` and `board_turn`.
+        let (c3, mut s3) = UnixStream::pair().unwrap();
+        let t3 = thread::spawn(move || {
+            let req = read_json_line(&mut BufReader::new(&s3)).unwrap();
+            assert_eq!(req["no_timeout"], true);
+            assert_eq!(req["board_turn"], 100);
+            writeln!(s3, "{{\"exit\":0,\"timed_out\":false,\"output\":\"sh\\n\"}}").unwrap();
+        });
+        let (out3, err3) = invoke_guest_command_over_stream(
+            &journal,
+            1,
+            "s",
+            &c3,
+            &json!({"command": "board post", "no_timeout": true}),
+            true,
+            Some(100),
+        )
+        .unwrap();
+        assert_eq!(out3, "sh\n");
+        assert!(!err3);
+        t3.join().unwrap();
+
+        // 4. Out-of-range board_turn (0, 101) rejected BEFORE journal admission or socket write.
+        let entries_before = fs::read_to_string(&log_path).unwrap().lines().count();
+        let (c_bad, _s_bad) = UnixStream::pair().unwrap();
+        for bad_turn in [0u64, 101] {
+            let err = invoke_guest_command_over_stream(
+                &journal,
+                1,
+                "a",
+                &c_bad,
+                &json!({"command": "true"}),
+                false,
+                Some(bad_turn),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap().lines().count(),
+            entries_before
+        );
+
+        // 5. `invoke_guest_command` wrapper remains compatible and fails cleanly before journal
+        //    admission on a non-socket path (leaving journal untouched).
+        let not_sock = dir.0.join("not-a-sock");
+        fs::write(&not_sock, b"").unwrap();
+        let err_wrap = invoke_guest_command(
+            &journal,
+            1,
+            "a",
+            not_sock.to_str().unwrap(),
+            &json!({"command": "echo wrap"}),
+        )
+        .unwrap_err();
+        assert_eq!(err_wrap.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap().lines().count(),
+            entries_before
+        );
     }
 }
