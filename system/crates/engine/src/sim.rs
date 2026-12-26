@@ -4346,7 +4346,7 @@ mod board_sim {
         fn is_read_reserved(&self, member: &str) -> bool {
             let om = &self.members[member];
             let calls_left = self.config.limits.max_calls_per_member.saturating_sub(om.calls_used);
-            let reserve = if self.mode == BoardMode::KvmReplay {
+            let reserve = if self.mode == BoardMode::KvmReplay || self.config.limits.max_calls_per_member == u64::MAX {
                 0
             } else if self.config.channels.iter().any(|c| c.from == member) {
                 self.config.limits.max_posts_per_member.saturating_sub(om.fresh_posts)

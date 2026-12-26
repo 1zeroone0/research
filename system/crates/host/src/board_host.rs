@@ -33,7 +33,7 @@ use lab_primitives::{
         is_valid_board_name, parse_strict_json, parse_wire_request_header, to_canonical_json,
         AgentExitObs, AgentExitStatus, BoardBindings, BoardErrorCode, BoardOpenConfig,
         BoardWalEvent, BoardWireReply, FileObjectStore, TrustDomain, MAX_BOARD_HEADER_BYTES,
-        MAX_BOARD_WAL_BYTES, MAX_BOARD_WAL_RECORD_BYTES,
+        MAX_BOARD_WAL_RECORD_BYTES,
     },
     hash::{decode_hex_32, encode_hex},
     io::{invalid_data_error, io_error, open_regular_nofollow},
@@ -427,11 +427,6 @@ impl ReadOnlyFileWalStore {
         }
         let mut store = Self { file, len: 0 };
         let len = store.file.metadata()?.len();
-        if len > MAX_BOARD_WAL_BYTES {
-            return Err(invalid_data_error(format!(
-                "board WAL exceeds size ceiling ({len} > {MAX_BOARD_WAL_BYTES})"
-            )));
-        }
         store.len = len;
         Ok(store)
     }
@@ -1256,6 +1251,11 @@ mod tests {
 
     fn human_room(dir: &Path, max_calls: u64) {
         let mut cfg = two_member_config();
+        if max_calls != u64::MAX {
+            cfg.limits.max_posts_per_member = 16;
+        } else {
+            cfg.members[0].agents[0].max_requests = rules::board::MAX_BOARD_REQUESTS_PER_MEMBER;
+        }
         cfg.limits.max_calls_per_member = max_calls;
         cfg.members.push(MemberConfig {
             name: "roone".into(),
@@ -1362,10 +1362,45 @@ mod tests {
     }
 
     #[test]
+    fn wake_and_replay_beyond_legacy_credits() {
+        let t = TempDir::new("wake");
+        let dir = &t.0.join("room");
+        human_room(dir, u64::MAX);
+        let mut wal = live(dir);
+        for n in 1..=105 {
+            let hdr = BoardWireRequest::Post {
+                channel: "reply".into(), key: n, turn: n, bytes: 1,
+            }.encode_header_line().unwrap();
+            assert!(wal.handle_wire_frame("alpha", &hdr, b"x").unwrap().committed);
+            human::drive(&mut wal, 2, false).unwrap();
+            assert_eq!(wal.read_progress(2).fetched, n);
+            human::say(&mut wal, 2, "at_alpha", n, b"again", true).unwrap();
+            finish_vm(&mut wal, "alpha", n);
+            if n == 100 {
+                drop(wal);
+                wal = live(dir);
+                assert_eq!(human::say(&mut wal, 2, "at_alpha", n, b"again", true).unwrap()["retry"], true);
+            }
+            wal.grant_member("alpha").unwrap();
+            wal.issue("alpha", n+1, "a").unwrap();
+        }
+        assert_eq!(wal.core().member_state(2).calls_used, 315);
+        assert_eq!(wal.core().member_state(0).active_turn, 106);
+        finish_vm(&mut wal, "alpha", 106);
+        finish_vm(&mut wal, "beta", 1);
+        human::drive(&mut wal, 2, true).unwrap();
+        wal.close(CloseReason::Normal).unwrap();
+        drop(wal);
+        let verified = verify_board_dir(dir, None).unwrap();
+        assert_eq!(verified.publications, 210);
+        assert!(verified.closed && !verified.had_failure);
+    }
+
+    #[test]
     fn human_exact_budget_at_maximum_refresh_frequency() {
-        let mut limits = BoardLimits::default();
+        let mut limits = BoardLimits { max_posts_per_member:16, max_calls_per_member:256, max_body_bytes:65536 };
         assert_eq!(limits.human_slot(6).unwrap().max_requests, 97);
-        assert!(limits.human_slot(7).is_err());
+        assert!(limits.human_slot(7).is_ok());
         limits.max_calls_per_member = 79;
         assert!(limits.human_slot(2).is_err());
         let t = TempDir::new("budget");

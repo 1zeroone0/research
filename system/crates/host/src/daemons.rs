@@ -13,7 +13,7 @@ use crate::evidence;
 use lab_primitives::{
     constants::{
         MAX_JOB_RESULT_BYTES, MAX_JSON_LINE_BYTES, MAX_KERNEL_TRACE_BYTES,
-        MAX_PENDING_INKLING_JOBS, MAX_REQUESTS_PER_AGENT,
+        MAX_PENDING_INKLING_JOBS,
     },
     frame::{job_content_hash, read_frame, read_frame_bounded, read_json_line, write_frame},
     hash::{encode_hex, sha256_length_prefixed},
@@ -383,13 +383,13 @@ pub struct ExecuteCliArgs<'a> {
     pub board_turn: Option<u64>,
 }
 
-/// Validates an optional `board_turn` against `1..=MAX_REQUESTS_PER_AGENT` (`1..=100`).
+/// Board turn zero is reserved for no active turn.
 pub fn validate_board_turn(board_turn: Option<u64>) -> io::Result<Option<u64>> {
     match board_turn {
         None => Ok(None),
-        Some(t) if (1..=MAX_REQUESTS_PER_AGENT as u64).contains(&t) => Ok(Some(t)),
+        Some(t) if t > 0 => Ok(Some(t)),
         Some(t) => Err(invalid_data_error(format!(
-            "invalid board_turn: {t} (must be 1..={MAX_REQUESTS_PER_AGENT})"
+            "invalid board_turn: {t} (must be positive)"
         ))),
     }
 }
@@ -515,7 +515,7 @@ Commands may run at the same time as each other. If a reply says the outcome is 
             ),
                 "inputSchema": {"type": "object", "required": ["command"], "properties": {
                     "command": {"type": "string"},
-                    "timeout": {"type": "integer", "description": "Seconds, 1 to 3600. Default 120. The command and everything it started is then killed."}
+                    "timeout": {"type": "integer", "description": "Optional positive seconds before killing this command and its processes. Omit to wait for completion."}
                 }}}]}),
             "tools/call" if m["params"]["name"] == "execute" => {
                 let (journal, out, socket, agent) = (
@@ -585,15 +585,14 @@ pub(crate) fn invoke_guest_command_over_stream(
     let command = args["command"]
         .as_str()
         .ok_or_else(|| io_error("command must be text"))?;
-    let unbounded = allow_unbounded && args["no_timeout"] == Value::Bool(true);
-    let timeout = if unbounded {
-        conn.set_read_timeout(None)?;
-        None
-    } else {
-        let secs = args["timeout"].as_u64().unwrap_or(120).clamp(1, 3600);
-        conn.set_read_timeout(Some(Duration::from_secs(secs + 30)))?;
-        Some(secs)
+    // A deadline belongs to the caller. Never cut off a running command by default.
+    let timeout = match args.get("timeout") {
+        _ if allow_unbounded && args["no_timeout"] == true => None,
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().filter(|&t| t > 0)
+            .ok_or_else(|| io_error("timeout must be positive seconds"))?),
     };
+    conn.set_read_timeout(None)?; // the guest owns any explicit deadline
 
     let (key, permit) = {
         let mut j = journal.lock().unwrap();
@@ -1047,12 +1046,12 @@ mod tests {
         let log_path = dir.0.join("a.jsonl");
         let journal = Mutex::new(Journal::open(&log_path).unwrap());
 
-        // Untrusted MCP caller (allow_unbounded=false) CANNOT bypass timeout with no_timeout=true.
+        // No implicit deadline, including on an ordinary MCP call.
         let (c1, mut s1) = UnixStream::pair().unwrap();
         let t1 = thread::spawn(move || {
             let req = read_json_line(&mut BufReader::new(&s1)).unwrap();
-            assert_eq!(req["timeout"], 120);
-            assert!(req.get("no_timeout").is_none());
+            assert_eq!(req["no_timeout"], true);
+            assert!(req.get("timeout").is_none());
             writeln!(s1, "{{\"exit\":0,\"timed_out\":false,\"output\":\"bounded\\n\"}}").unwrap();
         });
         let (txt, err) = invoke_guest_command_over_stream(
@@ -1060,14 +1059,14 @@ mod tests {
             1,
             "a",
             &c1,
-            &json!({"command": "echo hi", "no_timeout": true}),
+            &json!({"command": "echo hi"}),
             false,
             None,
         )
         .unwrap();
         assert_eq!(txt, "bounded\n");
         assert!(!err);
-        assert_eq!(c1.read_timeout().unwrap(), Some(Duration::from_secs(150)));
+        assert_eq!(c1.read_timeout().unwrap(), None);
         t1.join().unwrap();
 
         // Host-owned shell caller (allow_unbounded=true) with no_timeout=true clears read timeout
@@ -1314,7 +1313,6 @@ mod tests {
 
         for bad in [
             &["r0001", "a", "/vsock", "/log", "about", "--board-turn", "0"][..],
-            &["r0001", "a", "/vsock", "/log", "about", "--board-turn", "101"],
             &["r0001", "a", "/vsock", "/log", "about", "--board-turn", "-1"],
             &["r0001", "a", "/vsock", "/log", "about", "--board-turn", "abc"],
             &["r0001", "a", "/vsock", "/log", "about", "--board-turn"],
@@ -1420,10 +1418,10 @@ mod tests {
         assert!(!err3);
         t3.join().unwrap();
 
-        // 4. Out-of-range board_turn (0, 101) rejected BEFORE journal admission or socket write.
+        // 4. Out-of-range board_turn zero rejected BEFORE journal admission or socket write.
         let entries_before = fs::read_to_string(&log_path).unwrap().lines().count();
         let (c_bad, _s_bad) = UnixStream::pair().unwrap();
-        for bad_turn in [0u64, 101] {
+        for bad_turn in [0u64] {
             let err = invoke_guest_command_over_stream(
                 &journal,
                 1,

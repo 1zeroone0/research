@@ -2545,7 +2545,7 @@ const BOARD_MUTANTS: &[Mutant] = &[
         file: BOARD_ENG,
         test_filter: "board::tests::board_wal_size_envelope",
         expected_reason: "wal_envelope",
-        real: "        let read_charge = if is_read_or_get {\n            let charge = normalized_read_wal_charge(self.next_seq, encoded_line.len());\n            let per_member_read_budget = READ_WAL_POOL_BYTES / (self.spec.members.len() as u64);\n            if self.member_read_wal_bytes[m_idx].saturating_add(charge) > per_member_read_budget {\n                return Self::non_wal_error_dispatch(BoardErrorCode::Exhausted);\n            }\n            charge\n        } else {\n            0\n        };",
+        real: "        let read_charge = if is_read_or_get {\n            let charge = normalized_read_wal_charge(self.next_seq, encoded_line.len());\n            let per_member_read_budget = READ_WAL_POOL_BYTES / (self.spec.members.len() as u64);\n            if self.core.max_calls_per_member() != u64::MAX && self.member_read_wal_bytes[m_idx].saturating_add(charge) > per_member_read_budget {\n                return Self::non_wal_error_dispatch(BoardErrorCode::Exhausted);\n            }\n            charge\n        } else {\n            0\n        };",
         wrong: "        let read_charge = if false && is_read_or_get {\n            let _ = READ_WAL_POOL_BYTES;\n            0\n        } else {\n            0\n        };",
         ..PLAIN
     },

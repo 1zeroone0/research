@@ -24,6 +24,8 @@ def make_board_plan(plan_id, members, channels=None, limits=None, sample=1, extr
         "max_body_bytes": 65536,
         **(limits or {}),
     }
+    if limits == {}:
+        norm_limits = {"max_body_bytes": 65536}
     if channels is None:
         norm_channels = [
             {
@@ -560,7 +562,10 @@ with subtest("host member: live phone feed, broadcast, mention, VM-only converge
     ready(runs, 1)
     log_path = f"/run/chat-{pid}"
     box.succeed(f"{mac} board-follow {pid} {hg} 1 0 </dev/null >{log_path} 2>&1 &")
+    box.succeed(f"{mac} board-follow {pid} {hg} 1 0 --json </dev/null >{log_path}.json 2>&1 &")
     box.wait_until_succeeds(f"grep -F '[alice] hello' {log_path}")
+    box.wait_until_succeeds(f"""grep -F '"activity":"alice"' {log_path}.json | grep -F '"state":"running"'""")
+    box.wait_until_succeeds(f"""grep -F '"activity":"bob"' {log_path}.json | grep -F '"command":1'""")
     feed = box.succeed(f"cat {log_path}")
     assert "\033" not in feed and r"\n" in feed, feed
     general = human_say(pid, hg, "roone", 101, "general")
@@ -579,6 +584,12 @@ with subtest("host member: live phone feed, broadcast, mention, VM-only converge
     check = json.loads(lab("board-verify", short))
     assert check["close_reason"] == "normal" and check["publications"] == 3, check
     box.wait_until_succeeds(f"grep -F 'closed: normal root={check['root']}' {log_path}")
+    box.wait_until_succeeds(f"grep -F '{check['root']}' {log_path}.json")
+    events = [json.loads(s) for s in box.succeed(f"cat {log_path}.json").splitlines()]
+    assert [e["i"] for e in events if "i" in e] == [1]
+    changes = [(e["activity"], e["agent"], e["command"], e["state"]) for e in events if "command" in e]
+    assert len(changes) == len(set(changes)), changes
+    assert not any("/work/" in str(e) or "general" in str(e) for e in events)
     assert f"{short} {check['root']} off" in lab("board-changes")
     lab("board-verify", short, "--root", check["root"])
     for r in runs:
@@ -597,6 +608,25 @@ with subtest("host member: live phone feed, broadcast, mention, VM-only converge
     assert check["close_reason"] == "cancelled", check
     lab("board-verify", short, "--root", check["root"])
     assert "[alice] hello" in box.succeed(f"{mac} board-follow {pid} {hg} 1 0")
+
+with subtest("one opening request; actual wakes, not a finite list of turns"):
+    pid = "8c" * 8
+    # The fixture stops producing messages; the scheduler must neither stop
+    # before the last one nor ask another question after quiescence.
+    peers = {
+        "a": {**small, "agents": {"x": {**shell("echo 1 | board post a -"),
+            "onWake": 'set -eu; echo "$BOARD_TURN" >> /work/seen; if [ "$BOARD_TURN" -lt 7 ]; then echo a | board post a -; fi'}}},
+        "b": {**small, "agents": {"y": {**shell("true"),
+            "onWake": 'set -eu; board read > /work/inbox; echo b | board post b -'}}},
+    }
+    hp, hg, short, ids = make_board_plan(pid, peers, limits={})
+    assert box.succeed(send(hp)).strip() == pid
+    box.wait_until_fails(f"test -e /srv/lab/plans/{pid}.on")
+    check = json.loads(lab("board-verify", short))
+    assert check["close_reason"] == "normal" and check["publications"] == 12, check
+    runs = {c["id"]: c["run"] for c in json.loads(lab("status"))}
+    assert disk(runs[ids["a"]], "cat seen").splitlines() == ["2","3","4","5","6","7"]
+    lab("board-verify", short, "--root", check["root"])
 
 with subtest("stopping all board tests leaves nothing running"):
     left = {

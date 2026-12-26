@@ -1073,7 +1073,7 @@ fn metal_cache_is_never_passed_to_script_or_custom_turn_script() {
             script_args: &[],
             extra_envs: &[],
             metal_cache: None,
-            timeout: Duration::from_secs(30),
+            timeout: Some(Duration::from_secs(30)),
         },
     );
     let no_mc_args: Vec<String> = no_mc_cmd
@@ -1108,7 +1108,7 @@ fn metal_cache_is_never_passed_to_script_or_custom_turn_script() {
             script_args: &[],
             extra_envs: &[],
             metal_cache: Some(&lease),
-            timeout: Duration::from_secs(30),
+            timeout: Some(Duration::from_secs(30)),
         },
     );
     let with_mc_args: Vec<String> = with_mc_cmd

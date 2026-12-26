@@ -15,7 +15,7 @@ import tempfile
 SSH = ["ssh", "-o", "BatchMode=yes", "minis"]
 LAB = ["sudo", "-n", "/run/current-system/sw/bin/lab"]
 STORE = Path("data/experiments")
-USAGE = "usage: run.sh STAGE [go | chat [ROOM_NUMBER]]"
+USAGE = "usage: run.sh STAGE [go [SHA256] | chat [ROOM_NUMBER]]"
 
 
 def lab(*args):
@@ -65,7 +65,8 @@ def rooms(plan):
 
 
 def routes(human, room):
-    # A misleading channel name must never turn a /dm into a broadcast.
+    # Names address existing channels, never grant access. @ is public;
+    # only /dm can send privately. Never infer membership from a prefix.
     peers = sorted(set(room["members"]) - {human})
     to = {human: ("#general", peers, peers)}
     for peer in peers:
@@ -78,26 +79,34 @@ def routes(human, room):
         matches = [name for name, (_, audience, wake) in to.items()
                    if c["to"] == audience and c["wake"] == wake]
         name = c["name"]
-        if name in matches:
+        if name.startswith("at_") and name not in to:
+            group = name[3:]
+            if (group not in ("all", human) and re.fullmatch("[a-z][a-z0-9_]*", group)
+                    and c["to"] == peers and c["wake"] and set(c["wake"]) <= set(peers)):
+                result["@" + group] = name
+        elif name in matches:
             result[to[name][0]] = name
-        elif name not in to and len(matches) == 1:
+        elif name not in to and not name.startswith("dm_") and len(matches) == 1:
             result.setdefault(to[matches[0]][0], name)
+    if "#general" in result and "all" not in peers:
+        result["@all"] = result["#general"]
     return result
 
 
 def review(plan, path, digest):
-    print("at most:", plan["atMost"])
-    models = Counter((a["cli"], a["model"], a["effort"], len(a["requests"]))
+    print("at most:", {k: v for k, v in plan["atMost"].items() if v is not None})
+    models = Counter((a["cli"], a["model"], a["effort"], None if "onWake" in a else len(a["requests"]))
                      for c in plan["computers"].values() for a in c["agents"].values())
     for (cli, model, effort, turns), n in models.items():
-        print(f"  {n} × {cli} {model} {effort}: {turns} turns")
+        print(f"  {n} × {cli} {model} {effort}:", "on wake" if turns is None else f"{turns} turns")
     for number, (human, room) in enumerate(rooms(plan), 1):
-        print(f"room {number} as {human} · {room['limits']['max_posts_per_member']} posts each")
+        posts = room["limits"].get("max_posts_per_member")
+        print(f"room {number} as {human}" + ("" if posts is None else f" · {posts} posts each"))
         for peer, cid in room["members"].items():
             if peer != human:
                 agents = plan["computers"][cid]["agents"].values()
-                print(" ", peer, " ".join(f"{a['model']} ×{len(a['requests'])}" for a in agents))
-        aliases = {name: label for label, name in routes(human, room).items()}
+                print(" ", peer, " ".join(a["model"] if "onWake" in a else f"{a['model']} ×{len(a['requests'])}" for a in agents))
+        aliases = {name: label for label, name in routes(human, room).items() if label != "@all"}
         for c in room["channels"]:
             if human == c["from"] or human in c["to"]:
                 label = aliases.get(c["name"], c["name"])
@@ -111,9 +120,9 @@ def message(line, channels):
     if not parts:
         return None
     if parts[0] == "/dm" and len(parts) == 3:
-        label, text = "/dm " + parts[1], parts[2]
+        label, text = "/dm " + parts[1].lower(), parts[2]
     elif parts[0].startswith("@") and len(parts) >= 2:
-        label, text = parts[0], line.split(None, 1)[1]
+        label, text = parts[0].lower(), line.split(None, 1)[1]
     elif parts[0][0] in "@/":
         raise ValueError("use @peer text, /dm peer text or /kill")
     else:
@@ -141,6 +150,35 @@ def lines(stream):
                 yield src is stream, line.decode()
 
 
+def welcome(human, room, channels, activity):
+    peers = sorted(set(room["members"]) - {human})
+    print(f"{human} · " + "  ".join(peers))
+    if "#general" in channels:
+        print("Text or @all → everyone" if "@all" in channels else "Text → everyone")
+    for c in room["channels"]:
+        if c["from"] != human:
+            continue
+        name = c["name"]
+        if name.startswith("at_") and name[3:] not in peers and channels.get("@" + name[3:]) == name:
+            print(f"@{name[3:]} → {', '.join(c['wake'])}")
+    if any(k.startswith("@") and k != "@all" for k in channels):
+        print("@name wakes publicly" + (" · /dm name is private" if any(k.startswith("/dm ") for k in channels) else ""))
+    if not activity:
+        print("Posts only · host does not report activity")
+
+
+def show_activity(e, room, human):
+    peer = e["activity"]
+    if peer == human or peer not in room["members"]:
+        raise ValueError("activity outside this board")
+    if "command" in e:
+        status = {"invoke": "started", "reply": "returned", "unknown": "outcome unknown"}[e["state"]]
+        slot = "" if e["agent"] == "main" else "/" + e["agent"]
+        print(f"  · {peer}{slot} command {e['command']} {status}")
+    else:
+        print(f"  · {peer} {e['state']} · turn {e['turn']}")
+
+
 def chat(plan, number, pin):
     available = list(rooms(plan))
     if not 1 <= number <= len(available):
@@ -163,19 +201,21 @@ def chat(plan, number, pin):
                     if e["member"] != human or target not in ("current", attempt):
                         raise ValueError("wrong chat route")
                     save(pin, attempt.encode(), immutable=True)
-                    print(f"{human} · " + "  ".join(channels))
+                    welcome(human, room, channels, e.get("activity", False))
+                elif "activity" in e:
+                    show_activity(e, room, human)
                 elif "reason" in e:
                     print(f"closed: {e['reason']} root={e['root']}")
                     return
                 else:
                     print(f"[{e['from']}] {e['text']}")
+            elif attempt is None:
+                print("not yet attached; message not sent")
             elif line.strip() == "/kill":
                 if sp.run(lab("cancel", plan["id"]), stdin=sp.DEVNULL).returncode == 0:
                     print("cancelled")
                     return
                 print("cancel not confirmed")
-            elif attempt is None:
-                print("not yet attached; message not sent")
             else:
                 try:
                     post = message(line, channels)
@@ -197,7 +237,7 @@ def chat(plan, number, pin):
 
 
 def main(args):
-    if not args or len(args) > 3 or (len(args) == 3 and args[1] != "chat"):
+    if not args or len(args) > 3 or (len(args) == 3 and args[1] not in ("chat", "go")):
         raise ValueError(USAGE)
     stage = args[0].removesuffix(".nix").rstrip("/")
     mode = args[1] if len(args) > 1 else "review"
@@ -226,14 +266,16 @@ def main(args):
     plan = json.loads(raw)
     if plan["name"] != name or plan["id"] != plan_id or hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("reviewed plan changed; refusing")
+    if mode == "go" and len(args) == 3 and (preview or digest != args[2]):
+        raise ValueError("review does not match approved plan; refusing")
     ref = f"{plan_id} {digest}\n".encode()
     if preview:
         save(path, raw, immutable=True)
-    if mode != "chat":
+    count = len(list(rooms(plan)))
+    if preview or (mode == "go" and not count):
         review(plan, path, digest)
     if preview:
         save(reviewed, ref)
-    count = len(list(rooms(plan)))
     if mode == "go":
         if preview and count:
             print(f"Review saved. Submit with: system/hosts/mac/run.sh {stage} go")
@@ -243,11 +285,11 @@ def main(args):
         save(launched, ref)
         if not count:
             return
-        print(f"Reattach: system/hosts/mac/run.sh {stage} chat" + (" ROOM_NUMBER" if count > 1 else ""))
         if count != 1 or not sys.stdin.isatty():
+            print(f"Reattach: system/hosts/mac/run.sh {stage} chat" + (" ROOM_NUMBER" if count > 1 else ""))
             return
     if mode in ("chat", "go"):
-        number = int(args[2]) if len(args) == 3 else 1
+        number = int(args[2]) if mode == "chat" and len(args) == 3 else 1
         chat(plan, number, state / f"{digest}-{number}.attempt")
 
 

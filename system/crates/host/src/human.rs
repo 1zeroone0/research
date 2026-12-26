@@ -194,7 +194,10 @@ fn feed(wal: &Live, h: usize, after: u64) -> io::Result<Value> {
     if after > fetched {
         return Err(io_error("cursor beyond inbox"));
     }
+    // Reattach in bounded pages, never materialize the entire inbox in a single
+    // subprocess response. The cursor counts only this member's messages.
     let mut messages = Vec::new();
+    let mut bytes = 0;
     let core = wal.core();
     for (index, p) in (0..core.pub_len())
         .map(|i| core.get_pub(i))
@@ -203,6 +206,8 @@ fn feed(wal: &Live, h: usize, after: u64) -> io::Result<Value> {
         .enumerate()
         .skip(after as usize)
     {
+        if bytes >= lab_primitives::board::MAX_BOARD_REPLY_BYTES { break; }
+        bytes += p.body_bytes * 2 + 256; // hex and per-message envelope
         let body = wal
             .objects()
             .get(&halves_to_digest(p.body_hash), p.body_bytes)?;
@@ -212,7 +217,7 @@ fn feed(wal: &Live, h: usize, after: u64) -> io::Result<Value> {
         }));
     }
     Ok(json!({
-        "messages":messages, "reason":wal.close_reason().map(close_reason_str),
+        "more":after + (messages.len() as u64) < fetched, "messages":messages, "reason":wal.close_reason().map(close_reason_str),
         "root":wal.closed_root()?.map(|d| encode_hex(&d)),
     }))
 }

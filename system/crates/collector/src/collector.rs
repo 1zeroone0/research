@@ -33,12 +33,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Default physical safety timeout (seconds) for untrusted participant scripts on the Mac GPU.
-/// Overridable via `job_timeout_secs` in `collect.json`.
-pub const INKLING_JOB_TIMEOUT_SECS: u64 = 1800;
-/// Default physical safety timeout (seconds) for one `cli = "inkling"` turn on the Mac GPU.
-/// Overridable via `turn_timeout_secs` in `collect.json`.
-pub const INKLING_TURN_TIMEOUT_SECS: u64 = 600;
 /// Default idle lifetime (seconds) for persistent turn workers (`0` = one-shot path, explicit opt-in).
 /// Overridable via `turn_idle_secs` in `collect.json`.
 pub const INKLING_TURN_IDLE_SECS: u64 = 0;
@@ -168,7 +162,7 @@ fn waitid_exited_nowait(pid: i32) -> io::Result<()> {
 /// group members with `SIGKILL` BEFORE reaping `child` on BOTH normal exit and timeout.
 fn wait_process_group_timeout_drained(
     mut child: Child,
-    limit: Duration,
+    limit: Option<Duration>,
 ) -> io::Result<(Option<ExitStatus>, bool)> {
     let pgid = i32::try_from(child.id())
         .map_err(|_| io_error(format!("invalid child pid {}", child.id())))?;
@@ -177,7 +171,11 @@ fn wait_process_group_timeout_drained(
     let waiter = thread::spawn(move || {
         let _ = tx.send(waitid_exited_nowait(pgid));
     });
-    match rx.recv_timeout(limit) {
+    let result = match limit {
+        Some(d) => rx.recv_timeout(d),
+        None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    };
+    match result {
         Ok(wait_res) => {
             let _ = waiter.join();
             if let Err(err) = wait_res {
@@ -1057,8 +1055,8 @@ pub struct CollectorConfig {
     pub verify_weights: bool,
     pub worker_id: String,
     pub turn_script: Option<String>,
-    pub job_timeout_secs: u64,
-    pub turn_timeout_secs: u64,
+    pub job_timeout_secs: Option<u64>,
+    pub turn_timeout_secs: Option<u64>,
     pub turn_idle_secs: u64,
     pub metal_cache_template: Option<String>,
 }
@@ -1205,19 +1203,19 @@ impl CollectorConfig {
             }
         };
 
-        let opt_timeout = |key: &str, default: u64| -> io::Result<u64> {
+        let opt_timeout = |key: &str| -> io::Result<Option<u64>> {
             match v.get(key) {
-                None | Some(Value::Null) => Ok(default),
+                None | Some(Value::Null) => Ok(None),
                 Some(val) => match val.as_u64() {
-                    Some(n) if n >= 1 => Ok(n),
+                    Some(n) if n >= 1 && Instant::now().checked_add(Duration::from_secs(n)).is_some() => Ok(Some(n)),
                     _ => Err(io_error(format!(
                         "{key} in {source} must be a positive integer"
                     ))),
                 },
             }
         };
-        let job_timeout_secs = opt_timeout("job_timeout_secs", INKLING_JOB_TIMEOUT_SECS)?;
-        let turn_timeout_secs = opt_timeout("turn_timeout_secs", INKLING_TURN_TIMEOUT_SECS)?;
+        let job_timeout_secs = opt_timeout("job_timeout_secs")?;
+        let turn_timeout_secs = opt_timeout("turn_timeout_secs")?;
         let turn_idle_secs = match v.get("turn_idle_secs") {
             None | Some(Value::Null) => INKLING_TURN_IDLE_SECS,
             Some(val) => match val.as_u64() {
@@ -2116,7 +2114,7 @@ DEFAULT_TOOLS = [{
             "required": ["command"],
             "properties": {
                 "command": {"type": "string"},
-                "timeout": {"type": "integer", "description": "Seconds, 1 to 3600. Default 120."},
+                "timeout": {"type": "integer", "description": "Optional positive seconds. Omit to wait for completion."},
             },
         },
     },
@@ -2674,7 +2672,7 @@ struct SandboxedPythonParams<'a> {
     /// Optional throwaway APFS-cloned Metal shader cache (built-in turn driver ONLY).
     metal_cache: Option<&'a MetalCacheLease>,
     /// Wall time after which the whole process group is killed.
-    timeout: Duration,
+    timeout: Option<Duration>,
 }
 
 /// How one `run_sandboxed_python` ended and what it used.
@@ -2890,7 +2888,7 @@ impl TurnWorker {
     /// `deadline`, updating `last_rusage` and `last_gpu_ns` on every tick and before timeout.
     fn wait_for_ack(
         &mut self,
-        deadline: Instant,
+        deadline: Option<Instant>,
         last_rusage: &mut Option<mac_os::ProcRusageSnap>,
         last_gpu_ns: &mut u64,
     ) -> io::Result<AckOutcome> {
@@ -2898,7 +2896,7 @@ impl TurnWorker {
         let mut buf = Vec::with_capacity(MAX_WORKER_ACK_BYTES + 1);
         loop {
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|end| now >= end) {
                 if let Some(r) = self.sample_live_rusage() {
                     *last_rusage = Some(r);
                 }
@@ -2907,7 +2905,7 @@ impl TurnWorker {
                 }
                 return Ok(AckOutcome::TimedOut);
             }
-            let remaining = deadline.saturating_duration_since(now);
+            let remaining = deadline.map_or(Duration::MAX, |end| end.saturating_duration_since(now));
             let tick = remaining.min(Duration::from_secs(2));
             let timeout_ms = tick.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
             let mut pfd = libc::pollfd {
@@ -3055,7 +3053,7 @@ impl TurnWorker {
     fn turn(
         &mut self,
         request_json: &[u8],
-        deadline: Instant,
+        deadline: Option<Instant>,
         began: Instant,
     ) -> io::Result<WorkerTurnRun> {
         let seq = self.next_seq;
@@ -3563,7 +3561,7 @@ impl InklingCollector {
         &self,
         key: &WorkerKey,
         weights: &str,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> io::Result<Result<TurnWorker, (Value, Vec<u8>)>> {
         let spawn_began = Instant::now();
         let (input, output, out_dir, log_path) = self.prepare_work_dirs()?;
@@ -3615,7 +3613,7 @@ impl InklingCollector {
             script_args: &serve_args,
             extra_envs: &extra_envs,
             metal_cache: metal_cache.as_ref(),
-            timeout: Duration::from_secs(self.config.turn_timeout_secs),
+            timeout: self.config.turn_timeout_secs.map(Duration::from_secs),
         };
         let mut cmd = self.sandboxed_command(&cost_path, &params);
         let mut child = cmd
@@ -3672,7 +3670,7 @@ impl InklingCollector {
                 worker.child_identity = Some(id);
                 break;
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
                 break;
             }
             thread::sleep(Duration::from_millis(2));
@@ -3824,7 +3822,7 @@ impl InklingCollector {
             script_args: rest,
             extra_envs: &[],
             metal_cache: None,
-            timeout: Duration::from_secs(self.config.job_timeout_secs),
+            timeout: self.config.job_timeout_secs.map(Duration::from_secs),
         })?;
 
         // Process group is completely dead and drained before verifying `$OUT` `(dev, ino)` and packing.
@@ -3957,7 +3955,7 @@ impl InklingCollector {
             script_args: &[],
             extra_envs: &extra_envs,
             metal_cache: metal_cache.as_ref(),
-            timeout: Duration::from_secs(self.config.turn_timeout_secs),
+            timeout: self.config.turn_timeout_secs.map(Duration::from_secs),
         })?;
         drop(metal_cache);
 
@@ -4005,7 +4003,7 @@ impl InklingCollector {
 
         // Start turn timing and deadline AFTER fingerprinting and previous-worker eviction.
         let began = Instant::now();
-        let deadline = began + Duration::from_secs(self.config.turn_timeout_secs);
+        let deadline = self.config.turn_timeout_secs.and_then(|s| began.checked_add(Duration::from_secs(s)));
         let mut worker = match reusable {
             Some(w) => w,
             None => match self.spawn_turn_worker(&key, weights, deadline)? {
@@ -4728,7 +4726,7 @@ pub fn warm_metal_cache(config_path: &str, checkpoint: &str) -> io::Result<()> {
             script_args: &args,
             extra_envs: &[],
             metal_cache: Some(lease),
-            timeout: Duration::from_secs(collector.config.turn_timeout_secs),
+            timeout: collector.config.turn_timeout_secs.map(Duration::from_secs),
         })?;
         let (text, _) = read_truncated_excerpt(&log)?;
         if run.timed_out || !run.status.is_some_and(|s| s.success()) {
@@ -5334,8 +5332,8 @@ mod tests {
         let parsed = CollectorConfig::from_json(&cfg_legacy, "mac.json").unwrap();
         assert_eq!(parsed.worker_id, "mac");
         assert!(parsed.verify_weights);
-        assert_eq!(parsed.job_timeout_secs, INKLING_JOB_TIMEOUT_SECS);
-        assert_eq!(parsed.turn_timeout_secs, INKLING_TURN_TIMEOUT_SECS);
+        assert_eq!(parsed.job_timeout_secs, None);
+        assert_eq!(parsed.turn_timeout_secs, None);
         assert_eq!(
             parsed.checkpoints.get("base").map(String::as_str),
             Some("none")

@@ -688,7 +688,9 @@ pub fn build_agent_systemd_args(p: &AgentUnitParams<'_>) -> Vec<String> {
     }
     args.extend([
         "--setenv=DISABLE_AUTOUPDATER=1".to_owned(),
-        "--setenv=MCP_TOOL_TIMEOUT=3700000".to_owned(),
+        // The CLI accepts a signed millisecond timer, not an infinite wait.
+        // This affects transport only; no deadline is passed to the guest.
+        format!("--setenv=MCP_TOOL_TIMEOUT={}", i32::MAX),
         "--".to_owned(),
         p.core_bin.to_owned(),
         "agent".to_owned(),
@@ -1117,7 +1119,7 @@ pub(crate) fn launch_agent_request_indexed(
     board_turn: Option<u64>,
 ) -> io::Result<()> {
     require_run_exists(run)?;
-    if !is_valid_agent_name(agent) || n == 0 || n > 999 {
+    if !is_valid_agent_name(agent) || n == 0 {
         return Err(io_error("not a request"));
     }
     // Acquire `lab_lock (LOCK_SH) -> run_lock (LOCK_EX)` without starving exclusive lab writers:
@@ -1348,6 +1350,86 @@ pub(crate) fn board_say(
         "say", channel, key, gate], Some(body))
 }
 
+// Operator observations, not board messages. No calls, wakes or inbox cursor
+// changes. Sample only the verified attempt's VM slots; never relay a command,
+// its output, or any other member's inbox. The journal remains authoritative.
+#[derive(Default)]
+struct ChatActivity {
+    turns: BTreeMap<String, (u64, &'static str)>,
+    traces: BTreeMap<(String, String), (PathBuf, u64)>,
+}
+
+impl ChatActivity {
+    fn update(&mut self, out: &mut impl Write, board: &BoardPlanSpec,
+              runs: &BTreeMap<String, String>, insp: &Value) -> io::Result<()> {
+        for m in board.vm_members() {
+            let name = &m.name;
+            let s = &insp["members"][name];
+            let active = s["active_turn"].as_u64().ok_or_else(|| invalid_data_error("no active turn"))?;
+            let n = s["granted_turn"].as_u64().ok_or_else(|| invalid_data_error("no turn count"))?;
+            let ready = insp["ready_members"].as_array().is_some_and(|v| v.iter().any(|p| p == name));
+            let (turn, state) = if active != 0 {
+                (active, if s["issued_mask"] == 0 { "starting" } else { "running" })
+            } else if s["retired"] == true || m.agents.iter().all(|a| n >= a.max_requests) {
+                (n, "done")
+            } else if ready {
+                (n + 1, "ready")
+            } else {
+                (n, "idle")
+            };
+            if self.turns.insert(name.clone(), (turn, state)) == Some((turn, state)) {
+                continue;
+            }
+            writeln!(out, "{}", json!({"activity":name,"turn":turn,"state":state}))?;
+            let dir = Path::new(LAB_STATE_ROOT).join("runs").join(&runs[name]).join("trace");
+            for slot in &m.agents {
+                let key = (name.clone(), slot.name.clone());
+                if state == "running" && turn <= slot.max_requests {
+                    let path = dir.join(&slot.name).join(format!("{}.jsonl", slot.name));
+                    self.traces.entry(key).or_insert((path, 0));
+                } else if state == "done" || turn > slot.max_requests {
+                    // The same journal spans turns. Keep its cursor through
+                    // idle/ready/starting or the last event will replay.
+                    self.traces.remove(&key);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sample(&mut self, out: &mut impl Write) -> io::Result<()> {
+        for ((member, agent), (path, seen)) in &mut self.traces {
+            let Ok(meta) = path.symlink_metadata() else { continue };
+            if !meta.is_file() || meta.len() == *seen { continue; }
+            *seen = meta.len();
+            let Some((key, event)) = last_command(path, *seen) else { continue };
+            writeln!(out, "{}", json!({"activity":member,"agent":agent,"command":key,"state":event}))?;
+        }
+        out.flush()
+    }
+}
+
+// One bounded observation per changed file. A large, torn or unavailable
+// record simply produces no update; never recover/truncate a writer's journal.
+fn last_command(path: &Path, end: u64) -> Option<(u64, &'static str)> {
+    let mut file = open_regular_nofollow(path).ok()?;
+    let start = end.saturating_sub(65_536);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = vec![0; (end - start) as usize];
+    file.read_exact(&mut bytes).ok()?;
+    let data = bytes.strip_suffix(b"\n")?;
+    let line = match data.iter().rposition(|&b| b == b'\n') {
+        Some(i) => &data[i+1..],
+        None if start == 0 => data,
+        None => return None,
+    };
+    let record: Value = serde_json::from_slice(line).ok()?;
+    let event = match record["event"].as_str()? {
+        "invoke" => "invoke", "reply" => "reply", "unknown" => "unknown", _ => return None,
+    };
+    Some((record["key"].as_u64()?, event))
+}
+
 fn cmd_board_follow(plan: &str, group: &str, args: &[&str]) -> io::Result<()> {
     use crate::board_host::wal_stamp;
     let json = args.last() == Some(&"--json");
@@ -1370,11 +1452,13 @@ fn cmd_board_follow(plan: &str, group: &str, args: &[&str]) -> io::Result<()> {
     let wal = dir.join("board.wal");
     let mut stamp = None;
     let mut attached = false;
+    let mut activity = ChatActivity::default();
     let mut out = io::stdout().lock();
     loop {
         // No lock across sleep, terminal writes or SSH backpressure. The stamp
         // is sampled BEFORE the fold, so concurrent appends force another pass.
         if stamp.is_some() && stamp == Some(wal_stamp(&wal.symlink_metadata()?)) {
+            if json { activity.sample(&mut out)?; }
             thread::sleep(Duration::from_millis(200));
             continue;
         }
@@ -1397,12 +1481,16 @@ fn cmd_board_follow(plan: &str, group: &str, args: &[&str]) -> io::Result<()> {
         drop(lock);
         if !attached {
             if json {
-                writeln!(out, "{}", json!({"attempt":attempt,"member":member}))?;
+                writeln!(out, "{}", json!({"attempt":attempt,"member":member,"activity":true}))?;
             } else {
                 writeln!(out, "attached as {member} (attempt {attempt})")?;
             }
             attached = true;
             out.flush()?;
+        }
+        if json && feed["reason"].is_null() {
+            activity.update(&mut out, &board, &runs, &insp)?;
+            activity.sample(&mut out)?;
         }
         for msg in feed["messages"].as_array().ok_or_else(|| io_error("missing inbox"))? {
             let from = msg["from"].as_str().ok_or_else(|| io_error("missing sender"))?;
@@ -1415,6 +1503,11 @@ fn cmd_board_follow(plan: &str, group: &str, args: &[&str]) -> io::Result<()> {
             } else {
                 writeln!(out, "[{from}] {escaped}")?;
             }
+        }
+        if feed["more"] == true {
+            out.flush()?;
+            stamp = None; // serve the next committed page even if the board is closed
+            continue;
         }
         if let Some(reason) = feed["reason"].as_str() {
             let root = feed["root"].as_str().ok_or_else(|| io_error("missing closed root"))?;
@@ -2479,6 +2572,34 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn activity_is_bounded_metadata_never_a_transcript() {
+        let root = TempDir::new("activity");
+        let path = root.0.join("main.jsonl");
+        let mut activity = ChatActivity::default();
+        activity.traces.insert(("astra1".into(), "main".into()), (path.clone(), 0));
+        let mut out = vec![];
+        activity.sample(&mut out).unwrap(); // No trace yet.
+        let line = json!({"event":"invoke","what":{"command":"secret"},"key":7}).to_string();
+        fs::write(&path, &line).unwrap();
+        activity.sample(&mut out).unwrap();
+        assert!(out.is_empty());
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file).unwrap();
+        activity.sample(&mut out).unwrap();
+        activity.sample(&mut out).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(),
+            json!({"activity":"astra1","agent":"main","state":"invoke","command":7}));
+        out.clear();
+        writeln!(file, "{}", json!({"event":"reply","what":"secret".repeat(12000),"key":7})).unwrap();
+        activity.sample(&mut out).unwrap();
+        assert!(out.is_empty());
+        writeln!(file, "{}", json!({"event":"reply","key":8,"what":"secret"})).unwrap();
+        activity.sample(&mut out).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(),
+            json!({"activity":"astra1","agent":"main","state":"reply","command":8}));
     }
 
     #[test]

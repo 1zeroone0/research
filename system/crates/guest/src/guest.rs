@@ -10,7 +10,7 @@ use lab_primitives::{
         BoardWireRequest, MAX_BOARD_REPLY_BYTES,
     },
     encode_hex, invalid_data_error, io_error, is_valid_checkpoint_name,
-    is_valid_filename_component, is_valid_relative_subpath, sha256, MAX_REQUESTS_PER_AGENT,
+    is_valid_filename_component, is_valid_relative_subpath, sha256,
 };
 #[cfg(target_os = "linux")]
 use lab_primitives::{
@@ -67,16 +67,15 @@ pub const TRACE_EVENT_UDP: u8 = 5;
 
 pub const BOARD_VSOCK_PORT: u32 = 4;
 pub const MAX_BOARD_BODY_BYTES: u64 = 65_536;
-pub const MAX_BOARD_TURN: u64 = MAX_REQUESTS_PER_AGENT as u64;
+pub const MAX_BOARD_TURN: u64 = u64::MAX;
 
 pub const BOARD_HELP_TEXT: &str = "\
-board read [--after I]                               posts you can see: number, sender, channel, size, sha256 (large output can be redirected to a file)
+board read [--after I]                               next page: number, sender, channel, size, sha256; repeat --after LAST until empty
 board get I [--raw] > FILE                           exact bytes (tool output is cut at 30,000 bytes, so use a file; refuses TTY unless --raw)
-board post CHANNEL FILE [--key N] [--turn T]         publish 1..65536 bytes (FILE='-' for stdin; --turn defaults to $BOARD_TURN); repeating the same post is safe
+board post CHANNEL FILE [--key N] [--turn T]         publish 1..65536 bytes (FILE='-' for stdin; --turn defaults to $BOARD_TURN); same bytes retry within one turn; use --key N to distinguish repeats
 
-The list is fixed while your turn runs. Newer posts appear in your next turn, if you have one.
-Numbers are private to you. To refer to a post, quote its sha256.
-Limits for the whole run: 16 posts, 256 calls. read and get count as calls; calls equal to remaining posts are reserved for post.";
+The list is fixed while your turn runs. Newer posts appear on your next wake.
+Numbers are private to you. To refer to a post, quote its sha256.";
 
 #[cfg(target_os = "linux")]
 pub const TRACE_FLUSH_THRESHOLD_BYTES: usize = 128 * 1024;
@@ -282,24 +281,16 @@ pub(crate) fn parse_command_request(v: &Value) -> Result<CommandRequest<'_>, Str
         Some(Value::Bool(true)) => true,
         Some(_) => return Err("invalid no_timeout: must be a boolean".to_owned()),
     };
-    let timeout = if no_timeout {
-        if !matches!(v.get("timeout"), None | Some(Value::Null)) {
-            return Err("cannot specify both timeout and no_timeout".to_owned());
+    let timeout = match v.get("timeout") {
+        None | Some(Value::Null) => None,
+        Some(_) if no_timeout => return Err("cannot specify both timeout and no_timeout".to_owned()),
+        Some(t) => {
+            let secs = t.as_u64().filter(|&s| s > 0)
+                .ok_or_else(|| "invalid timeout: expected positive seconds".to_owned())?;
+            let limit = Duration::from_secs(secs);
+            std::time::Instant::now().checked_add(limit).ok_or_else(|| "timeout exceeds clock range".to_owned())?;
+            Some(limit)
         }
-        None
-    } else {
-        let secs = match v.get("timeout") {
-            None | Some(Value::Null) => 120u64,
-            Some(t) => match t.as_u64() {
-                Some(s) if (1..=3600).contains(&s) => s,
-                _ => {
-                    return Err(
-                        "invalid timeout: must be an integer between 1 and 3600".to_owned(),
-                    );
-                }
-            },
-        };
-        Some(Duration::from_secs(secs))
     };
     let board_turn = match v.get("board_turn") {
         None | Some(Value::Null) => None,
@@ -1643,12 +1634,15 @@ pub(crate) fn execute_board_cli<S: Read + Write>(
         } => {
             // Read bounded payload (<= 65537 B) BEFORE dialing vsock:4!
             let (declared_bytes, wire_body) = read_post_payload_from(&file, stdin)?;
+            // Retransmissions within one turn are idempotent. A later turn
+            // has a different causal cut even if the words are identical.
+            let scope = format!("{channel}:{turn}");
             let key = match explicit_key {
                 Some(k) => k,
                 None if declared_bytes > MAX_BOARD_BODY_BYTES => {
-                    derived_post_key(&channel, &declared_bytes.to_le_bytes())
+                    derived_post_key(&scope, &declared_bytes.to_le_bytes())
                 }
-                None => derived_post_key(&channel, &wire_body),
+                None => derived_post_key(&scope, &wire_body),
             };
             let hdr = BoardWireRequest::Post {
                 channel,
@@ -1921,17 +1915,17 @@ mod tests {
         assert_eq!(ok.timeout, Some(Duration::from_secs(30)));
         assert_eq!(ok.board_turn, None);
 
-        // Omitted timeout defaults to 120s; omitted or null board_turn yields None (solo parity).
+        // Omitted timeout waits for completion; omitted or null board_turn yields None (solo parity).
         let default_json = json!({"command": "true", "name": "a-2"});
         let default_t = parse_command_request(&default_json).unwrap();
-        assert_eq!(default_t.timeout, Some(Duration::from_secs(120)));
+        assert_eq!(default_t.timeout, None);
         assert_eq!(default_t.board_turn, None);
 
         let null_turn_json = json!({"command": "true", "name": "a-2", "board_turn": null});
         assert_eq!(parse_command_request(&null_turn_json).unwrap().board_turn, None);
 
-        // Valid board_turn bounds: 1..=100.
-        for valid_turn in [1u64, 2, 50, 100] {
+        // Positive board turn numbers.
+        for valid_turn in [1u64, 2, 50, 100, 101, 1001] {
             let bt_json = json!({"command": "board read", "name": "a-1", "board_turn": valid_turn});
             assert_eq!(parse_command_request(&bt_json).unwrap().board_turn, Some(valid_turn),
                 "guest lost board turn");
@@ -1940,7 +1934,6 @@ mod tests {
         // Invalid board_turn values are rejected before execution.
         for bad_turn in [
             json!(0),
-            json!(101),
             json!(-1),
             json!(1.5),
             json!("1"),
@@ -1962,7 +1955,7 @@ mod tests {
 
         // Invalid timeout / no_timeout values are rejected before execution.
         assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "timeout": 0})).is_err());
-        assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "timeout": 3601})).is_err());
+        assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "timeout": 3601})).is_ok());
         assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "timeout": "30"})).is_err());
         assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "timeout": -5})).is_err());
         assert!(parse_command_request(&json!({"command": "true", "name": "a-1", "no_timeout": "yes"})).is_err());
@@ -2096,7 +2089,7 @@ mod tests {
     #[test]
     fn board_constants_match_primitives_defaults() {
         assert_eq!(MAX_BOARD_BODY_BYTES, BoardLimits::default().max_body_bytes);
-        assert_eq!(MAX_BOARD_TURN, 100);
+        assert_eq!(MAX_BOARD_TURN, u64::MAX);
         assert_eq!(BOARD_VSOCK_PORT, 4);
     }
 
@@ -2376,7 +2369,7 @@ mod tests {
         let msg_path = dir.0.join("post.bin");
         let msg_bytes = b"exact\x00post-bytes\n";
         std::fs::write(&msg_path, msg_bytes).unwrap();
-        let expected_key = derived_post_key("notes", msg_bytes);
+        let expected_key = derived_post_key("notes:5", msg_bytes);
         let expected_sha = encode_hex(&sha256(msg_bytes));
 
         let (client, mut server) = UnixStream::pair().unwrap();
@@ -2441,7 +2434,7 @@ mod tests {
         let big_file = dir.0.join("big.bin");
         let big_len = 70_000usize;
         std::fs::write(&big_file, vec![b'X'; big_len]).unwrap();
-        let expected_key = derived_post_key("notes", &(big_len as u64).to_le_bytes());
+        let expected_key = derived_post_key("notes:2", &(big_len as u64).to_le_bytes());
 
         let (client, mut server) = UnixStream::pair().unwrap();
         let server_t = thread::spawn(move || {
@@ -2641,7 +2634,7 @@ mod tests {
             .collect();
         let exact_file = dir.0.join("exact64k.bin");
         std::fs::write(&exact_file, &exact_body).unwrap();
-        let expected_key = derived_post_key("notes", &exact_body);
+        let expected_key = derived_post_key("notes:1", &exact_body);
         let expected_sha = encode_hex(&sha256(&exact_body));
 
         let (client, mut server) = UnixStream::pair().unwrap();

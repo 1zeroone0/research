@@ -35,7 +35,7 @@
 //!      and preserves peers; constructor enforces `max_requests == max(agent_max_requests)`.
 //!   4. Credit conservation & transition termination: checked arithmetic throughout; every
 //!      post-open committed transition strictly decreases `total_tickets_of(self@)` (bounding
-//!      total committed transitions; liveness of external schedulers/locks/providers is not
+//!      the representable log, not imposing a research horizon; liveness of external schedulers/locks/providers is not
 //!      proved here).
 //!
 //! Checked outside Verus (by `lab-primitives`, `lab-engine`, DST, and mutants):
@@ -49,10 +49,13 @@ verus! {
 
 pub const MAX_BOARD_MEMBERS: usize = 32;
 pub const MAX_BOARD_CHANNELS: usize = 64;
-pub const MAX_FRESH_POSTS_PER_MEMBER: u64 = 16;
+// Native sequence space, not a policy. Every successful call and grant
+// advances wal_seq; no log can consume more than the entire sequence space.
+// Older finite experiments replay with their original explicit credits.
+pub const MAX_FRESH_POSTS_PER_MEMBER: u64 = u64::MAX;
 pub const MAX_BODY_BYTES: u64 = 65_536;
-pub const MAX_CALLS_PER_MEMBER: u64 = 256;
-pub const MAX_BOARD_REQUESTS_PER_MEMBER: u64 = 100;
+pub const MAX_CALLS_PER_MEMBER: u64 = u64::MAX;
+pub const MAX_BOARD_REQUESTS_PER_MEMBER: u64 = usize::MAX as u64 - 1; // next index into replay cuts
 pub const MAX_AGENTS_PER_MEMBER: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -707,7 +710,7 @@ pub open spec fn spec_post_reserve(v: BoardCoreView, member: usize) -> nat {
     match v.mode {
         BoardMode::KvmReplay => 0,
         BoardMode::KvmLive | BoardMode::LocalCooperative => {
-            if spec_member_has_writable_channel(v, member) {
+            if v.max_calls_per_member != u64::MAX && spec_member_has_writable_channel(v, member) {
                 let mr = v.member_states[member as int];
                 if mr.fresh_posts <= v.max_posts_per_member {
                     (v.max_posts_per_member - mr.fresh_posts) as nat
@@ -2155,7 +2158,7 @@ impl BoardCore {
         let reserve = match self.mode {
             BoardMode::KvmReplay => 0,
             BoardMode::KvmLive | BoardMode::LocalCooperative => {
-                if self.member_has_writable_channel(member) {
+                if self.max_calls_per_member != u64::MAX && self.member_has_writable_channel(member) {
                     self.max_posts_per_member - mr.fresh_posts
                 } else {
                     0

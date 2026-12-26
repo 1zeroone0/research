@@ -25,7 +25,9 @@ else:
     if verb == "run":
         Path("submitted").write_bytes(sys.stdin.buffer.read())
     elif verb == "board-follow":
-        print(json.dumps(dict(member="roone", attempt=3)), flush=True)
+        print(json.dumps(dict(member="roone", attempt=3, activity=True)), flush=True)
+        print(json.dumps(dict(activity="a", turn=2, state="running")), flush=True)
+        print(json.dumps(dict(activity="a", agent="main", command=3, state="reply")), flush=True)
         print(json.dumps(dict(i=1, text=r"hello\n", channel="a", **{"from":"a"})), flush=True)
         if Path("closed").exists():
             print(json.dumps(dict(reason="normal", root="f"*64)), flush=True)
@@ -64,26 +66,33 @@ def test(root):
         p.communicate()
         assert p.returncode == 0
     group = "b"*64
+    peers = ["a", "b", "c"]
     channels = [
         dict(name=name, **{"from":"roone"}, to=to, wake=wake)
         for name, to, wake in [
-            ("roone", ["a","b"], ["a","b"]), ("at_a", ["a","b"], ["a"]),
-            ("dm_b", ["b"], ["b"]), ("dm_a", ["a","b"], ["a"]),
+            ("roone", peers, peers), ("at_a", peers, ["a"]),
+            ("dm_b", ["b"], ["b"]), ("dm_a", peers, ["a"]),
+            ("at_pair", peers, ["a","b"]), ("at_private", ["a"], ["a"]),
+            ("at_b", peers, ["a"]), ("at_all", peers, ["a"]),
         ]
     ]
-    plan.update(id="c"*16, computers={"1":{"agents":{}}, "2":{"agents":{}}},
+    plan.update(id="c"*16, computers={str(i):{"agents":{}} for i in range(1,4)},
                 boards={group[:16]:dict(group=group, channels=channels, limits={"max_posts_per_member":16},
-                                        members=dict(roone=dict(kind="human"), a="1", b="2"))})
+                                        members=dict(roone=dict(kind="human"), a="1", b="2", c="3"))})
     raw = json.dumps(plan).encode()
     (root / "evaluation").write_bytes(raw)
     preview = run()
     review = preview.communicate()[0]
-    assert preview.returncode == 0 and hashlib.sha256(raw+b"\n").hexdigest().encode() in review
+    digest = hashlib.sha256(raw+b"\n").hexdigest()
+    assert preview.returncode == 0 and digest.encode() in review
+    with run("go", "f"*64, stderr=sp.PIPE) as p:
+        assert b"does not match approved plan" in p.communicate()[1] and p.returncode != 0
+    assert (root / "submitted").read_bytes() != raw + b"\n"
     (root / "evaluation").write_text("changed since review")
     # An interactive go (Rex terminal) attaches immediately; EOF only detaches.
     master, slave = pty.openpty()
     try:
-        with sp.Popen(["system/hosts/mac/run.sh", "demo", "go"], cwd=root, env=env,
+        with sp.Popen(["system/hosts/mac/run.sh", "demo", "go", digest], cwd=root, env=env,
                       stdin=slave, stdout=sp.PIPE) as p:
             while True:
                 line = p.stdout.readline()
@@ -97,17 +106,27 @@ def test(root):
         os.close(slave)
     assert (root / "submitted").read_bytes() == raw + b"\n"
     assert (root / "evaluations").read_text() == "11"
-    for lines in [b"public\n@a mention\n/dm b private\n/dm a SECRET\n", b"/kill\n"]:
+    for lines in [b"public\n@a mention\n/dm b private\n/dm a SECRET\n@all everyone\n@Pair two\n"
+                  b"@b SECRET\n@private SECRET\n@typo SECRET\n/dm pair SECRET\n", b"/kill\n"]:
         p = run("chat")
         assert b"Joining" in p.stdout.readline()
         assert b"roone" in p.stdout.readline()
-        assert p.stdout.readline().strip() == br"[a] hello\n"
+        welcome = b""
+        while True:
+            line = p.stdout.readline()
+            assert line
+            if line.startswith(b"[a] "):
+                assert line.strip() == br"[a] hello\n"
+                break
+            welcome += line
+        assert "@pair → a, b" in welcome.decode().splitlines() and b"@private" not in welcome
+        assert b"a running" in welcome and b"command 3 returned" in welcome
         out = p.communicate(lines)[0]
         assert p.returncode == 0
         if lines.startswith(b"/kill"):
             assert b"cancelled" in out
         else:
-            assert b"not declared" in out and "cancel" not in (root / "operations").read_text()
+            assert out.count(b"not declared") == 5 and "cancel" not in (root / "operations").read_text()
     (root / "closed").touch()
     p = run("chat")
     assert b"closed: normal root=" in p.stdout.read()
@@ -116,10 +135,10 @@ def test(root):
     assert [op[3] for op in ops if op[0] == "board-follow"] == ["current", "3", "3", "3"]
     assert [op for op in ops if op[0] == "cancel"] == [["cancel", plan["id"]]]
     sent = [op for op in ops if op[0] == "board-say"]
-    assert sent[0] == sent[1] and len({op[-1] for op in sent}) == 3
+    assert sent[0] == sent[1] and len({op[-1] for op in sent}) == 5
     assert all(op[1:4] == [plan["id"], group, "3"] for op in sent)
-    assert [op[4] for op in sent] == ["roone","roone","at_a","dm_b"]
-    assert (root / "sent").read_bytes() == b"public\npublic\nmention\nprivate\n"
+    assert [op[4] for op in sent] == ["roone","roone","at_a","dm_b","roone","at_pair"]
+    assert (root / "sent").read_bytes() == b"public\npublic\nmention\nprivate\neveryone\ntwo\n"
     path = root / f"data/experiments/demo-{plan['id']}.json"
     path.chmod(0o600)
     path.write_bytes(raw + b" ")

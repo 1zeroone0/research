@@ -2704,7 +2704,7 @@ fn prepare_agent_request_in(
     let a = &d["agents"][agent];
     let request = n
         .checked_sub(1)
-        .and_then(|i| a["requests"][i].as_str())
+        .and_then(|i| a["requests"][i].as_str().or_else(|| a["onWake"].as_str()))
         .ok_or_else(|| io_error("no such request"))?;
     if !c.active {
         return Err(io_error(format!("{run_name} is not running")));

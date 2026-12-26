@@ -27,8 +27,8 @@ use lab_primitives::{
         AgentExitStatus, BlobRef, BoardBindings, BoardErrorCode, BoardOpenConfig, BoardWalEvent,
         BoardWireReply, BoardWireRequest, CallResultRecord, CompiledBoardSpec, FileObjectStore,
         FrameRecord, ObjectStore, ReadEntryJson, ReplayOpenConfig, ReplaySourcePub, TrustDomain,
-        BOARD_GENESIS_PREV_HASH, MAX_BOARD_HEADER_BYTES, MAX_BOARD_WAL_BYTES,
-        MAX_BOARD_WAL_RECORD_BYTES, MAX_REPLAY_SOURCE_PUBS, READ_WAL_POOL_BYTES,
+        BOARD_GENESIS_PREV_HASH, MAX_BOARD_HEADER_BYTES,
+        MAX_BOARD_WAL_RECORD_BYTES, READ_WAL_POOL_BYTES,
     },
     hash::{decode_hex_32, encode_hex, hex_encodes, sha256, Sha256},
     io::{create_new_nofollow, fsync_dir, invalid_data_error, io_error, open_regular_nofollow},
@@ -122,7 +122,13 @@ pub struct BoardVerifySummary {
     pub ready_members: Vec<String>,
 }
 
-/// Read size of the streaming fold: room for an unfinished record and one more of any legal size.
+// The wire header is bounded, the inbox is not. Board names are <=32 ASCII
+// bytes and an entry is <240 bytes even for full-width u64 indices. Reserve
+// 4 KiB for the write channels and header. Continue at the last local index.
+const READ_PAGE: usize = (lab_primitives::board::MAX_BOARD_REPLY_BYTES as usize - 4096) / 240;
+#[cfg(test)]
+use lab_primitives::board::MAX_BOARD_WAL_BYTES;
+/// Room for an unfinished record and one more of any legal size.
 const FOLD_BUFFER_BYTES: usize = 2 * MAX_BOARD_WAL_RECORD_BYTES;
 
 /// Contiguous local prefixes for a sequential client. Derived exclusively
@@ -310,8 +316,8 @@ fn eval_call_on_core(
                     ..
                 } => {
                     let write = sorted_write_channels(spec, member_idx);
-                    let mut json_entries = Vec::with_capacity(entries.len());
-                    for e in &entries {
+                    let mut json_entries = Vec::with_capacity(entries.len().min(READ_PAGE));
+                    for e in entries.iter().take(READ_PAGE) {
                         let (from_name, chan_name) = match core.mode() {
                             BoardMode::KvmReplay => {
                                 let meta = &spec.replay_pub_meta[e.channel];
@@ -488,11 +494,6 @@ impl BoardFold {
         read_at: impl Fn(u64, &mut [u8]) -> io::Result<usize>,
         objects: &O,
     ) -> io::Result<Vec<u8>> {
-        if end > MAX_BOARD_WAL_BYTES {
-            return Err(invalid_data_error(format!(
-                "board WAL exceeds aggregate size ceiling ({end} > {MAX_BOARD_WAL_BYTES})"
-            )));
-        }
         let left = end.saturating_sub(self.good_offset);
         let mut buf = vec![0u8; left.min(FOLD_BUFFER_BYTES as u64) as usize];
         // `buf[..held]` holds the WAL from `good_offset` on.
@@ -786,7 +787,7 @@ impl BoardFold {
                             let per_member_read_budget =
                                 READ_WAL_POOL_BYTES / (spec.members.len() as u64);
                             let next_read = member_read_wal_bytes[m_idx].saturating_add(charge);
-                            if next_read > per_member_read_budget {
+                            if core.max_calls_per_member() != u64::MAX && next_read > per_member_read_budget {
                                 return Err(invalid_data_error(format!(
                                     "wal_envelope: member '{member}' exceeded per-member read WAL budget at seq {seq} ({next_read} > {per_member_read_budget})"
                                 )));
@@ -1205,7 +1206,8 @@ impl BoardWal<FileWalStore, FileObjectStore> {
         }
         let wal_path = board_dir.join("board.wal");
         let mut store = FileWalStore::open_or_create_private(&wal_path)?;
-        let existing = store.read_bounded(MAX_BOARD_WAL_BYTES)?;
+        // A torn Open fits in one frame. Never load an established log into RAM.
+        let existing = store.read_bounded(MAX_BOARD_WAL_RECORD_BYTES as u64)?;
         if !existing.is_empty() {
             if existing.contains(&b'\n') {
                 return Err(io::Error::new(
@@ -1357,7 +1359,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             verified_objects.insert((blob.sha256, blob.bytes));
         }
         let (line, hash) = encode_board_wal_line(0, &BOARD_GENESIS_PREV_HASH, &open_ev)?;
-        if line.len() > MAX_BOARD_WAL_RECORD_BYTES || line.len() as u64 > MAX_BOARD_WAL_BYTES {
+        if line.len() > MAX_BOARD_WAL_RECORD_BYTES {
             return Err(invalid_data_error(format!(
                 "wal_envelope: Open record exceeds recovery bound ({} > {MAX_BOARD_WAL_RECORD_BYTES})",
                 line.len()
@@ -1522,13 +1524,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         let next_wal_len = self
             .wal_len
             .checked_add(line_len as u64)
-            .filter(|&n| n <= MAX_BOARD_WAL_BYTES)
-            .ok_or_else(|| {
-                invalid_data_error(format!(
-                    "wal_envelope: append would exceed aggregate WAL limit ({} + {line_len} > {MAX_BOARD_WAL_BYTES})",
-                    self.wal_len
-                ))
-            })?;
+            .ok_or_else(|| invalid_data_error("board log offset overflow"))?;
         let seq = self.next_seq;
         if let Err(err) = self.store.append_and_sync(line.as_bytes()) {
             if self.store.is_poisoned() || err.kind() != io::ErrorKind::StorageFull {
@@ -1715,8 +1711,8 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
                 ReadResult::Err(err) => Self::non_wal_error_dispatch(err.into()),
                 ReadResult::Ok { turn, entries, .. } => {
                     let write = sorted_write_channels(&self.spec, m_idx);
-                    let mut json_entries = Vec::with_capacity(entries.len());
-                    for e in &entries {
+                    let mut json_entries = Vec::with_capacity(entries.len().min(READ_PAGE));
+                    for e in entries.iter().take(READ_PAGE) {
                         json_entries.push(ReadEntryJson {
                             i: e.local_index,
                             from: &self.spec.member_names[e.from],
@@ -1870,14 +1866,14 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             result,
             CallResultRecord::Read { .. } | CallResultRecord::Get { .. }
         );
-        // Non-interfering per-member read/get WAL share: reserves 32 MiB of the 128 MiB WAL for
+        // Legacy numerical-budget boards only: a per-member read/get WAL share reserves 32 MiB of the 128 MiB WAL for
         // Open, posts, Grant/Issue/Finish, and Close; charges seq-width-normalized length so
         // hidden peer traffic crossing a power-of-10 `seq` boundary can NEVER alter this member's
         // read budget!
         let read_charge = if is_read_or_get {
             let charge = normalized_read_wal_charge(self.next_seq, encoded_line.len());
             let per_member_read_budget = READ_WAL_POOL_BYTES / (self.spec.members.len() as u64);
-            if self.member_read_wal_bytes[m_idx].saturating_add(charge) > per_member_read_budget {
+            if self.core.max_calls_per_member() != u64::MAX && self.member_read_wal_bytes[m_idx].saturating_add(charge) > per_member_read_budget {
                 return Self::non_wal_error_dispatch(BoardErrorCode::Exhausted);
             }
             charge
@@ -2097,11 +2093,6 @@ pub fn verify_board_dir(
     let wal_path = board_dir.join("board.wal");
     let f = open_regular_nofollow(&wal_path)?;
     let len = f.metadata()?.len();
-    if len > MAX_BOARD_WAL_BYTES {
-        return Err(invalid_data_error(format!(
-            "board WAL exceeds size ceiling ({len} > {MAX_BOARD_WAL_BYTES})"
-        )));
-    }
     let objects = FileObjectStore::open_readonly(&board_dir.join("objects"))?;
     let summary = verify_stream(len, |off, buf| read_file_at(&f, off, buf), &objects)?;
     if let Some(exp) = expected_root {
@@ -2178,7 +2169,7 @@ fn check_board_watch_locked<S: WalStore, O: ObjectStore>(
     }
     let mr = out.core.member_state(m_idx);
     let calls_left = out.core.max_calls_per_member().saturating_sub(mr.calls_used);
-    let post_reserve = if out.core.member_has_writable_channel(m_idx) {
+    let post_reserve = if out.core.max_calls_per_member() != u64::MAX && out.core.member_has_writable_channel(m_idx) {
         out.core.max_posts_per_member().saturating_sub(mr.fresh_posts)
     } else {
         0
@@ -2223,7 +2214,7 @@ fn check_board_watch_locked<S: WalStore, O: ObjectStore>(
         if let Ok((encoded_line, _)) = encode_board_wal_line(fold.next_seq, &fold.last_hash, &ev) {
             let charge = normalized_read_wal_charge(fold.next_seq, encoded_line.len());
             let per_member_read_budget = READ_WAL_POOL_BYTES / (out.spec.members.len() as u64);
-            if out.member_read_wal_bytes[m_idx].saturating_add(charge) > per_member_read_budget {
+            if out.core.max_calls_per_member() != u64::MAX && out.member_read_wal_bytes[m_idx].saturating_add(charge) > per_member_read_budget {
                 return Ok(WatchState::Exhausted {
                     visible_total,
                     calls_left,
@@ -2285,9 +2276,9 @@ pub fn build_replay_config<O: ObjectStore>(
     cuts: Option<Vec<u64>>,
     keep: Option<&[u64]>,
 ) -> io::Result<(ReplayOpenConfig, Vec<Vec<u8>>)> {
-    if max_requests == 0 || max_requests > MAX_BOARD_REQUESTS_PER_MEMBER {
+    if max_requests == 0 || max_requests > MAX_BOARD_WAL_RECORD_BYTES as u64 || max_requests > MAX_BOARD_REQUESTS_PER_MEMBER {
         return Err(invalid_data_error(
-            "replay max_requests out of range (1..=100)",
+            "replay cuts cannot fit in the opening record",
         ));
     }
     let mut fold = BoardFold::default();
@@ -2359,9 +2350,6 @@ pub fn build_replay_config<O: ObjectStore>(
     let kept_pubs: Vec<ReplaySourcePub> = match keep {
         None => reader_pubs.into_iter().map(|(_, sp)| sp).collect(),
         Some(positions) => {
-            if positions.len() > MAX_REPLAY_SOURCE_PUBS {
-                return Err(invalid_data_error("replay keep exceeds 512 ceiling"));
-            }
             for w in positions.windows(2) {
                 if w[0] >= w[1] {
                     return Err(invalid_data_error(
@@ -2382,9 +2370,6 @@ pub fn build_replay_config<O: ObjectStore>(
         }
     };
 
-    if kept_pubs.len() > MAX_REPLAY_SOURCE_PUBS {
-        return Err(invalid_data_error("replay source_pubs exceeds 512 ceiling"));
-    }
 
     let mut blobs = Vec::with_capacity(kept_pubs.len());
     for sp in &kept_pubs {
@@ -2899,7 +2884,9 @@ mod tests {
         //    every member hits its deterministic per-member read share (`READ_WAL_POOL_BYTES / 32`),
         //    then ALL 32 final (16th) posts, `close`, reopen, and `verify` MUST all succeed under 128 MiB!
         let members: Vec<String> = (0..32).map(|i| format!("m{i:02}")).collect();
-        let cfg32 = local_cooperative_config(&members).unwrap();
+        let mut cfg32 = local_cooperative_config(&members).unwrap();
+        cfg32.limits.max_posts_per_member = 16;
+        cfg32.limits.max_calls_per_member = 256;
         let mut wal = BoardWal::create_with_stores(
             MemWalStore::default(),
             MemObjectStore::default(),
@@ -3206,7 +3193,9 @@ mod tests {
         // AND identical `WatchState` on every single call including across `seq = 1000`!
         let run_paired = |hidden_empty_reads: usize| -> (Vec<CallDispatch>, WatchState) {
             let members: Vec<String> = (0..20).map(|i| format!("m{i:02}")).collect();
-            let cfg = local_cooperative_config(&members).unwrap();
+            let mut cfg = local_cooperative_config(&members).unwrap();
+            cfg.limits.max_calls_per_member = 256;
+            cfg.limits.max_posts_per_member = 16;
             let mut wal = BoardWal::create_with_stores(
                 MemWalStore::default(),
                 MemObjectStore::default(),
@@ -3456,6 +3445,84 @@ mod tests {
         call(wal, member, req, body)
     }
 
+    #[test]
+    fn replay_same_cuts_with_and_without_one_publication() {
+        let mut cfg = live_two_peer_config();
+        for m in &mut cfg.members { m.agents[0].max_requests = 1; }
+        let mut source = BoardWal::create_with_stores(
+            MemWalStore::default(), MemObjectStore::default(), TrustDomain::KvmComputer, 1, cfg,
+            BoardBindings {
+                group: Some([1; 32]),
+                runs: BTreeMap::from([("a".into(), "r0001".into()), ("b".into(), "r0002".into())]),
+            },
+        ).unwrap();
+        let exits = || vec![AgentExitObs {
+            agent: "main".into(), status: AgentExitStatus::Ok, evidence: None,
+        }];
+        source.grant_opening_batch().unwrap();
+        for name in ["a", "b"] { source.issue(name, 1, "main").unwrap(); }
+        let mut positions = Vec::new();
+        for key in 1..=600u64 {
+            let req = BoardWireRequest::Post { channel: "a".into(), key, turn: 1, bytes: 8 };
+            positions.push(call(&mut source, "a", req, &key.to_le_bytes()).seq);
+        }
+        for name in ["a", "b"] { source.finish(name, 1, exits()).unwrap(); }
+        let (_, root, _) = source.close(CloseReason::Normal).unwrap();
+        let cuts = vec![positions[49], positions[599]];
+        positions.remove(9);
+        for keep in [None, Some(positions.as_slice())] {
+            let omitted = u64::from(keep.is_some());
+            let (view, blobs) = build_replay_config(
+                &source.store().bytes, source.objects(), "b", 2, Some(cuts.clone()), keep,
+            ).unwrap();
+            let mut objects = MemObjectStore::default();
+            for bytes in blobs { objects.put(&bytes).unwrap(); }
+            let cfg = BoardOpenConfig {
+                mode: BoardMode::KvmReplay, channels: vec![], limits: Default::default(),
+                members: vec![live_two_peer_config().members.pop().unwrap()], replay: Some(view),
+            };
+            let mut branch = BoardWal::create_with_stores(
+                MemWalStore::default(), objects, TrustDomain::KvmComputer, 2, cfg, BoardBindings::default(),
+            ).unwrap();
+            for (n, count) in [(1, 50), (2, 600)] {
+                branch.grant_member("b").unwrap();
+                branch.issue("b", n, "main").unwrap();
+                assert_eq!(branch.core().member_state(0).granted_p, count - omitted);
+                let got = call(&mut branch, "b", BoardWireRequest::Get { i: 10 }, b"");
+                assert_eq!(got.reply_body, (10 + omitted).to_le_bytes());
+                branch.finish("b", n, exits()).unwrap();
+            }
+            let (_, expected, _) = branch.close(CloseReason::Normal).unwrap();
+            assert_eq!(verify_board_wal(&branch.store().bytes, branch.objects()).unwrap().root, Some(expected));
+        }
+        assert_eq!(verify_board_wal(&source.store().bytes, source.objects()).unwrap().root, Some(root));
+    }
+
+    #[test]
+    fn a_frame_is_not_an_inbox_limit() {
+        let mut wal = local_board(&["a","b","c"]);
+        for i in 1..=1100 {
+            post(&mut wal, "a", i, b"x");
+        }
+        let mut after = 0;
+        while after < 1100 {
+            let d = call(&mut wal, "b", BoardWireRequest::Read { after }, b"");
+            let v: serde_json::Value = serde_json::from_slice(&d.reply_header).unwrap();
+            let page = v["entries"].as_array().unwrap();
+            assert!(!page.is_empty());
+            for e in page {
+                after += 1;
+                assert_eq!(e["i"], after);
+            }
+        }
+        assert_eq!(after, 1100);
+        assert_eq!(wal.read_progress(1).listed, 1100);
+        wal.close(CloseReason::Normal).unwrap();
+        let reopened = BoardWal::open_with_stores(wal.store().clone(), wal.objects().clone(), None).unwrap();
+        assert_eq!(wal.closed_root().unwrap(), reopened.closed_root().unwrap());
+        assert_eq!(reopened.read_progress(1).listed, 1100);
+    }
+
     /// A local board with every kind of call result, and `reads` full reads.
     fn busy_board(reads: usize) -> BoardWal<MemWalStore, MemObjectStore> {
         let mut wal = local_board(&["a", "b", "c"]);
@@ -3547,10 +3614,12 @@ mod tests {
                 assert_eq!((s.ok, s.truncated_tail_bytes), (false, extra as u64));
             }
         }
-        let err = BoardFold::default()
-            .advance(MAX_BOARD_WAL_BYTES + 1, |_, _| panic!("read past the ceiling"), &wal.objects)
-            .unwrap_err();
-        assert!(err.to_string().contains("size ceiling"), "{err}");
+        // A large file is streamed; no allocation proportional to the reported length.
+        let err = BoardFold::default().advance(MAX_BOARD_WAL_BYTES + 1, |_, buf| {
+            assert!(buf.len() <= FOLD_BUFFER_BYTES);
+            Err(io_error("simulated read failure"))
+        }, &wal.objects).unwrap_err();
+        assert!(err.to_string().contains("simulated read failure"), "{err}");
     }
 
     #[test]

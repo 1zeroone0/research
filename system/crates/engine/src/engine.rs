@@ -133,7 +133,8 @@ impl Default for CostModel {
 }
 
 impl CostModel {
-    /// Estimates a worst-case cost bound in micro-dollars for a validated computer definition.
+    /// Admission reservation for the declared work. An event-driven plan has
+    /// no finite total; the host accounts actual usage, including overruns.
     pub fn estimate_max_cost(&self, def: &Value) -> io::Result<u64> {
         let mut total = 0u64;
         let minutes = def["minutes"].as_u64().unwrap_or(0);
@@ -346,6 +347,12 @@ fn parse_board_limits(v: &Value) -> io::Result<BoardLimits> {
     let obj = v
         .as_object()
         .ok_or_else(|| io_error("board.limits must be a JSON object"))?;
+    if obj.len() == 1 {
+        let max_body_bytes = obj.get("max_body_bytes").and_then(Value::as_u64)
+            .ok_or_else(|| io_error("missing board frame size"))?;
+        return Ok(BoardLimits { max_body_bytes, ..BoardLimits::default() });
+    }
+    // Stored plans name their original counters. Never change their replay.
     if obj.len() != 3 {
         return Err(io_error(
             "board.limits must have exact fields max_posts_per_member, max_calls_per_member, max_body_bytes",
@@ -378,7 +385,9 @@ fn member_agent_slots(def: &Value) -> io::Result<Vec<AgentSlotConfig>> {
             .ok_or_else(|| io_error(format!("board member agent '{name}' missing requests")))?;
         slots.push(AgentSlotConfig {
             name: name.to_owned(),
-            max_requests: reqs.len() as u64,
+            max_requests: if a.get("onWake").is_some() {
+                rules::board::MAX_BOARD_REQUESTS_PER_MEMBER
+            } else { reqs.len() as u64 },
         });
     }
     Ok(slots)

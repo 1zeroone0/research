@@ -40,12 +40,11 @@ pub const MAX_BOARD_REPLY_BYTES: u64 = 131_072;
 pub const MAX_BOARD_WAL_RECORD_BYTES: usize = 320 * 1024;
 pub const MAX_BOARD_WAL_BYTES: u64 = 128 * 1024 * 1024;
 pub const READ_WAL_POOL_BYTES: u64 = 96 * 1024 * 1024;
-pub const MAX_REPLAY_SOURCE_PUBS: usize = 512;
 pub const MAX_ALLOWLIST_PER_CHANNEL: usize = 64;
 pub const MAX_TOTAL_ALLOWLIST: usize = 256;
 const MAX_JSON_DEPTH: usize = 32;
 const MAX_JSON_STRING_BYTES: usize = 300 * 1024;
-const MAX_JSON_ARRAY_LEN: usize = 1024;
+const MAX_JSON_ARRAY_LEN: usize = MAX_BOARD_WAL_RECORD_BYTES / 2; // at least one byte plus a separator per item
 const MAX_JSON_OBJECT_FIELDS: usize = 64;
 
 static OBJ_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1031,13 +1030,15 @@ impl BoardLimits {
     /// one entry per Read, 16 KiB covers both Call envelopes and Get: bodies
     /// are CAS references. No calls are charged for looking up prior receipts.
     pub fn human_slot(&self, peers: usize) -> io::Result<AgentSlotConfig> {
-        if !(1..MAX_BOARD_MEMBERS).contains(&peers)
-            || self.max_posts_per_member > MAX_FRESH_POSTS_PER_MEMBER
-        {
+        if !(1..MAX_BOARD_MEMBERS).contains(&peers) {
             return Err(invalid_data_error("invalid human board bounds"));
         }
-        let inbound = peers as u64 * self.max_posts_per_member;
-        if 1 + inbound > MAX_BOARD_REQUESTS_PER_MEMBER
+        if self.max_posts_per_member == u64::MAX && self.max_calls_per_member == u64::MAX {
+            return Ok(AgentSlotConfig { name: "human".into(), max_requests: MAX_BOARD_REQUESTS_PER_MEMBER });
+        }
+        // Legacy explicitly budgeted plans only. Check arithmetic before multiplying.
+        let inbound = (peers as u64).saturating_mul(self.max_posts_per_member);
+        if inbound > READ_WAL_POOL_BYTES / 16384
             || 2 * inbound + self.max_posts_per_member > self.max_calls_per_member
             || inbound * 16384 > READ_WAL_POOL_BYTES / (peers as u64 + 1)
         {
@@ -1325,7 +1326,7 @@ impl BoardOpenConfig {
                     )));
                 }
                 if ag.max_requests == 0 || ag.max_requests > MAX_BOARD_REQUESTS_PER_MEMBER {
-                    return Err(invalid_data_error("agent max_requests out of range (1..=100)"));
+                    return Err(invalid_data_error("agent request index outside the representable range"));
                 }
                 max_req = max_req.max(ag.max_requests);
                 agent_names.push(ag.name.clone());
@@ -1434,9 +1435,6 @@ impl BoardOpenConfig {
                     if w[0] > w[1] {
                         return Err(invalid_data_error("replay cuts must be nondecreasing"));
                     }
-                }
-                if rc.source_pubs.len() > MAX_REPLAY_SOURCE_PUBS {
-                    return Err(invalid_data_error("replay source_pubs exceeds 512 ceiling"));
                 }
                 let mut pubs = Vec::with_capacity(rc.source_pubs.len());
                 for (i, sp) in rc.source_pubs.iter().enumerate() {
@@ -1837,7 +1835,7 @@ impl BoardWalEvent {
                             .and_then(Value::as_array)
                             .ok_or_else(|| invalid_data_error("replay missing cuts"))?;
                         if cuts_arr.len() > MAX_BOARD_REQUESTS_PER_MEMBER as usize {
-                            return Err(invalid_data_error("replay cuts exceeds 100"));
+                            return Err(invalid_data_error("replay cuts exceed the index range"));
                         }
                         let mut cuts = Vec::with_capacity(cuts_arr.len());
                         for c in cuts_arr {
@@ -1850,9 +1848,6 @@ impl BoardWalEvent {
                             .get("source_pubs")
                             .and_then(Value::as_array)
                             .ok_or_else(|| invalid_data_error("replay missing source_pubs"))?;
-                        if pubs_arr.len() > MAX_REPLAY_SOURCE_PUBS {
-                            return Err(invalid_data_error("replay source_pubs exceeds 512"));
-                        }
                         let mut source_pubs = Vec::with_capacity(pubs_arr.len());
                         for pv in pubs_arr {
                             let po = pv.as_object().ok_or_else(|| {

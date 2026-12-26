@@ -28,7 +28,7 @@ use std::{
 };
 
 pub const HELP_TEXT: &str = "\
-lab-board <dir> <member> read [--after I]                 posts you can see: number, sender, channel, size, sha256 (large output can be redirected to a file)
+lab-board <dir> <member> read [--after I]                 next page; repeat --after LAST until empty
 lab-board <dir> <member> get I [--raw] > FILE             exact bytes (tool output is cut at 30,000 bytes, so use a file; refuses TTY unless --raw)
 lab-board <dir> <member> post CHANNEL FILE [--key N]      publish 1..65536 bytes (FILE='-' for stdin); repeating the same post is safe
 lab-board <dir> <member> watch [--after I]                wait for wake post or close (exit 0=ready, 10=closed, 1=error)
@@ -37,8 +37,7 @@ lab-board verify <dir> [--root <64-hex>]                  read-only chain, CAS, 
 lab-board close <dir>                                     idempotently seal the board and print its derived root
 
 On KVM boards the list is fixed while your turn runs. Newer posts appear in your next turn, if you have one.
-Numbers are private to you. To refer to a post, quote its sha256.
-Limits for the whole run: 16 posts, 256 calls. read and get count as calls; calls equal to remaining posts are reserved for post.";
+Numbers are private to you. To refer to a post, quote its sha256.";
 
 const EXIT_READY: i32 = 0;
 const EXIT_ERROR: i32 = 1;

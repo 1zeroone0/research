@@ -1185,6 +1185,26 @@ fn human_route_and_cancel() {
     assert!(!m.lab_host(&say.replace(PLAN, OTHER_PLAN)).ok, "foreign plan posted");
     assert!(!m.lab_host(&say.replace(" 1 roone", " 2 roone")).ok, "stale attempt posted");
     assert!(!m.lab_host(&say.replace(&group, &format!("{g}{}", "0".repeat(48)))).ok);
+    let follow = format!("lab board-follow {PLAN} {group} 1 0 --json");
+    assert!(!m.lab_host(&follow.replace(PLAN, OTHER_PLAN)).ok);
+    assert!(!m.lab_host(&follow.replace(" 1 0", " 2 0")).ok);
+    let mut feed = m.spawn_lab_host(&follow);
+    let mut events = std::io::BufReader::new(feed.stdout.take().unwrap());
+    let mut next = || {
+        use std::io::BufRead;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(events.read_line(&mut line).unwrap() != 0);
+            if line.starts_with('{') { return serde_json::from_str::<Value>(&line).unwrap(); }
+        }
+    };
+    let hello = next();
+    let status = next();
+    // New tool activity without a board post or a WAL change.
+    let trace = "srv/lab/runs/r0001/trace/a/a.jsonl";
+    m.write(trace, "{\"event\":\"invoke\",\"key\":1,\"what\":\"not in feed\"}\n");
+    let command = next();
     let on = format!("srv/lab/plans/{PLAN}.on");
     fs::remove_file(m.path(&on)).unwrap();
     assert!(!m.lab_host(&say).ok, "cancelled plan accepted input");
@@ -1192,6 +1212,10 @@ fn human_route_and_cancel() {
     does(&m, &say);
     does(&m, &format!("board-post {g} {group} 1 alice alice 1 goodbye"));
     does(&m, &format!("lab cancel {PLAN}"));
+    assert!(feed.wait().unwrap().success());
+    assert_eq!(hello, json!({"attempt":1,"member":"roone","activity":true}));
+    assert_eq!(status, json!({"activity":"alice","turn":1,"state":"running"}));
+    assert_eq!(command, json!({"activity":"alice","agent":"a","command":1,"state":"invoke"}));
     is_at_rest(&m);
     let dir = m.path(&format!("srv/lab/boards/{g}"));
     let summary = verify_board_dir(&dir, None).unwrap();

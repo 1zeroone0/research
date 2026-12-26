@@ -8,13 +8,12 @@
 //! - `run_streaming_cli` writes stdin on a dedicated thread to prevent pipe deadlocks and propagates
 //!   all stdout/stderr persistence errors.
 //! - `run_inkling_agent_loop` strictly validates reply headers, multi-tool-call payloads,
-//!   `finish_reason`, turn caps, and continuation history (fail-closed on corrupt JSON).
+//!   `finish_reason`, and continuation history (fail-closed on corrupt JSON).
 
 use crate::daemons::{invoke_guest_command_with_mode, sync_guest_work_disk};
 use lab_primitives::{
     constants::{
         DEFAULT_CORE_BIN, LAB_RUNTIME_ROOT, LAB_STATE_ROOT, MAX_JOB_RESULT_BYTES,
-        MAX_REQUESTS_PER_AGENT,
     },
     frame::{job_content_hash, read_frame_bounded, write_frame},
     hash::{encode_hex, sha256_length_prefixed},
@@ -38,7 +37,6 @@ use std::{
     thread,
 };
 
-const DEFAULT_MAX_INKLING_TURNS: usize = 64;
 const MAX_CLASSIFY_LINE_BYTES: usize = 2 << 20;
 
 pub const AGY_CONFINED_AGENT_MD: &str = "\
@@ -73,7 +71,6 @@ pub struct AgentConfig {
     pub runs_root: PathBuf,
     pub vsock_path: String,
     pub jobs_root: PathBuf,
-    pub max_inkling_turns: usize,
     pub sample: u64,
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
@@ -89,7 +86,7 @@ fn parse_board_turn_env(raw: Option<&str>) -> io::Result<Option<u64>> {
             let parsed = s
                 .parse::<u64>()
                 .map_err(|_| io_error(format!("invalid BOARD_TURN: {s}")))?;
-            if !(1..=MAX_REQUESTS_PER_AGENT as u64).contains(&parsed) {
+            if parsed == 0 {
                 return Err(io_error(format!("BOARD_TURN out of range: {s}")));
             }
             Ok(Some(parsed))
@@ -112,7 +109,7 @@ impl AgentConfig {
         let request_index: usize = n_str
             .parse()
             .map_err(|_| io_error(format!("invalid N: {n_str}")))?;
-        if request_index == 0 || request_index > 999 {
+        if request_index == 0 {
             return Err(io_error(format!("N out of range: {request_index}")));
         }
         let cli = req("CLI")?;
@@ -146,11 +143,6 @@ impl AgentConfig {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(LAB_STATE_ROOT).join("jobs"));
-        let max_inkling_turns = env::var("INKLING_MAX_TURNS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_MAX_INKLING_TURNS)
-            .clamp(1, 256);
         let sample = match env::var("SAMPLE") {
             Ok(s) if !s.is_empty() => {
                 let parsed = s
@@ -221,7 +213,6 @@ impl AgentConfig {
             runs_root,
             vsock_path,
             jobs_root,
-            max_inkling_turns,
             sample,
             temperature,
             top_p,
@@ -939,7 +930,9 @@ pub fn build_codex_args(cfg: &AgentConfig) -> io::Result<Vec<String>> {
         "-c".to_owned(),
         "mcp_servers.computer.default_tools_approval_mode=\"approve\"".to_owned(),
         "-c".to_owned(),
-        "mcp_servers.computer.tool_timeout_sec=3700".to_owned(),
+        // Do not inherit the client's short RPC default. The guest waits
+        // for completion independently of the provider's connection.
+        format!("mcp_servers.computer.tool_timeout_sec={}", i32::MAX),
         "-c".to_owned(),
         format!("mcp_servers.computer.args={args_toml}"),
         "-m".to_owned(),
@@ -1352,7 +1345,7 @@ pub fn write_jsonl_event(v: &Value, out: &mut impl Write) -> io::Result<()> {
 struct ParsedToolCall {
     id: String,
     command: String,
-    timeout: u64,
+    timeout: Option<u64>,
     canonical_json: Value,
 }
 
@@ -1413,13 +1406,9 @@ fn parse_inkling_tool_calls(payload: &Value, turn: usize) -> Result<Vec<ParsedTo
             .ok_or_else(|| format!("tool_calls[{idx}].function.arguments.command must be a string"))?
             .to_owned();
         let timeout = match args_obj.get("timeout") {
-            None | Some(Value::Null) => 120,
-            Some(v) => v
-                .as_u64()
-                .ok_or_else(|| {
-                    format!("tool_calls[{idx}].function.arguments.timeout must be an integer")
-                })?
-                .clamp(1, 3600),
+            None | Some(Value::Null) => None,
+            Some(v) => Some(v.as_u64().filter(|&t| t > 0).ok_or_else(||
+                format!("tool_calls[{idx}].function.arguments.timeout must be positive seconds"))?),
         };
         let canonical_json = json!({
             "id": id,
@@ -1561,7 +1550,9 @@ where
     let mut last_weights_sha256 = Value::Null;
 
     let mut poll = PollBackoff::standard();
-    for turn in 1..=cfg.max_inkling_turns {
+    let mut turn = 0usize;
+    loop {
+        turn = turn.checked_add(1).ok_or_else(|| io_error("turn index overflow"))?;
         poll.reset();
         let (job_id, head, body) = build_inkling_turn_job(cfg, turn, &messages)?;
         let req_path = jobs_dir.join(format!("{job_id}.request"));
@@ -1933,19 +1924,6 @@ where
         }
     }
 
-    let reason = "inkling turn cap exhausted".to_owned();
-    write_jsonl_event(
-        &json!({
-            "type": "error",
-            "turns": cfg.max_inkling_turns,
-            "finished": false,
-            "hit_turn_cap": true,
-            "error": reason,
-            "text": last_text,
-        }),
-        &mut out,
-    )?;
-    Ok((1, false, Some(reason)))
 }
 
 /// Entrypoint for `lab-host agent`.
@@ -2032,7 +2010,6 @@ mod tests {
             runs_root: PathBuf::from("/srv/lab/runs"),
             vsock_path: "/run/lab/r0001/vsock".to_owned(),
             jobs_root: PathBuf::from("/srv/lab/jobs"),
-            max_inkling_turns: 8,
             sample: 1,
             temperature: None,
             top_p: None,
@@ -2355,35 +2332,28 @@ mod tests {
         w4.join().unwrap();
         assert_ne!(code, 0);
 
-        // 5. Turn cap exhausted without terminal "stop" -> non-zero exit!
+        // A tool loop stops on the model's stop, including past the old 64-turn default.
         cfg.request_index = 5;
-        cfg.max_inkling_turns = 1;
-        let w5 = spawn_turn_worker(
-            cfg.jobs_dir(),
-            vec![(
-                json!({"status": "done", "exit": 0}),
-                serde_json::to_vec(&json!({
-                    "content": "looping",
-                    "finish_reason": "tool_calls",
-                    "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "execute", "arguments": {"command": "true"}}}]
-                }))
-                .unwrap(),
-            )],
-        );
+        let mut responses = vec![(json!({"status":"done","exit":0}),
+            serde_json::to_vec(&json!({"content":"", "finish_reason":"tool_calls",
+                "tool_calls":[{"id":"c1","type":"function","function":{"name":"execute","arguments":{"command":"true"}}}]
+            })).unwrap()); 65];
+        responses.push((json!({"status":"done","exit":0}),
+            serde_json::to_vec(&json!({"content":"done","finish_reason":"stop"})).unwrap()));
+        let w5 = spawn_turn_worker(cfg.jobs_dir(), responses);
+        let mut calls = 0;
         let (code, _, err_msg) = run_inkling_agent_loop_with_exec(
-            &cfg,
-            "fail-turn-cap",
-            &mut Vec::new(),
-            |_, _, _, _, _| Ok(("ok".to_owned(), false)),
-        )
-        .unwrap();
+            &cfg, "continue until stop", &mut Vec::new(), |_, _, _, _, args| {
+                assert!(args["timeout"].is_null());
+                calls += 1;
+                Ok(("ok".to_owned(), false))
+            },
+        ).unwrap();
         w5.join().unwrap();
-        assert_ne!(code, 0);
-        assert!(err_msg.as_deref().unwrap_or("").contains("turn cap"));
+        assert_eq!((code, calls), (0, 65), "{err_msg:?}");
 
         // 6. finish_reason == "length" WITH tool_calls MUST fail BEFORE executing any tool call!
         cfg.request_index = 6;
-        cfg.max_inkling_turns = 4;
         let w6 = spawn_turn_worker(
             cfg.jobs_dir(),
             vec![(
@@ -3034,7 +3004,8 @@ mod tests {
         assert_eq!(parse_board_turn_env(Some("1")).unwrap(), Some(1));
         assert_eq!(parse_board_turn_env(Some("3")).unwrap(), Some(3));
         assert_eq!(parse_board_turn_env(Some("100")).unwrap(), Some(100));
-        for bad in ["0", "101", "-1", "abc", " 3"] {
+        assert_eq!(parse_board_turn_env(Some("1001")).unwrap(), Some(1001));
+        for bad in ["0", "-1", "abc", " 3"] {
             assert!(
                 parse_board_turn_env(Some(bad)).is_err(),
                 "expected BOARD_TURN={bad:?} rejection"
@@ -3167,7 +3138,7 @@ mod tests {
         }
 
         // 2. Direct proof that `run_inkling_agent_loop` forwards `cfg.board_turn` into
-        //    `invoke_guest_command_with_mode`: an out-of-range `Some(101)` is rejected by
+        //    `invoke_guest_command_with_mode`: an out-of-range `Some(0)` is rejected by
         //    `validate_board_turn` BEFORE dialing `vsock_path`.
         let dir = TempDir::new("inkling-bt-direct");
         let mut cfg = sample_cfg("inkling", false);
@@ -3177,7 +3148,7 @@ mod tests {
         cfg.runs_root = dir.0.join("runs");
         cfg.jobs_root = dir.0.join("jobs");
         cfg.vsock_path = dir.0.join("never-dialed").to_string_lossy().into_owned();
-        cfg.board_turn = Some(101);
+        cfg.board_turn = Some(0);
         fs::create_dir_all(cfg.trace_dir()).unwrap();
         fs::create_dir_all(cfg.inkling_history_path().parent().unwrap()).unwrap();
         fs::create_dir_all(cfg.jobs_dir()).unwrap();
@@ -3209,7 +3180,7 @@ mod tests {
         assert_eq!(outcome, (0, false, None));
         let out_txt = String::from_utf8(out_buf).unwrap();
         assert!(
-            out_txt.contains("invalid board_turn: 101"),
+            out_txt.contains("invalid board_turn: 0"),
             "run_inkling_agent_loop must forward cfg.board_turn into invoke_guest_command_with_mode: {out_txt}"
         );
     }

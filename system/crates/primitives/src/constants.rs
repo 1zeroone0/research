@@ -17,7 +17,6 @@ pub const MAX_KERNEL_TRACE_BYTES: u64 = 4 << 30;
 pub const MAX_AGENTS: usize = 32;
 pub const MAX_EXCLUDES: usize = 256;
 pub const MAX_EXCLUDE_LEN: usize = 256;
-pub const MAX_REQUESTS_PER_AGENT: usize = 100;
 pub const MAX_REQUEST_BYTES: usize = 100_000;
 
 pub const WORK_UID: u32 = 4000;

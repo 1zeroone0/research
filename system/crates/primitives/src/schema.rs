@@ -5,7 +5,7 @@ use crate::{
     board::is_valid_board_name,
     constants::{
         AGENT_CLI_MEMORY_MB, INKLING_EFFORTS, MAX_AGENTS, MAX_EXCLUDES, MAX_EXCLUDE_LEN,
-        MAX_REQUESTS_PER_AGENT, MAX_REQUEST_BYTES, SUPPORTED_CLIS, VM_DEVICE_OVERHEAD_MB,
+        MAX_REQUEST_BYTES, SUPPORTED_CLIS, VM_DEVICE_OVERHEAD_MB,
     },
     hash::{decode_hex_32, encode_hex},
     io::io_error,
@@ -181,7 +181,7 @@ fn validate_agent(name: &str, agent: &Value) -> io::Result<()> {
     if REQUIRED.iter().any(|f| !fields.contains_key(*f))
         || fields
             .keys()
-            .any(|k| !REQUIRED.contains(&k.as_str()) && !OPTIONAL.contains(&k.as_str()))
+            .any(|k| !REQUIRED.contains(&k.as_str()) && !OPTIONAL.contains(&k.as_str()) && k != "onWake")
     {
         return wrong("it has a cli, a model, an effort and requests");
     }
@@ -269,12 +269,10 @@ fn validate_agent(name: &str, agent: &Value) -> io::Result<()> {
     let requests = agent["requests"]
         .as_array()
         .ok_or_else(|| io_error("requests must be a list"))?;
-    if requests.len() > MAX_REQUESTS_PER_AGENT
-        || !requests
-            .iter()
-            .all(|r| r.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= MAX_REQUEST_BYTES))
+    if !requests.iter().chain(fields.get("onWake")).all(|r|
+        r.as_str().is_some_and(|s| !s.trim().is_empty() && s.len() <= MAX_REQUEST_BYTES))
     {
-        return wrong("up to 100 requests, each some text");
+        return wrong("requests and onWake must be non-empty text within the prompt byte limit");
     }
     Ok(())
 }
@@ -367,6 +365,9 @@ pub fn validate_definition(definition: &Value) -> io::Result<()> {
     }
     for (name, agent) in agents {
         validate_agent(name, agent)?;
+        if agent.get("onWake").is_some() && (!fields.contains_key("board") || agent["requests"].as_array().unwrap().is_empty()) {
+            return Err(io_error("onWake requires a board and an opening request"));
+        }
     }
     validate_work_files(
         definition["work"]

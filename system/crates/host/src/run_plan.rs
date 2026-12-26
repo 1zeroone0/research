@@ -1461,7 +1461,8 @@ impl PlanRun {
         let lab_slice_max_mb = computer::slice_memory_max_mb("lab.slice")?;
         let agents_slice_max_mb = computer::slice_memory_max_mb("agents.slice")?;
         let mut capacity = plan_capacity(&plan, lab_slice_max_mb, agents_slice_max_mb);
-        let mut budget_cap = plan_budget_cap(&plan, &plan_val);
+        // The estimate is telemetry, not a made-up provider quota.
+        let mut budget_cap = plan_val["budget_cap_micros"].as_u64().unwrap_or(u64::MAX);
 
         // Lock WAL FIRST (non-blocking exclusive flock), then inspect existing header/active state
         // strictly under the acquired lock.
@@ -2651,17 +2652,6 @@ fn plan_capacity(plan: &PlanIndex, lab_slice_max_mb: u64, agents_slice_max_mb: u
         agy: max_agents,
         inkling: (plan.specs.len() as u64).max(1024),
     }
-}
-
-/// The plan's own cap, or four times what every computer could cost once.
-fn plan_budget_cap(plan: &PlanIndex, plan_val: &Value) -> u64 {
-    plan_val["budget_cap_micros"].as_u64().unwrap_or_else(|| {
-        plan.specs
-            .iter()
-            .fold(0u64, |acc, s| acc.saturating_add(s.max_cost_micros))
-            .saturating_mul(4)
-            .max(1_000_000_000)
-    })
 }
 
 /// Removes the `.on` mark that makes `lab resume` carry the plan on after a reboot.

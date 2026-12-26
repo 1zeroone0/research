@@ -94,10 +94,9 @@ pub fn is_valid_cli_token(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Strict 1-based request index (`1..=999`, rejecting leading zeros and non-digits).
+/// Strict 1-based request index (`positive`, rejecting leading zeros and non-digits).
 pub fn parse_request_index(s: &str) -> Option<usize> {
     if s.is_empty()
-        || s.len() > 3
         || !s.starts_with(|c: char| ('1'..='9').contains(&c))
         || !s.bytes().all(|b| b.is_ascii_digit())
     {
@@ -177,7 +176,7 @@ mod tests {
         assert_eq!(parse_request_index("999"), Some(999));
         assert_eq!(parse_request_index("0"), None);
         assert_eq!(parse_request_index("01"), None);
-        assert_eq!(parse_request_index("1000"), None);
+        assert_eq!(parse_request_index("1000"), Some(1000));
 
         assert!(is_valid_relative_subpath("a/1-prompt.txt"));
         assert!(is_valid_relative_subpath("a/before/1.jsonl"));

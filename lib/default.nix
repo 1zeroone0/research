@@ -26,13 +26,10 @@ let
     requests = [ ];         # given one at a time, each after the last has finished
   };
   optionalAgentFields = {
+    onWake = null;          # board: prompt on each subsequent wake after the initial requests
     temperature = null; top_p = null; max_tokens = null; seed = null;   # optional inkling sampling/seed parameters; omitted when unspecified so default computer IDs stay unchanged
   };
-  defaultBoardLimits = {
-    max_posts_per_member = 16;
-    max_calls_per_member = 256;
-    max_body_bytes = 65536;
-  };
+  defaultBoardLimits = { max_body_bytes = 65536; }; # one wire frame, not a lifetime quota
   mergeCheckedAttrs = entityLabel: defaults: optional: overrides:
     let unknownKeys = filter (field: !(defaults ? ${field} || optional ? ${field})) (attrNames overrides);
     in if unknownKeys == [ ] then defaults // overrides else throw "${entityLabel} has no '${head unknownKeys}'";
@@ -81,10 +78,10 @@ in rec {
     }) (attrNames factorLevels.${factorName})) combinations)
     [ { name = ""; value = baseComputer; } ] (attrNames factorLevels));
 
-  # Build `n` board-driven turns (1..=100) from either a static prompt string or a `turn -> string` function (1-indexed).
+  # For fixed experimental sequences only, build `n` requests from either a static prompt string or a `turn -> string` function (1-indexed).
   boardTurns = n: prompt:
-    if !(isInt n && n >= 1 && n <= 100) then
-      throw "boardTurns requires 1 to 100 turns"
+    if !(isInt n && n >= 1) then
+      throw "boardTurns requires a positive count"
     else if isFunction prompt then
       genList (i:
         let p = prompt (i + 1);
@@ -95,33 +92,41 @@ in rec {
     else
       throw "boardTurns prompt must be a non-empty string or turn function";
 
-  # human = true (or a name) adds one host client, never a computer. Channel names
-  # use the v1 alphabet: NAME is general, at_PEER mentions and dm_PEER is private.
+  # Expand groups at evaluation, not at delivery. Each member still owns one
+  # computer; a group is just one public channel with an explicit wake set.
+  # A computer function receives its own stable board-local name.
+  # human = true (or a name) adds one host client, never a computer.
   # As before, channels replaces the defaults. extraChannels adds e.g. private replies.
-  board = { members, human ? null, channels ? null, extraChannels ? { }, limits ? { }, sample ? 1 }:
+  board = { members ? { }, groups ? { }, human ? null, channels ? null, extraChannels ? { }, limits ? { }, sample ? 1 }:
     let
-      peers = if isAttrs members then attrNames members else throw "board members must be an attrset";
+      groupNames = attrNames groups;
+      expand = prefix: { count, computer }:
+        if !(isValidBoardName prefix) || prefix == "all" then throw "invalid board group name '${prefix}'"
+        else if !(isInt count && count >= 1 && count <= 32) then throw "board group count must be 1..32"
+        else genList (i: let name = prefix + toString (i + 1); in {
+          inherit name;
+          value = if isFunction computer then computer name else computer;
+        }) count;
+      expanded = mapAttrs expand groups;
+      entries = concatMap (g: expanded.${g}) groupNames;
+      machines = members // listToAttrs entries;
+      peers = attrNames machines;
       client = if human == true then "human" else human;
       assisted = client != null;
-      roster = if assisted then members // { ${client}.kind = "human"; } else members;
+      roster = if assisted then machines // { ${client}.kind = "human"; } else machines;
       memberNames = attrNames roster;
       memberCount = length memberNames;
       badMemberNames = filter (m: !(isValidBoardName m)) memberNames;
-      nonComputers = filter (m: !(isComputer members.${m}) || members.${m} ? board) peers;
+      nonComputers = filter (m: !(isComputer machines.${m}) || machines.${m} ? board) peers;
       validSlots = m:
-        let agents = members.${m}.agents; names = attrNames agents;
+        let agents = machines.${m}.agents; names = attrNames agents;
         in names != [ ] && length names <= 32 && all (a:
           let turns = length agents.${a}.requests;
-          in match "[a-z][a-z0-9]{0,15}" a != null && turns >= 1 && turns <= 100
+          in match "[a-z][a-z0-9]{0,15}" a != null && turns >= 1
+            && (!(agents.${a} ? onWake) || (isString agents.${a}.onWake && agents.${a}.onWake != ""))
         ) names;
       normLimits = mergeCheckedAttrs "board limits" defaultBoardLimits { } limits;
-      # Worst case: every VM post causes a separate grant, Read and Get. The
-      # remaining calls are reserved for sends. Retries use existing receipts.
-      incoming = length peers * normLimits.max_posts_per_member;
-      limitsOk =
-        isInt normLimits.max_posts_per_member && normLimits.max_posts_per_member >= 0 && normLimits.max_posts_per_member <= 16
-        && isInt normLimits.max_calls_per_member && normLimits.max_calls_per_member >= 0 && normLimits.max_calls_per_member <= 256
-        && isInt normLimits.max_body_bytes && normLimits.max_body_bytes >= 1 && normLimits.max_body_bytes <= 65536;
+      limitsOk = isInt normLimits.max_body_bytes && normLimits.max_body_bytes >= 1 && normLimits.max_body_bytes <= 65536;
       normalizeChannel = raw:
         let
           merged = mergeCheckedAttrs "a board channel" { name = null; from = null; to = null; wake = null; allow = null; } { } raw;
@@ -146,7 +151,9 @@ in rec {
           ++ (if !assisted then [ ] else concatMap (p: [
             { name = "at_${p}"; from = client; to = peers; wake = [ p ]; }
             { name = "dm_${p}"; from = client; to = [ p ]; wake = [ p ]; }
-          ]) peers)
+          ]) peers ++ map (g: {
+            name = "at_${g}"; from = client; to = peers; wake = map (e: e.name) expanded.${g};
+          }) groupNames)
         else if isAttrs channels then
           namedChannels channels
         else if isList channels then
@@ -166,20 +173,20 @@ in rec {
         limits = normLimits;
       };
       group = builtins.hashString "sha256" (builtins.toJSON canonicalBoardSpec);
-      boundMembers = mapAttrs (m: comp: comp // { board = { inherit group; member = m; mode = "live"; }; }) members;
+      boundMembers = mapAttrs (m: comp: comp // { board = { inherit group; member = m; mode = "live"; }; }) machines;
     in
-      if assisted && (!(isValidBoardName client) || elem client peers) then throw "human must be true or a distinct board name"
+      if !(isAttrs members && isAttrs groups) then throw "board members and groups must be attrsets"
+      else if length peers != length (attrNames members) + length entries
+        || !(all (g: !(elem g memberNames)) groupNames) then throw "board group or generated member name collision"
+      else if assisted && elem "all" peers then throw "all is reserved for broadcast"
+      else if assisted && (!(isValidBoardName client) || elem client peers) then throw "human must be true or a distinct board name"
       else if memberCount < 2 || memberCount > 32 then throw "board requires 2 to 32 members"
       else if badMemberNames != [ ] then throw "invalid board member name '${head badMemberNames}'"
       else if nonComputers != [ ] then throw "board member '${head nonComputers}' must be a solo computer value"
       else if !(isInt sample && sample >= 1 && sample <= 1000) then throw "board sample must be an integer from 1 to 1000"
       else if !limitsOk then throw "board limits out of v1 bounds"
       else if assisted && !(all validSlots peers)
-      then throw "each VM peer needs 1..32 valid agent slots with 1..100 requests each"
-      else if assisted && (incoming + 1 > 100
-        || 2 * incoming + normLimits.max_posts_per_member > normLimits.max_calls_per_member
-        || incoming * 16384 * memberCount > 96 * 1024 * 1024)
-      then throw "human board exceeds v1 grant, call or read WAL budget; reduce max_posts_per_member or peer count, or raise max_calls_per_member"
+      then throw "each VM peer needs 1..32 valid agent slots with an initial request"
       else if assisted && foldl' (n: c: n + (if c.allow == null then 0 else length c.allow)) 0 normChannels > 256
       then throw "board allows at most 256 allow hashes"
       else {
@@ -268,7 +275,9 @@ in rec {
         computers = length allUniqueComputers;
         inklingJobs = sumBy allUniqueComputers (comp: comp.inkling);
         agents = sumBy allUniqueComputers (comp: length (filter (agent: agent.cli != "shell") (agentValues comp)));
-        requests = sumBy allUniqueComputers (comp: foldl' (total: agent: total + length agent.requests) 0 (agentValues comp));
+        requests = if all (c: all (a: !(a ? onWake)) (agentValues c)) allUniqueComputers
+          then sumBy allUniqueComputers (comp: foldl' (total: agent: total + length agent.requests) 0 (agentValues comp))
+          else null;
       };
     };
 }
