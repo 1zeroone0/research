@@ -475,7 +475,7 @@ fn compute_board_artifact_hash(
 /// Probes `board-op inspect` ONLY when `board.wal` exists and is non-empty (lstat-only check on
 /// root). Returns `Ok(None)` if `board.wal` is missing, empty, or contains only an incomplete
 /// seq-0 fragment (interrupted `open`), so root never reads or parses WAL bytes in-process.
-fn try_inspect_board_if_opened(board_dir: &Path) -> io::Result<Option<Value>> {
+pub(crate) fn try_inspect_board_if_opened(board_dir: &Path) -> io::Result<Option<Value>> {
     let wal_path = board_dir.join("board.wal");
     match fs::symlink_metadata(&wal_path) {
         Ok(meta) if meta.is_file() && meta.len() > 0 => {}
@@ -524,7 +524,7 @@ fn create_board_dir(board_dir: &Path) -> io::Result<()> {
     fsync_dir(parent)
 }
 
-fn owned_member_runs(
+pub(crate) fn owned_member_runs(
     runs_dir: &Path,
     runs: &BTreeMap<String, String>,
     expected: &PlanOwner,
@@ -633,7 +633,11 @@ pub(crate) fn extract_bound_member_runs(
         bindings: BoardBindings::default(),
     }.to_value();
     if insp["group"] != encode_hex(&board_spec.group)
-        || insp["config"] != expected["config"] || members.len() != board_spec.members.len()
+        || insp["config"] != expected["config"] || members.len() != board_spec.open_config.members.len()
+        || board_spec.human.as_ref().is_some_and(|h| {
+            let client = &insp["members"][h];
+            client["host"] != true || (insp["closed"] == true && client["pending"] != false)
+        })
     {
         return Err(invalid_data_error("board Open does not match plan"));
     }
@@ -669,7 +673,14 @@ fn settle_remaining_active_turns(
     }
     let no_active = BTreeSet::new();
     let mut settled_any = false;
-    for m_cfg in &board_spec.open_config.members {
+    if let Some(h) = board_spec.human.as_ref().filter(|h| {
+        let client = &insp["members"][*h];
+        client["active_turn"] != 0 || client["pending"] == true
+    }) {
+        exec_board_op(&["human", dir_str, &attempt_s, group_hex, h, "settle"], None)?;
+        settled_any = true;
+    }
+    for m_cfg in board_spec.vm_members() {
         let mv = &insp["members"][&m_cfg.name];
         let active_turn = mv["active_turn"].as_u64().unwrap_or(0);
         if active_turn == 0 {
@@ -1814,12 +1825,13 @@ impl PlanRun {
             let cached = st.last_inspect.as_ref().unwrap();
             let mut need = cached["closed"] == Value::Bool(true)
                 || cached["had_failure"] == Value::Bool(true)
+                || board_spec.human.as_ref().is_some_and(|h| cached["members"][h]["pending"] == true)
                 || cached["ready_members"]
                     .as_array()
                     .is_some_and(|r| !r.is_empty());
             if !need {
                 let mut any_active_turn = false;
-                for m_cfg in &board_spec.open_config.members {
+                for m_cfg in board_spec.vm_members() {
                     let Some(c) = member_cruns.get(&m_cfg.name) else {
                         need = true;
                         break;
@@ -1973,7 +1985,7 @@ impl PlanRun {
             // If `board.wal` has ALREADY cleanly converged (opening batch granted, zero active
             // turns, zero ready members, `!had_failure`), do NOT treat already-stopped VMs (e.g.,
             // after a crash between `stop_run` and `Close(Normal)`) as a VM-death failure!
-            let any_active_now = board_spec.open_config.members.iter().any(|m_cfg| {
+            let any_active_now = board_spec.vm_members().any(|m_cfg| {
                 insp["members"][&m_cfg.name]["active_turn"]
                     .as_u64()
                     .unwrap_or(0)
@@ -1981,7 +1993,7 @@ impl PlanRun {
             });
             let any_ready_now = insp["ready_members"]
                 .as_array()
-                .is_some_and(|r| !r.is_empty());
+                .is_some_and(|r| r.iter().filter_map(Value::as_str).any(|m| member_runs.contains_key(m)));
             let already_converged = !draining_failure
                 && insp["had_failure"] != Value::Bool(true)
                 && !any_active_now
@@ -2007,7 +2019,15 @@ impl PlanRun {
             st.draining_failure = draining_failure;
 
             let mut wal_mutated = false;
-            for m_cfg in &board_spec.open_config.members {
+            // Host turns are independent of any attached terminal. Only this
+            // driver advances them; the client never enters the VM ask loop.
+            if let Some(h) = &board_spec.human {
+                if insp["members"][h]["pending"] == true {
+                    exec_board_op(&["human", &dir_str, &attempt_s, &group_hex, h, "refresh"], None)?;
+                    wal_mutated = true;
+                }
+            }
+            for m_cfg in board_spec.vm_members() {
                 let mv = &insp["members"][&m_cfg.name];
                 let active_turn = mv["active_turn"].as_u64().unwrap_or(0);
                 if active_turn == 0 {
@@ -2181,6 +2201,7 @@ impl PlanRun {
                     .map(|arr| {
                         arr.iter()
                             .filter_map(Value::as_str)
+                            .filter(|m| member_runs.contains_key(*m))
                             .map(str::to_owned)
                             .collect()
                     })
@@ -2217,7 +2238,7 @@ impl PlanRun {
             .get(&(at.node, at.attempt))
             .is_some_and(|s| s.draining_failure)
             || insp["had_failure"] == Value::Bool(true);
-        let any_active_turn = board_spec.open_config.members.iter().any(|m_cfg| {
+        let any_active_turn = board_spec.vm_members().any(|m_cfg| {
             insp["members"][&m_cfg.name]["active_turn"]
                 .as_u64()
                 .unwrap_or(0)
@@ -2231,6 +2252,17 @@ impl PlanRun {
             if any_agent_running {
                 return Ok(false);
             }
+        }
+
+        // The progress loop may yield with grants still due. A human turn
+        // cannot keep the room alive or reopen it after VM convergence.
+        if !draining_failure && insp["ready_members"].as_array().is_some_and(|r|
+            r.iter().filter_map(Value::as_str).any(|m| member_runs.contains_key(m)))
+        {
+            return Ok(false);
+        }
+        if let Some(h) = &board_spec.human {
+            exec_board_op(&["human", &dir_str, &attempt_s, &group_hex, h, "settle"], None)?;
         }
 
         // Phase 5: Unified stop-before-Close teardown.

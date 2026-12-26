@@ -95,14 +95,29 @@ in rec {
     else
       throw "boardTurns prompt must be a non-empty string or turn function";
 
-  # A KvmLive peer board over >=2 isolated member computers.
-  board = { members, channels ? null, limits ? { }, sample ? 1 }:
+  # human = true (or a name) adds one host client, never a computer. Channel names
+  # use the v1 alphabet: NAME is general, at_PEER mentions and dm_PEER is private.
+  # As before, channels replaces the defaults. extraChannels adds e.g. private replies.
+  board = { members, human ? null, channels ? null, extraChannels ? { }, limits ? { }, sample ? 1 }:
     let
-      memberNames = if isAttrs members then attrNames members else throw "board members must be an attrset";
+      peers = if isAttrs members then attrNames members else throw "board members must be an attrset";
+      client = if human == true then "human" else human;
+      assisted = client != null;
+      roster = if assisted then members // { ${client}.kind = "human"; } else members;
+      memberNames = attrNames roster;
       memberCount = length memberNames;
       badMemberNames = filter (m: !(isValidBoardName m)) memberNames;
-      nonComputers = filter (m: !(isComputer members.${m}) || members.${m} ? board) memberNames;
+      nonComputers = filter (m: !(isComputer members.${m}) || members.${m} ? board) peers;
+      validSlots = m:
+        let agents = members.${m}.agents; names = attrNames agents;
+        in names != [ ] && length names <= 32 && all (a:
+          let turns = length agents.${a}.requests;
+          in match "[a-z][a-z0-9]{0,15}" a != null && turns >= 1 && turns <= 100
+        ) names;
       normLimits = mergeCheckedAttrs "board limits" defaultBoardLimits { } limits;
+      # Worst case: every VM post causes a separate grant, Read and Get. The
+      # remaining calls are reserved for sends. Retries use existing receipts.
+      incoming = length peers * normLimits.max_posts_per_member;
       limitsOk =
         isInt normLimits.max_posts_per_member && normLimits.max_posts_per_member >= 0 && normLimits.max_posts_per_member <= 16
         && isInt normLimits.max_calls_per_member && normLimits.max_calls_per_member >= 0 && normLimits.max_calls_per_member <= 256
@@ -113,9 +128,10 @@ in rec {
           wakeList = if merged.wake == null then merged.to else merged.wake;
         in
           if !(isValidBoardName merged.name) then throw "invalid board channel name '${toString merged.name}'"
-          else if !(isString merged.from && members ? ${merged.from}) then throw "board channel '${merged.name}' has unknown sender '${toString merged.from}'"
-          else if !(isList merged.to && all (t: isString t && members ? ${t}) merged.to) then throw "board channel '${merged.name}' has invalid 'to' members"
+          else if !(isString merged.from && roster ? ${merged.from}) then throw "board channel '${merged.name}' has unknown sender '${toString merged.from}'"
+          else if !(isList merged.to && all (t: isString t && roster ? ${t}) merged.to) then throw "board channel '${merged.name}' has invalid 'to' members"
           else if !(isList wakeList && all (w: elem w merged.to) wakeList) then throw "board channel '${merged.name}' has 'wake' member not in 'to'"
+          else if assisted && elem client merged.to && (merged.from == client || !(elem client wakeList)) then throw "human inbox channels must be sent by a VM and wake the human"
           else if !(merged.allow == null || (isList merged.allow && length merged.allow <= 64 && all isValidHex64 merged.allow)) then throw "board channel '${merged.name}' has invalid 'allow' hashes"
           else {
             inherit (merged) name from;
@@ -123,40 +139,55 @@ in rec {
             wake = sortUniqueStrings "channel '${merged.name}' wake" wakeList;
             allow = if merged.allow == null then null else sortUniqueStrings "channel '${merged.name}' allow" merged.allow;
           };
+      namedChannels = cs: map (name: { inherit name; } // cs.${name}) (attrNames cs);
       rawChannelList =
         if channels == null then
           map (m: let others = filter (o: o != m) memberNames; in { name = m; from = m; to = others; wake = others; allow = null; }) memberNames
+          ++ (if !assisted then [ ] else concatMap (p: [
+            { name = "at_${p}"; from = client; to = peers; wake = [ p ]; }
+            { name = "dm_${p}"; from = client; to = [ p ]; wake = [ p ]; }
+          ]) peers)
         else if isAttrs channels then
-          map (name: { inherit name; } // channels.${name}) (attrNames channels)
+          namedChannels channels
         else if isList channels then
           channels
         else
           throw "board channels must be null, a list, or an attrset";
       normChannels =
         let
-          sorted = sort (a: b: a.name < b.name) (map normalizeChannel rawChannelList);
+          sorted = sort (a: b: a.name < b.name) (map normalizeChannel (rawChannelList ++ namedChannels extraChannels));
           _ = sortUniqueStrings "board channel names" (map (c: c.name) sorted);
         in if length sorted > 64 then throw "board allows at most 64 channels" else builtins.seq _ sorted;
       canonicalBoardSpec = {
         mode = "live";
-        inherit members sample;
+        members = roster;
+        inherit sample;
         channels = normChannels;
         limits = normLimits;
       };
       group = builtins.hashString "sha256" (builtins.toJSON canonicalBoardSpec);
       boundMembers = mapAttrs (m: comp: comp // { board = { inherit group; member = m; mode = "live"; }; }) members;
     in
-      if memberCount < 2 || memberCount > 32 then throw "board requires 2 to 32 members"
+      if assisted && (!(isValidBoardName client) || elem client peers) then throw "human must be true or a distinct board name"
+      else if memberCount < 2 || memberCount > 32 then throw "board requires 2 to 32 members"
       else if badMemberNames != [ ] then throw "invalid board member name '${head badMemberNames}'"
       else if nonComputers != [ ] then throw "board member '${head nonComputers}' must be a solo computer value"
       else if !(isInt sample && sample >= 1 && sample <= 1000) then throw "board sample must be an integer from 1 to 1000"
       else if !limitsOk then throw "board limits out of v1 bounds"
+      else if assisted && !(all validSlots peers)
+      then throw "each VM peer needs 1..32 valid agent slots with 1..100 requests each"
+      else if assisted && (incoming + 1 > 100
+        || 2 * incoming + normLimits.max_posts_per_member > normLimits.max_calls_per_member
+        || incoming * 16384 * memberCount > 96 * 1024 * 1024)
+      then throw "human board exceeds v1 grant, call or read WAL budget; reduce max_posts_per_member or peer count, or raise max_calls_per_member"
+      else if assisted && foldl' (n: c: n + (if c.allow == null then 0 else length c.allow)) 0 normChannels > 256
+      then throw "board allows at most 256 allow hashes"
       else {
         inherit group sample;
         members = boundMembers;
         channels = normChannels;
         limits = normLimits;
-      };
+      } // (if assisted then { human = client; } else { });
 
   # What the runner reads: every computer by its id, and the most it could cost.
   plan = name: experiment: let
@@ -204,7 +235,7 @@ in rec {
       ) { } allBoardValues;
       boardsMap = mapAttrs (_: b: {
         inherit (b) group sample channels limits;
-        members = mapAttrs (_: id) b.members;
+        members = mapAttrs (_: id) b.members // (if b ? human then { ${b.human}.kind = "human"; } else { });
       }) uniqueBoardsMap;
       baseGroups = mapAttrs (_: v: if isBoard v then v.members else v) rawComputers;
       normalizedGroups = foldl' (acc: k:

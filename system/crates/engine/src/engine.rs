@@ -181,12 +181,20 @@ pub struct BoardPlanSpec {
     pub group16: String,
     /// Full 32-byte canonical board group hash (`plan.boards.<group16>.group`, `BoardBindings.group`).
     pub group: [u8; 32],
-    /// Sorted member name -> 16-hex computer ID (`plan.boards.<group16>.members`).
+    /// VM members only: name -> 16-hex computer ID.
     pub members: BTreeMap<String, String>,
+    /// Host-driven member in open_config, with no run, demand or model requests.
+    pub human: Option<String>,
     /// Sorted member name -> full validated member computer definition JSON.
     pub member_definitions: BTreeMap<String, Value>,
     /// Ready-to-open `BoardOpenConfig` (already validated via `compile(TrustDomain::KvmComputer)`).
     pub open_config: BoardOpenConfig,
+}
+
+impl BoardPlanSpec {
+    pub fn vm_members(&self) -> impl Iterator<Item = &MemberConfig> {
+        self.open_config.members.iter().filter(|m| self.members.contains_key(&m.name))
+    }
 }
 
 /// Whether a `PlanIndex` node represents a single solo computer or a composite multi-VM board.
@@ -488,6 +496,9 @@ impl PlanIndex {
                         "board '{group16}' must declare 2 to {MAX_BOARD_MEMBERS} members"
                     )));
                 }
+                let limits = parse_board_limits(&bo["limits"])?;
+                let channels = parse_board_channels(&bo["channels"])?;
+                let mut human = None;
                 let mut members = BTreeMap::new();
                 let mut member_definitions = BTreeMap::new();
                 let mut member_cfgs = Vec::with_capacity(members_obj.len());
@@ -498,6 +509,22 @@ impl PlanIndex {
                         return Err(io_error(format!(
                             "board '{group16}' has invalid member name '{m_name}'"
                         )));
+                    }
+                    if cid_val == &json!({"kind":"human"}) {
+                        if human.is_some() || !bo.contains_key("sample") {
+                            return Err(io_error("a single human member requires a board sample"));
+                        }
+                        if channels.iter().any(|c| c.to.iter().any(|t| t == m_name)
+                            && (c.from == m_name || !c.wake.iter().any(|w| w == m_name)))
+                        {
+                            return Err(io_error("human inbox requires a VM sender and wake"));
+                        }
+                        human = Some(m_name.to_owned());
+                        member_cfgs.push(MemberConfig {
+                            name: m_name.to_owned(),
+                            agents: vec![limits.human_slot(members_obj.len() - 1)?],
+                        });
+                        continue;
                     }
                     let cid = cid_val
                         .as_str()
@@ -551,6 +578,9 @@ impl PlanIndex {
                     for def in unbound.values_mut() {
                         def.as_object_mut().unwrap().remove("board");
                     }
+                    if let Some(name) = &human {
+                        unbound.insert(name.clone(), json!({"kind":"human"}));
+                    }
                     let canonical = json!({
                         "mode": "live", "members": unbound, "sample": sample,
                         "channels": bo["channels"], "limits": bo["limits"],
@@ -560,8 +590,6 @@ impl PlanIndex {
                     }
                 }
 
-                let channels = parse_board_channels(&bo["channels"])?;
-                let limits = parse_board_limits(&bo["limits"])?;
                 let open_config = BoardOpenConfig {
                     mode: BoardMode::KvmLive,
                     channels,
@@ -580,6 +608,7 @@ impl PlanIndex {
                             group16: group16.to_owned(),
                             group,
                             members,
+                            human,
                             member_definitions,
                             open_config,
                         },
@@ -3832,6 +3861,54 @@ mod tests {
             "boards": { group16: symmetric_board_entry(&group, &[("a", &a_id), ("b", &b_id)]) }
         });
         assert!(PlanIndex::from_plan_value(&bad_down_plan, &cost_model).is_err());
+    }
+
+    #[test]
+    fn human_plan_digest_and_vm_accounting() {
+        // Same declaration and IDs as tests/board-human.nix.
+        let g = "434976b8af6a3feb";
+        let group = "434976b8af6a3feba5bd1e3c26dbe7681c323cff604cb74a8ba6f6ebe4876e57";
+        let mut p = json!({"id":"446c4f9471a4bf0a", "computers":{}, "boards":{g:{
+            "group":group, "sample":1, "members":{"roone":{"kind":"human"}},
+            "limits":{"max_body_bytes":65536,"max_calls_per_member":256,"max_posts_per_member":16},
+            "channels":[]
+        }}});
+        let mut channels = vec![];
+        for (peer, other, agent, requests) in [
+            ("a","b","x",vec!["one";3]), ("b","a","y",vec!["two";2]),
+        ] {
+            let def = json!({
+                "agents":{agent:{"cli":"shell","model":"none","effort":"none","requests":requests}},
+                "board":{"group":group,"member":peer,"mode":"live"}, "conversation":false,
+                "disk":20,"inherits":null,"inkling":0,"memory":4,"minutes":null,
+                "network":"none","processors":4,"sample":1,"work":{}
+            });
+            let cid = computer_id(&def);
+            p["boards"][g]["members"][peer] = json!(cid);
+            p["computers"][&cid] = def;
+            channels.push(json!({"name":peer,"from":peer,"to":[other,"roone"],"wake":[other,"roone"],"allow":null}));
+            for (prefix, to) in [("at", vec!["a","b"]), ("dm",vec![peer])] {
+                channels.push(json!({"name":format!("{prefix}_{peer}"),"from":"roone","to":to,"wake":[peer],"allow":null}));
+            }
+        }
+        channels.push(json!({"name":"roone","from":"roone","to":["a","b"],"wake":["a","b"],"allow":null}));
+        channels.sort_by_key(|c| c["name"].as_str().unwrap().to_owned());
+        p["boards"][g]["channels"] = json!(channels);
+        let costs = CostModel::default();
+        let index = PlanIndex::from_plan_value(&p,&costs).unwrap();
+        let NodeKind::Board(board) = &index.node_kinds[0] else { panic!() };
+        assert_eq!(board.vm_members().count(), 2);
+        assert_eq!(board.open_config.members[2].agents[0].max_requests, 33);
+        assert_eq!(index.specs[0].demands.vm_ram, 2 * (4096 + 512));
+        assert_eq!(index.specs[0].max_cost_micros, board.member_definitions.values()
+            .map(|def| costs.estimate_max_cost(def).unwrap()).sum::<u64>());
+        for (field,value) in [("sample",json!(2)), ("sample",Value::Null), ("channels",json!([]))] {
+            let mut bad = p.clone();
+            bad["boards"][g][field] = value;
+            assert!(PlanIndex::from_plan_value(&bad, &costs).is_err());
+        }
+        p["boards"][g].as_object_mut().unwrap().remove("sample");
+        assert!(PlanIndex::from_plan_value(&p,&costs).is_err());
     }
 
     #[test]

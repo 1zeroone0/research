@@ -1024,6 +1024,29 @@ pub struct BoardLimits {
     pub max_body_bytes: u64,
 }
 
+impl BoardLimits {
+    /// v1 has shared limits, not per-agent overrides. One opening plus one
+    /// refresh per possible VM post. A Read includes <=64 writable names of
+    /// <=32 bytes and <=256 bytes per new entry (hex doubles both). Even with
+    /// one entry per Read, 16 KiB covers both Call envelopes and Get: bodies
+    /// are CAS references. No calls are charged for looking up prior receipts.
+    pub fn human_slot(&self, peers: usize) -> io::Result<AgentSlotConfig> {
+        if !(1..MAX_BOARD_MEMBERS).contains(&peers)
+            || self.max_posts_per_member > MAX_FRESH_POSTS_PER_MEMBER
+        {
+            return Err(invalid_data_error("invalid human board bounds"));
+        }
+        let inbound = peers as u64 * self.max_posts_per_member;
+        if 1 + inbound > MAX_BOARD_REQUESTS_PER_MEMBER
+            || 2 * inbound + self.max_posts_per_member > self.max_calls_per_member
+            || inbound * 16384 > READ_WAL_POOL_BYTES / (peers as u64 + 1)
+        {
+            return Err(invalid_data_error("human board exceeds grant, call or WAL budget"));
+        }
+        Ok(AgentSlotConfig { name: "human".into(), max_requests: 1 + inbound })
+    }
+}
+
 impl Default for BoardLimits {
     fn default() -> Self {
         Self {

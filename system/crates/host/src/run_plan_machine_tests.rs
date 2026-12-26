@@ -67,6 +67,9 @@ fn child() {
             let args: Vec<String> = rest.iter().map(|w| (*w).to_owned()).collect();
             lab::dispatch_lab_cli(&args).map(|()| "done".to_owned())
         }
+        ["say", plan, group, attempt, channel, key] => {
+            lab::board_say(plan, group, attempt, channel, key, b"hi").map(|v| v.to_string())
+        }
         ["status-json"] => computer::collect_runs_status().map(|v| v.to_string()),
         ["board-post", group16, group_hex, attempt_s, member, channel, turn_s, body] => {
             let attempt: u64 = attempt_s.parse().map_err(|_| io_error("bad attempt"))?;
@@ -1093,4 +1096,110 @@ fn board_recovers_partial_pre_open_and_crash_between_issue_and_launch() {
     let summary = verify_board_dir(&m.path(&format!("srv/lab/boards/{group16}")), None).unwrap();
     assert!(summary.ok);
     assert_eq!(summary.close_reason, Some(CloseReason::Normal));
+}
+
+fn human_machine() -> (Machine, String) {
+    let m = Machine::new(module_path!());
+    let mut peer = definition(1, 3);
+    let mut spec = json!({
+        "members":{"alice":peer, "roone":{"kind":"human"}},
+        "mode":"live","sample":1,
+        "limits":{"max_posts_per_member":16,"max_calls_per_member":48,"max_body_bytes":65536},
+        "channels":[
+            {"name":"alice","from":"alice","to":["roone"],"wake":["roone"],"allow":null},
+            {"name":"roone","from":"roone","to":["alice"],"wake":["alice"],"allow":null}
+        ]
+    });
+    let group = encode_hex(&sha256(spec.to_string().as_bytes()));
+    peer["board"] = json!({"group":group,"member":"alice","mode":"live"});
+    let id = computer_id(&peer);
+    spec.as_object_mut().unwrap().remove("mode");
+    spec["group"] = json!(group);
+    spec["members"]["alice"] = json!(id);
+    for plan in [PLAN, OTHER_PLAN] {
+        let p = json!({"id":plan,"computers":{&id:peer},"boards":{&group[..16]:spec}});
+        m.write(&format!("srv/lab/plans/{plan}.json"), &p.to_string());
+        m.write(&format!("srv/lab/plans/{plan}.on"), "");
+    }
+    (m, group)
+}
+
+#[test]
+fn human_driver_fetches_offline_and_recovers_after_vm_stop() {
+    let (m, group) = human_machine();
+    let g = &group[..16];
+    m.write("rules", &format!(r#"after() {{ case "$line" in
+        "systemd-run "*)
+            mv srv/lab/runs/r0001/trace/a/a-1.exit delayed
+            touch on/agent-r0001-a-1
+            other_lab_host board-post {g} {group} 1 alice alice 1 "$(printf 'reply\033[31m\nx')" > posted ;;
+        "systemctl list-units "*)
+            if test -e delayed && grep -q '"kind":"get"' srv/lab/boards/{g}/board.wal; then die; fi ;;
+    esac; }}"#));
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    let path = format!("srv/lab/boards/{g}/board.wal");
+    assert!(m.read(&path).contains("\"kind\":\"get\""), "no refresh during VM work");
+    assert!(m.path("on/computer@r0001").exists());
+    fs::rename(m.path("delayed"), m.path("srv/lab/runs/r0001/trace/a/a-1.exit")).unwrap();
+    fs::remove_file(m.path("on/agent-r0001-a-1")).unwrap();
+    m.write("rules", r#"after() { case "$line" in
+        "systemctl stop board-port@"*) die ;;
+    esac; }"#);
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    let before = m.read(&path);
+    assert!(m.read("posted").contains("committed=true"));
+    assert_eq!(before.matches("\"kind\":\"get\"").count(), 1);
+    assert!(!m.lab_host(&format!("say {PLAN} {group} 1 roone 1")).ok);
+    assert_eq!(m.read(&path), before);
+    m.write("rules", "");
+    finishes_in_time(&m, PLAN, 1);
+    is_at_rest(&m);
+    assert_eq!(m.read("asked").lines().count(), 1, "human triggered a paid ask");
+    let verified = verify_board_dir(&m.path(&format!("srv/lab/boards/{g}")), None).unwrap();
+    assert_eq!(verified.close_reason, Some(CloseReason::Normal));
+    let root = encode_hex(&verified.root.unwrap());
+    let feed = m.lab_host(&format!("lab board-follow {PLAN} {group} 1 0"));
+    assert!(feed.ok && feed.text.contains(r"[alice] reply\u{1b}[31m\nx") && feed.text.contains(&root), "{feed:?}");
+    let resumed = m.lab_host(&format!("lab board-follow {PLAN} {group} 1 1 --json"));
+    assert!(resumed.ok && !resumed.text.contains("reply") && resumed.text.contains(&root));
+    assert!(m.lab_host("lab board-changes").text.contains(&format!("{g} {root} off")));
+    does(&m, &format!("lab board-archive {g} --root {root}"));
+}
+
+#[test]
+fn human_route_and_cancel() {
+    let (m, group) = human_machine();
+    let g = &group[..16];
+    m.write("rules", r#"after() { case "$line" in "systemd-run "*) die ;; esac; }"#);
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    m.write("rules", "");
+    let say = format!("say {PLAN} {group} 1 roone 9");
+    let run = File::open(m.path("srv/lab/runs/r0001")).unwrap();
+    run.lock().unwrap();
+    assert!(!m.lab_host(&say).ok, "human posted during manual stop");
+    drop(run);
+    let marker = format!("srv/lab/boards/{g}/draining-failure");
+    m.write(&marker, "draining");
+    assert!(!m.lab_host(&say).ok);
+    fs::remove_file(m.path(&marker)).unwrap();
+    assert!(!m.lab_host(&say.replace(PLAN, OTHER_PLAN)).ok, "foreign plan posted");
+    assert!(!m.lab_host(&say.replace(" 1 roone", " 2 roone")).ok, "stale attempt posted");
+    assert!(!m.lab_host(&say.replace(&group, &format!("{g}{}", "0".repeat(48)))).ok);
+    let on = format!("srv/lab/plans/{PLAN}.on");
+    fs::remove_file(m.path(&on)).unwrap();
+    assert!(!m.lab_host(&say).ok, "cancelled plan accepted input");
+    m.write(&on, "");
+    does(&m, &say);
+    does(&m, &format!("board-post {g} {group} 1 alice alice 1 goodbye"));
+    does(&m, &format!("lab cancel {PLAN}"));
+    is_at_rest(&m);
+    let dir = m.path(&format!("srv/lab/boards/{g}"));
+    let summary = verify_board_dir(&dir, None).unwrap();
+    assert_eq!(summary.close_reason, Some(CloseReason::Cancelled));
+    assert_eq!(summary.publications, 2);
+    assert!(m.lab_host(&say).text.contains("\"retry\":true"));
+    assert!(!m.lab_host(&format!("say {PLAN} {group} 1 roone 10")).ok);
+    let feed = m.lab_host(&format!("lab board-follow {PLAN} {group}"));
+    assert!(feed.ok && feed.text.contains("[alice] goodbye") && feed.text.contains("cancelled"), "{feed:?}");
+    assert!(verify_board_dir(&dir, summary.root.as_ref()).unwrap().ok);
 }

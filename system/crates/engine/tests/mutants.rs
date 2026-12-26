@@ -2235,6 +2235,7 @@ const BOARD_RULES: &str = "crates/rules/src/board.rs";
 const BOARD_PRIM: &str = "crates/primitives/src/board.rs";
 const BOARD_ENG: &str = "crates/engine/src/board.rs";
 
+const HUMAN: &str = "crates/host/src/human.rs";
 const BOARD_HOST: &str = "crates/host/src/board_host.rs";
 const AGENT: &str = "crates/host/src/agent.rs";
 const GUEST: &str = "crates/guest/src/guest.rs";
@@ -2817,6 +2818,76 @@ const BOARD_MUTANTS: &[Mutant] = &[
         expected_reason: "discard overlapped board finalization",
         real: "let _group = computer::board_lifecycle_lock(&board_spec.group16)?;\n        let owner = PlanOwner",
         wrong: "drop(computer::board_lifecycle_lock(&board_spec.group16)?);\n        let owner = PlanOwner",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B50",
+        desc: "count the host turn as live VM work",
+        file: HUMAN,
+        test_filter: "board_host::tests::human_routes_and_quiescence",
+        expected_reason: "human revived quiescent VMs",
+        real: "(0..core.num_members()).filter(|&i| i != h)",
+        wrong: "0..core.num_members()",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B51",
+        desc: "allow unrelated VM work to revive an exhausted DM",
+        file: HUMAN,
+        test_filter: "board_host::tests::human_only_wakes_with_future_turn",
+        expected_reason: "accepted exhausted target",
+        real: "peer.completed_turns < core.member_spec(i).max_requests",
+        wrong: "peer.completed_turns <= core.member_spec(i).max_requests",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B52",
+        desc: "skip human channel ownership preflight and burn call credit",
+        file: HUMAN,
+        test_filter: "board_host::tests::human_routes_and_quiescence",
+        expected_reason: "human channel check bypassed",
+        real: "if route.from != h {",
+        wrong: "if false {",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B53",
+        desc: "allow VM impersonation via host input",
+        file: HUMAN,
+        test_filter: "board_host::tests::human_routes_and_quiescence",
+        expected_reason: "VM impersonated via host",
+        real: ".filter(|_| !wal.bindings().runs.contains_key(member))",
+        wrong: ".filter(|_| true)",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B54",
+        desc: "include hidden traffic in human replay",
+        file: HUMAN,
+        test_filter: "board_host::tests::human_offline_crash_at_every_refresh_append",
+        expected_reason: "private publication entered the feed",
+        real: ".filter(|p| has_bit(p.to_mask, h))",
+        wrong: ".filter(|_| true)",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B55",
+        desc: "ignore cancellation and drain during human admission",
+        file: HUMAN,
+        test_filter: "board_host::tests::human_routes_and_quiescence",
+        expected_reason: "cancel fence bypassed",
+        real: "if !healthy || core.had_failure() || core.is_closed()",
+        wrong: "if core.had_failure() || core.is_closed()",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B56",
+        desc: "trust an equal group and attempt from another plan",
+        file: LAB,
+        test_filter: "run_plan::machine_tests::human_route_and_cancel",
+        expected_reason: "foreign plan posted",
+        real: "|| !crate::run_plan::owned_member_runs(&Path::new(LAB_STATE_ROOT).join(\"runs\"), runs, owner)?",
+        wrong: "|| false",
         ..PLAIN
     },
 ];

@@ -197,5 +197,5 @@ in {
   # What the Mac may do here without a password: carry out a checked plan, look, stop, copy, and answer Inkling jobs.
   # Signing in, or making and asking a computer outside a plan, takes yours.
   security.sudo.extraRules = [{ users = [ "engineer" ]; commands = map (verb: { command = "/run/current-system/sw/bin/lab ${verb}"; options = [ "NOPASSWD" ]; })
-    [ "run" "cancel *" "status" "plans" "machine" "stop *" "discard *" "snapshot *" "changes" "archive *" "board-verify *" "board-changes" "board-archive *" "discard-board *" "job-list" "job-list wait" "job-get *" "job-put *" "job-fence *" "id" ]; }];
+    [ "run" "cancel *" "status" "plans" "machine" "stop *" "discard *" "snapshot *" "changes" "archive *" "board-follow *" "board-say *" "board-verify *" "board-changes" "board-archive *" "discard-board *" "job-list" "job-list wait" "job-get *" "job-put *" "job-fence *" "id" ]; }];
 }

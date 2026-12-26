@@ -125,7 +125,27 @@ pub struct BoardVerifySummary {
 /// Read size of the streaming fold: room for an unfinished record and one more of any legal size.
 const FOLD_BUFFER_BYTES: usize = 2 * MAX_BOARD_WAL_RECORD_BYTES;
 
+/// Contiguous local prefixes for a sequential client. Derived exclusively
+/// from committed successful Calls; never a separate cursor file or WAL event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReadProgress {
+    pub listed: u64,
+    pub fetched: u64,
+}
+
+impl ReadProgress {
+    fn observe(&mut self, result: &CallResultRecord) {
+        match *result {
+            CallResultRecord::Read { after, count } if after == self.listed => self.listed += count,
+            CallResultRecord::Get { local_index } if local_index == self.fetched + 1
+                && local_index <= self.listed => self.fetched += 1,
+            _ => {}
+        }
+    }
+}
+
 struct ReplayedBoard {
+    progress: Vec<ReadProgress>,
     trust: TrustDomain,
     config: BoardOpenConfig,
     bindings: BoardBindings,
@@ -622,6 +642,7 @@ impl BoardFold {
                     .collect();
                 let member_read_wal_bytes = vec![0u64; spec.members.len()];
                 self.board = Some(ReplayedBoard {
+                    progress: vec![ReadProgress::default(); spec.members.len()],
                     trust,
                     config,
                     bindings,
@@ -634,6 +655,7 @@ impl BoardFold {
             }
             other => {
                 let ReplayedBoard {
+                    progress,
                     spec,
                     core,
                     pub_labels,
@@ -770,6 +792,7 @@ impl BoardFold {
                                 )));
                             }
                             member_read_wal_bytes[m_idx] = next_read;
+                            progress[m_idx].observe(&got_result);
                         }
                         match (reply, got_reply) {
                             (None, None) => {}
@@ -1122,6 +1145,7 @@ fn prelock_head_start<O: ObjectStore>(
 
 /// Hash-chained single-writer board WAL paired with a content-addressed `ObjectStore`.
 pub struct BoardWal<S: WalStore, O: ObjectStore> {
+    progress: Vec<ReadProgress>,
     store: S,
     objects: O,
     trust: TrustDomain,
@@ -1374,6 +1398,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             spec,
             core,
             pub_labels,
+            progress: vec![ReadProgress::default(); member_read_wal_bytes.len()],
             member_read_wal_bytes,
             wal_len,
             next_seq: 1,
@@ -1440,6 +1465,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             core: out.core,
             pub_labels: out.pub_labels,
             member_read_wal_bytes: out.member_read_wal_bytes,
+            progress: out.progress,
             wal_len: fold.good_offset,
             next_seq: fold.next_seq,
             last_hash: fold.last_hash,
@@ -1470,6 +1496,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
                 pub_labels: self.pub_labels,
                 close_reason: self.close_reason,
                 member_read_wal_bytes: self.member_read_wal_bytes,
+                progress: self.progress,
             }),
             next_seq: self.next_seq,
             last_hash: self.last_hash,
@@ -1866,6 +1893,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         }
         self.core = prospective;
         self.pub_labels = next_labels;
+        self.progress[m_idx].observe(&result);
 
         Ok(CallDispatch {
             seq,
@@ -1924,6 +1952,14 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             hasher.update(&buf[..got]);
             offset += got as u64;
         }
+    }
+
+    pub fn read_progress(&self, member: usize) -> ReadProgress {
+        self.progress[member]
+    }
+
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        self.close_reason
     }
 
     pub fn core(&self) -> &BoardCore {
@@ -2441,6 +2477,7 @@ pub(crate) mod test_helpers {
         assert_eq!(b.pub_labels, wal.pub_labels, "{reason}: pub_labels");
         assert_eq!(b.close_reason, wal.close_reason, "{reason}: close_reason");
         assert_eq!(b.member_read_wal_bytes, wal.member_read_wal_bytes, "{reason}: read share");
+        assert_eq!(b.progress, wal.progress, "{reason}: sequential Read/Get prefix");
         let (x, y) = (&b.core, &wal.core);
         assert_eq!(
             (x.wal_seq(), x.opened_batch(), x.is_closed(), x.had_failure(), x.pub_len()),

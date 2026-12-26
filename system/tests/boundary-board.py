@@ -16,7 +16,7 @@ def of(d):
         _ids[key] = got
     return _ids[key]
 
-def make_board_plan(plan_id, members, channels=None, limits=None, sample=1, extra_computers=None):
+def make_board_plan(plan_id, members, channels=None, limits=None, sample=1, extra_computers=None, human=None):
     names = sorted(members.keys())
     norm_limits = {
         "max_posts_per_member": 16,
@@ -44,6 +44,8 @@ def make_board_plan(plan_id, members, channels=None, limits=None, sample=1, extr
         "channels": norm_channels,
         "limits": norm_limits,
     }
+    if human:
+        canon_spec["members"][human] = {"kind": "human"}
     group = hashlib.sha256(json.dumps(canon_spec, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     group16 = group[:16]
     computers = {}
@@ -63,7 +65,7 @@ def make_board_plan(plan_id, members, channels=None, limits=None, sample=1, extr
             group16: {
                 "group": group,
                 "sample": sample,
-                "members": member_cids,
+                "members": {**member_cids, **({human: {"kind": "human"}} if human else {})},
                 "channels": norm_channels,
                 "limits": norm_limits,
             }
@@ -524,6 +526,77 @@ with subtest("lifecycle & crash: SIGKILL plan@ mid-board recovers with zero dupl
     ver6 = json.loads(lab("board-verify", group4_16))
     assert ver6["ok"] and ver6["closed"] and not ver6["had_failure"] and ver6["publications"] == 2, ver6
     lab("board-verify", group4_16, "--root", ver6["root"])
+
+with subtest("host member: live phone feed, broadcast, mention, VM-only convergence and cancel"):
+    # Alice's private reply wakes only the offline host. Both VMs wait on
+    # their first two turns. Only Alice may get a third one after @alice.
+    def hold(n):
+        return (f"touch /work/ready{n}; "
+                f"until test -f /work/go{n}; do sleep 0.1; done")
+    def ready(runs, n):
+        until(lambda _: all(call(r, f"test -f /work/ready{n}")[0] == 0 for r in runs))
+    def human_say(pid, group, channel, key, text):
+        return f"printf %s {shlex.quote(text)} | {mac} board-say {pid} {group} 1 {channel} {key}"
+
+    pid = "66" * 8
+    peers = {
+        "alice": {**small, "agents": {"a": shell(
+            r"set -eu; printf 'hello\033[31m\n' > /work/msg; board post reply /work/msg; " + hold(1),
+            "set -eu; board get 1 > /work/general; " + hold(2),
+            "set -eu; board get 2 > /work/mention")}},
+        "bob": {**small, "agents": {"b": shell(
+            hold(1), "set -eu; board get 1 > /work/general; " + hold(2), "exit 90")}},
+    }
+    channels = [
+        {"name": "reply", "from": "alice", "to": ["roone"], "wake": ["roone"], "allow": None},
+        {"name": "roone", "from": "roone", "to": ["alice","bob"], "wake": ["alice","bob"], "allow": None},
+        {"name": "at_alice", "from": "roone", "to": ["alice","bob"], "wake": ["alice"], "allow": None},
+    ]
+    hp, hg, short, ids = make_board_plan(pid, peers, channels=channels, human="roone")
+    assert box.succeed(send(hp)).strip() == pid
+    until(lambda now: all(cid in now and now[cid]["active"] for cid in ids.values()))
+    active = {c["id"]: c["run"] for c in json.loads(lab("status"))}
+    runs = [active[ids[name]] for name in ("alice", "bob")]
+    ready(runs, 1)
+    log_path = f"/run/chat-{pid}"
+    box.succeed(f"{mac} board-follow {pid} {hg} 1 0 </dev/null >{log_path} 2>&1 &")
+    box.wait_until_succeeds(f"grep -F '[alice] hello' {log_path}")
+    feed = box.succeed(f"cat {log_path}")
+    assert "\033" not in feed and r"\n" in feed, feed
+    general = human_say(pid, hg, "roone", 101, "general")
+    assert "recorded" in box.succeed(general)
+    assert "already recorded" in box.succeed(general)
+    box.fail(human_say(pid, hg, "reply", 102, "not alice"))
+    for r in runs:
+        inside(r, "touch /work/go1", True)
+    ready(runs, 2)
+    assert "recorded" in box.succeed(human_say(pid, hg, "at_alice", 103, "mention"))
+    for r in runs:
+        inside(r, "touch /work/go2", True)
+    box.wait_until_fails(f"test -e /srv/lab/plans/{pid}.on")
+    box.fail(human_say(pid, hg, "roone", 104, "too late"))
+    assert "already recorded" in box.succeed(general)
+    check = json.loads(lab("board-verify", short))
+    assert check["close_reason"] == "normal" and check["publications"] == 3, check
+    box.wait_until_succeeds(f"grep -F 'closed: normal root={check['root']}' {log_path}")
+    assert f"{short} {check['root']} off" in lab("board-changes")
+    lab("board-verify", short, "--root", check["root"])
+    for r in runs:
+        assert not state(r)["active"] and disk(r, "cat general") == "general"
+    assert disk(runs[0], "cat mention") == "mention"
+
+    pid = "77" * 8
+    hp, hg, short, ids = make_board_plan(pid, peers, channels=channels, human="roone", sample=7)
+    assert box.succeed(send(hp)).strip() == pid
+    until(lambda now: all(cid in now and now[cid]["active"] for cid in ids.values()))
+    active = {c["id"]: c["run"] for c in json.loads(lab("status"))}
+    ready([active[cid] for cid in ids.values()], 1)
+    box.succeed(f"{mac} cancel {pid}")
+    box.fail(human_say(pid, hg, "roone", 105, "cancelled"))
+    check = json.loads(lab("board-verify", short))
+    assert check["close_reason"] == "cancelled", check
+    lab("board-verify", short, "--root", check["root"])
+    assert "[alice] hello" in box.succeed(f"{mac} board-follow {pid} {hg} 1 0")
 
 with subtest("stopping all board tests leaves nothing running"):
     left = {

@@ -10,7 +10,7 @@ use crate::{
     roots::{LAB_RUNTIME_ROOT, LAB_STATE_ROOT},
     run_plan::{cancel_active_plan_boards, computers_on},
 };
-use lab_engine::engine::persist_plan_json;
+use lab_engine::engine::{persist_plan_json, BoardPlanSpec, CostModel, NodeKind, PlanIndex};
 use lab_primitives::{
     constants::{
         DEFAULT_CORE_BIN, DEFAULT_RESOLV_CONF, MAX_DEFINITION_BYTES, MAX_JOB_RESULT_BYTES,
@@ -54,7 +54,7 @@ const JOB_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const USAGE: &str = "usage: lab run | resume | cancel PLAN | status | plans | machine | stop RUN | record-used RUN | discard RUN | snapshot RUN | changes | archive RUN | board-verify GROUP [--root HASH] | board-changes | board-archive NAME [--root HASH] | discard-board GROUP | login CLI | create | start RUN | ask RUN AGENT N | job-list [wait] | job-get RUN JOB | job-put RUN JOB | job-fence WORKER_ID | id | net up|down RUN";
+const USAGE: &str = "usage: lab run | resume | cancel PLAN | status | plans | machine | stop RUN | record-used RUN | discard RUN | snapshot RUN | changes | archive RUN | board-follow PLAN FULL_GROUP [current|ATTEMPT [AFTER]] [--json] | board-say PLAN FULL_GROUP ATTEMPT CHANNEL KEY | board-verify GROUP [--root HASH] | board-changes | board-archive NAME [--root HASH] | discard-board GROUP | login CLI | create | start RUN | ask RUN AGENT N | job-list [wait] | job-get RUN JOB | job-put RUN JOB | job-fence WORKER_ID | id | net up|down RUN";
 
 /// Per-provider Linux user and home directory for agent isolation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -997,11 +997,15 @@ fn cmd_cancel(plan: &str) -> io::Result<()> {
     require_plan_exists(plan)?;
     let plans_dir = Path::new(LAB_STATE_ROOT).join("plans");
     let on_path = plans_dir.join(format!("{plan}.on"));
+    // Linearize cancellation with human input before stopping any service.
+    let fence = open_regular_nofollow(&plans_dir.join(format!("{plan}.json")))?;
+    flock_blocking(fence.as_raw_fd(), libc::LOCK_EX)?;
     match fs::remove_file(&on_path) {
         Ok(()) => fsync_dir(&plans_dir)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    drop(fence);
     exec_checked("systemctl", ["stop", &format!("plan@{plan}")])?;
     for on in computers_on(Path::new(LAB_RUNTIME_ROOT), Path::new(LAB_STATE_ROOT), plan)? {
         stop_run(&on.run_name, Some(plan))?;
@@ -1269,6 +1273,162 @@ fn cmd_discard(run: &str) -> io::Result<()> {
     fsync_dir(&run_dir)
 }
 
+// Resolve the route from the persisted, digest-checked plan, never from a
+// sender supplied on stdin. An attempt number alone is only plan-local.
+fn chat_board(plan: &str, group: &str) -> io::Result<(usize, BoardPlanSpec)> {
+    require_plan_exists(plan)?;
+    let digest = decode_hex_32(group).ok_or_else(|| io_error("expected full board group"))?;
+    let file = open_regular_nofollow(&Path::new(LAB_STATE_ROOT).join(format!("plans/{plan}.json")))?;
+    let index = PlanIndex::from_plan_value(&serde_json::from_reader(file)?, &CostModel::default())?;
+    if index.plan_id != plan {
+        return Err(invalid_data_error("plan id mismatch"));
+    }
+    index.node_kinds.into_iter().enumerate().find_map(|(node, kind)| match kind {
+        NodeKind::Board(b) if b.group == digest && b.human.is_some() => Some((node, b)),
+        _ => None,
+    }).ok_or_else(|| io_error("no such human board in plan"))
+}
+
+// Called with the lifecycle lock held. Inspect authenticates Open and the
+// root-owned run owners only; the operator reopens, repairs and syncs under
+// LOCK_EX before making any delivery or admission decision.
+fn check_chat_owner(
+    runs: &BTreeMap<String, String>, owner: &PlanOwner, insp: &Value,
+) -> io::Result<()> {
+    if insp["attempt"].as_u64() != Some(owner.attempt)
+        || !crate::run_plan::owned_member_runs(&Path::new(LAB_STATE_ROOT).join("runs"), runs, owner)?
+    {
+        return Err(io_error("board route changed"));
+    }
+    Ok(())
+}
+
+pub(crate) fn board_say(
+    plan: &str, group: &str, attempt: &str, channel: &str, key: &str, body: &[u8],
+) -> io::Result<Value> {
+    use lab_primitives::schema::RequestState;
+    let (node, board) = chat_board(plan, group)?;
+    let attempt_n = attempt.parse().map_err(|_| io_error("bad attempt"))?;
+    let owner = PlanOwner { plan_id: plan.into(), node, attempt: attempt_n };
+    let root = Path::new(LAB_STATE_ROOT);
+    let dir = root.join("boards").join(&board.group16);
+    let _group = computer::board_lifecycle_lock(&board.group16)?;
+    let fence = open_regular_nofollow(&root.join(format!("plans/{plan}.json")))?;
+    flock_blocking(fence.as_raw_fd(), libc::LOCK_SH)?;
+    let path = path_to_str(&dir)?;
+    let insp = exec_board_op(&["inspect", path], None)?;
+    let runs = crate::run_plan::extract_bound_member_runs(&insp, &board)?;
+    // Manual stop/restart uses run locks, not the group lock. Never wait on
+    // a teardown: a contended run permits receipt lookup only.
+    let guards = runs.values().map(|r| computer::try_acquire_run_lock(r))
+        .collect::<io::Result<Vec<_>>>()?;
+    check_chat_owner(&runs, &owner, &insp)?;
+    let healthy = || -> io::Result<bool> {
+        if guards.iter().any(Option::is_none) || insp["closed"] == true
+            || !root.join(format!("plans/{plan}.on")).try_exists()?
+            || dir.join("draining-failure").try_exists()?
+        {
+            return Ok(false);
+        }
+        let units = computer::list_active_systemd_units()?;
+        for (name, run) in &runs {
+            let c = computer::inspect_run_with_units(run, &units)?;
+            if !c.active || !has_runtime_dir(run) || computer_id(&c.definition) != board.members[name]
+                || !c.models_verified() || c.agents.values().flatten().any(|s|
+                    matches!(s, RequestState::Unknown | RequestState::Failed(_)))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    // Even on health-probe failure allow receipt lookup, never a fresh Post.
+    let gate = if healthy().unwrap_or(false) { "live" } else { "blocked" };
+    exec_board_op(&["human", path, attempt, group, board.human.as_deref().unwrap(),
+        "say", channel, key, gate], Some(body))
+}
+
+fn cmd_board_follow(plan: &str, group: &str, args: &[&str]) -> io::Result<()> {
+    use crate::board_host::wal_stamp;
+    let json = args.last() == Some(&"--json");
+    let args = if json { &args[..args.len()-1] } else { args };
+    let (attempt, cursor) = match args {
+        [] => ("current", "0"),
+        [a] => (*a, "0"),
+        [a, c] => (*a, *c),
+        _ => return Err(io_error(USAGE)),
+    };
+    let mut pinned = match attempt {
+        "current" => None,
+        a => Some(a.parse::<u64>().map_err(|_| io_error("bad attempt"))?),
+    };
+    let mut after: u64 = cursor.parse().map_err(|_| io_error("bad cursor"))?;
+    let (node, board) = chat_board(plan, group)?;
+    let member = board.human.as_deref().unwrap();
+    let root = Path::new(LAB_STATE_ROOT);
+    let dir = root.join("boards").join(&board.group16);
+    let wal = dir.join("board.wal");
+    let mut stamp = None;
+    let mut attached = false;
+    let mut out = io::stdout().lock();
+    loop {
+        // No lock across sleep, terminal writes or SSH backpressure. The stamp
+        // is sampled BEFORE the fold, so concurrent appends force another pass.
+        if stamp.is_some() && stamp == Some(wal_stamp(&wal.symlink_metadata()?)) {
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        let lock = computer::board_lifecycle_lock(&board.group16)?;
+        let Some(insp) = crate::run_plan::try_inspect_board_if_opened(&dir)? else {
+            drop(lock);
+            if attached || !root.join(format!("plans/{plan}.on")).try_exists()? {
+                return Err(io_error("board not open"));
+            }
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        };
+        let attempt = *pinned.get_or_insert(insp["attempt"].as_u64().ok_or_else(|| io_error("no attempt"))?);
+        let owner = PlanOwner { plan_id: plan.into(), node, attempt };
+        let runs = crate::run_plan::extract_bound_member_runs(&insp, &board)?;
+        check_chat_owner(&runs, &owner, &insp)?;
+        stamp = Some(wal_stamp(&wal.symlink_metadata()?));
+        let feed = exec_board_op(&["human", path_to_str(&dir)?, &attempt.to_string(), group,
+            member, "feed", &after.to_string()], None)?;
+        drop(lock);
+        if !attached {
+            if json {
+                writeln!(out, "{}", json!({"attempt":attempt,"member":member}))?;
+            } else {
+                writeln!(out, "attached as {member} (attempt {attempt})")?;
+            }
+            attached = true;
+            out.flush()?;
+        }
+        for msg in feed["messages"].as_array().ok_or_else(|| io_error("missing inbox"))? {
+            let from = msg["from"].as_str().ok_or_else(|| io_error("missing sender"))?;
+            let body = msg["hex"].as_str().and_then(lab_primitives::board::decode_hex_bytes)
+                .ok_or_else(|| io_error("missing message body"))?;
+            let escaped = String::from_utf8_lossy(&body).escape_debug().to_string();
+            after += 1;
+            if json {
+                writeln!(out, "{}", json!({"i":after,"from":from,"channel":msg["channel"],"text":escaped}))?;
+            } else {
+                writeln!(out, "[{from}] {escaped}")?;
+            }
+        }
+        if let Some(reason) = feed["reason"].as_str() {
+            let root = feed["root"].as_str().ok_or_else(|| io_error("missing closed root"))?;
+            if json {
+                writeln!(out, "{}", json!({"reason":reason,"root":root}))?;
+            } else {
+                writeln!(out, "closed: {reason} root={root}")?;
+            }
+            return out.flush();
+        }
+        out.flush()?;
+    }
+}
+
 /// Verifies a board directory (`board.wal` + CAS `objects/`, optionally pinning `--root <64-hex>`)
 /// and prints the verification JSON summary.
 pub fn cmd_board_verify(group16: &str, root_opt: Option<&str>) -> io::Result<()> {
@@ -1342,7 +1502,7 @@ pub fn cmd_board_changes() -> io::Result<()> {
         let snapshot = exec_board_op(&["inspect", dir], None).ok();
         let root = snapshot.as_ref().filter(|v| {
             v["status"] == "closed" && v["members"].as_object().is_some_and(|members| {
-                members.values().all(|mv| mv["run"].as_str().is_some_and(|r| !has_runtime_dir(r)))
+                members.values().all(|mv| mv["host"] == true || mv["run"].as_str().is_some_and(|r| !has_runtime_dir(r)))
             })
         }).and_then(|v| v["root"].as_str());
         match root {
@@ -2254,6 +2414,13 @@ pub fn dispatch_lab_cli(args: &[String]) -> io::Result<()> {
         ["snapshot", run] => cmd_snapshot(run),
         ["changes"] => cmd_changes(),
         ["archive", run] => cmd_archive(run),
+        ["board-follow", plan, group, rest @ ..] => cmd_board_follow(plan, group, rest),
+        ["board-say", plan, group, attempt, channel, key] => {
+            let body = crate::board_host::read_bounded_stdin(io::stdin().lock(), rules::board::MAX_BODY_BYTES as usize)?;
+            let result = board_say(plan, group, attempt, channel, key, body.as_bytes())?;
+            println!("{}", if result["retry"] == true { "already recorded" } else { "recorded (available on next turn)" });
+            Ok(())
+        }
         ["board-verify", group16] => cmd_board_verify(group16, None),
         ["board-verify", group16, "--root", root] => cmd_board_verify(group16, Some(root)),
         ["board-changes"] => cmd_board_changes(),

@@ -20,6 +20,9 @@
 //! - `board-op inspect` opens `board.wal` and `objects/` strictly read-only (`O_RDONLY` + `LOCK_SH`,
 //!   no-op sync/truncate, no quarantine), NEVER mutating or repairing a torn tail.
 
+#[path = "human.rs"]
+mod human;
+
 use crate::daemons::adopt_systemd_listener;
 use lab_engine::{
     board::{verify_board_dir, BoardFold, BoardStatus, BoardWal},
@@ -268,6 +271,9 @@ fn handle_board_stream_with_hook<S: Read + Write>(
                     Some(e)
                 };
                 (reply, Vec::new(), post_err)
+            }
+            Ok(wal) if cfg.mode == BoardMode::KvmLive && !wal.bindings().runs.contains_key(&cfg.member) => {
+                return Err(invalid_data_error("board-port requires a VM binding"));
             }
             Ok(mut wal) => match outcome {
                 WireReadOutcome::Disconnected { header, body } => {
@@ -548,7 +554,7 @@ fn close_reason_str(r: CloseReason) -> &'static str {
     }
 }
 
-fn read_bounded_stdin(mut stdin: impl Read, max_bytes: usize) -> io::Result<String> {
+pub(crate) fn read_bounded_stdin(mut stdin: impl Read, max_bytes: usize) -> io::Result<String> {
     let mut raw = Vec::new();
     stdin
         .by_ref()
@@ -746,6 +752,11 @@ fn emit_json_line(mut stdout: impl Write, val: &Value) -> io::Result<()> {
 
 fn run_board_op_io(args: &[&str], stdin: impl Read, stdout: impl Write) -> io::Result<()> {
     match args {
+        ["human", dir, attempt, group, member, action @ ..] => {
+            let body = read_bounded_stdin(stdin, MAX_BODY_BYTES as usize)?;
+            let result = human::operate(dir, attempt, group, member, action, body.as_bytes())?;
+            emit_json_line(stdout, &result)
+        }
         ["open", dir] => {
             let (trust, attempt, config, bindings) = parse_board_open_stdin(stdin)?;
             let wal =
@@ -905,6 +916,10 @@ fn run_board_op_io(args: &[&str], stdin: impl Read, stdout: impl Write) -> io::R
             for (idx, name) in wal.spec().member_names.iter().enumerate() {
                 let st = wal.core().member_state(idx);
                 let run = wal.bindings().runs.get(name).cloned();
+                let host = run.is_none() && wal.core().mode() == BoardMode::KvmLive
+                    && wal.bindings().runs.len() + 1 == wal.core().num_members()
+                    && wal.config().limits.human_slot(wal.bindings().runs.len())
+                        .is_ok_and(|slot| wal.config().members[idx].agents == [slot]);
                 let expected: Map<String, Value> = wal.config().members[idx].agents.iter()
                     .map(|a| (a.name.clone(), json!(a.max_requests.min(st.completed_turns))))
                     .collect();
@@ -916,6 +931,9 @@ fn run_board_op_io(args: &[&str], stdin: impl Read, stdout: impl Write) -> io::R
                         "expected": expected,
                         "issued_mask": st.issued_mask as u64,
                         "retired": st.retired,
+                        "host": host,
+                        "pending": host && (st.active_turn > 0 && st.issued_mask == 0
+                            || wal.read_progress(idx).fetched < wal.core().visible_count(idx, u64::MAX)),
                         "run": run,
                     }),
                 );
@@ -972,7 +990,7 @@ fn run_board_op_io(args: &[&str], stdin: impl Read, stdout: impl Write) -> io::R
             )
         }
         _ => Err(io_error(
-            "usage: lab-host board-op open|grant-opening|grant|issue|finish|close|inspect|sync|verify ...",
+            "usage: lab-host board-op open|grant-opening|grant|issue|finish|close|inspect|sync|verify|human ...",
         )),
     }
 }
@@ -1234,6 +1252,181 @@ mod tests {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    fn human_room(dir: &Path, max_calls: u64) {
+        let mut cfg = two_member_config();
+        cfg.limits.max_calls_per_member = max_calls;
+        cfg.members.push(MemberConfig {
+            name: "roone".into(),
+            agents: vec![cfg.limits.human_slot(2).unwrap()],
+        });
+        for (name, from, to, wake) in [
+            ("reply", "alpha", vec!["roone"], vec!["roone"]),
+            ("reply_beta", "beta", vec!["roone"], vec!["roone"]),
+            ("roone", "roone", vec!["alpha", "beta"], vec!["alpha", "beta"]),
+            ("at_alpha", "roone", vec!["alpha", "beta"], vec!["alpha"]),
+            ("dm_beta", "roone", vec!["beta"], vec!["beta"]),
+        ] {
+            cfg.channels.push(ChannelConfig {
+                name: name.into(), from: from.into(),
+                to: to.into_iter().map(str::to_owned).collect(),
+                wake: wake.into_iter().map(str::to_owned).collect(), allow: None,
+            });
+        }
+        let mut wal = BoardWal::create_in_dir(
+            dir, TrustDomain::KvmComputer, 1, cfg, sample_bindings([7; 32]), &[],
+        ).unwrap();
+        wal.grant_opening_batch().unwrap();
+        for m in ["alpha", "beta"] {
+            wal.issue(m, 1, "a").unwrap();
+        }
+        drop(wal);
+        client(dir, &["refresh"], b"").unwrap();
+    }
+
+    fn client(dir: &Path, args: &[&str], body: &[u8]) -> io::Result<Value> {
+        human::operate(dir.to_str().unwrap(), "1", &"07".repeat(32), "roone", args, body)
+    }
+
+    fn live(dir: &Path) -> BoardWal<FileWalStore, FileObjectStore> {
+        BoardWal::open_kvm_with_fold(dir, BoardMode::KvmLive, 1, &[7; 32], &mut BoardFold::default()).unwrap()
+    }
+
+    fn finish_vm(wal: &mut BoardWal<FileWalStore, FileObjectStore>, m: &str, turn: u64) {
+        wal.finish(m, turn, vec![AgentExitObs {
+            agent: "a".into(), status: AgentExitStatus::Ok, evidence: None,
+        }]).unwrap();
+    }
+
+    #[test]
+    fn human_routes_and_quiescence() {
+        let t = TempDir::new("routes");
+        let dir = &t.0.join("room");
+        human_room(dir, 80);
+        let say = |channel, key, gate| client(dir, &["say", channel, key, gate], b"text");
+        let before = live(dir).next_seq();
+        let wrong = say("alpha_out", "1", "live").unwrap_err();
+        assert!(wrong.to_string().contains("not yours"), "human channel check bypassed");
+        assert!(say("roone", "1", "blocked").is_err(), "cancel fence bypassed");
+        assert!(human::operate(dir.to_str().unwrap(), "1", &"07".repeat(32), "alpha",
+            &["say", "alpha_out", "1", "live"], b"x").is_err(), "VM impersonated via host");
+        assert_eq!(live(dir).next_seq(), before);
+        for (key, ch) in [("1","roone"), ("2","at_alpha"), ("3","dm_beta")] {
+            assert_eq!(say(ch, key, "live").unwrap()["retry"], false);
+        }
+        assert_eq!(say("roone", "1", "live").unwrap()["retry"], true);
+        assert!(say("dm_beta", "1", "live").is_err(), "retry changed channel");
+        assert!(client(dir, &["say","roone","1","live"], b"other").is_err());
+        let mut wal = live(dir);
+        assert_eq!(wal.next_seq(), before + 3);
+        for (i, to, wake) in [(0,3,3), (1,3,1), (2,2,2)] {
+            let p = wal.core().get_pub(i);
+            assert_eq!((p.from, p.to_mask, p.wake_mask), (2,to,wake));
+        }
+        for m in ["alpha", "beta"] { finish_vm(&mut wal, m, 1); }
+        drop(wal);
+        say("at_alpha","4","live").unwrap(); // Ready, not active.
+        let mut wal = live(dir);
+        for m in ["alpha", "beta"] {
+            wal.grant_member(m).unwrap();
+            wal.issue(m, 2, "a").unwrap();
+            finish_vm(&mut wal, m, 2);
+        }
+        drop(wal);
+        let before = live(dir).next_seq();
+        assert!(say("roone","5","live").is_err(), "human revived quiescent VMs");
+        assert_eq!(live(dir).next_seq(), before);
+        client(dir, &["settle"], b"").unwrap();
+        let (_, root, _) = live(dir).close(CloseReason::Normal).unwrap();
+        assert_eq!(say("roone","1","blocked").unwrap()["retry"], true);
+        assert!(say("roone","5","live").is_err());
+        assert!(verify_board_dir(dir, Some(&root)).unwrap().ok);
+    }
+
+    #[test]
+    fn human_only_wakes_with_future_turn() {
+        let t = TempDir::new("targets");
+        let dir = &t.0.join("room");
+        human_room(dir, 80);
+        for n in 1..=2 {
+            client(dir, &["say","dm_beta",&n.to_string(),"live"], b"hi").unwrap();
+            let mut wal = live(dir);
+            finish_vm(&mut wal, "beta", n);
+            wal.grant_member("beta").unwrap();
+            wal.issue("beta", n+1, "a").unwrap();
+        }
+        assert!(client(dir, &["say","dm_beta","3","live"], b"hi").is_err(),
+            "accepted exhausted target despite only unrelated VM work");
+        client(dir, &["say","at_alpha","3","live"], b"hi").unwrap();
+    }
+
+    #[test]
+    fn human_exact_budget_at_maximum_refresh_frequency() {
+        let mut limits = BoardLimits::default();
+        assert_eq!(limits.human_slot(6).unwrap().max_requests, 97);
+        assert!(limits.human_slot(7).is_err());
+        limits.max_calls_per_member = 79;
+        assert!(limits.human_slot(2).is_err());
+        let t = TempDir::new("budget");
+        let dir = &t.0.join("room");
+        human_room(dir, 80);
+        let mut wal = live(dir);
+        for key in 1..=16 {
+            for (m, channel) in [("alpha", "reply"), ("beta", "reply_beta")] {
+                let hdr = BoardWireRequest::Post {
+                    channel: channel.into(), key, turn: 1, bytes: 1,
+                }.encode_header_line().unwrap();
+                wal.handle_wire_frame(m, &hdr, &[key as u8]).unwrap();
+                human::drive(&mut wal, 2, false).unwrap();
+            }
+            human::say(&mut wal, 2, "roone", key, b"hi", true).unwrap();
+            assert_eq!(human::say(&mut wal, 2, "roone", key, b"hi", true).unwrap()["retry"], true);
+        }
+        assert_eq!(wal.core().member_state(2).calls_used, 80);
+        assert_eq!(wal.core().member_state(2).active_turn, 33);
+        assert_eq!(wal.read_progress(2).fetched, 32);
+        assert!(human::say(&mut wal, 2, "roone", 17, b"hi", true).is_err());
+        drop(wal);
+        assert_eq!(live(dir).read_progress(2).fetched, 32);
+    }
+
+    #[test]
+    fn human_offline_crash_at_every_refresh_append() {
+        let t = TempDir::new("refresh");
+        let dir = &t.0.join("room");
+        human_room(dir, 80);
+        let mut wal = live(dir);
+        for (key, ch) in [(1,"alpha_out"), (2,"reply"), (3,"reply")] {
+            let hdr = BoardWireRequest::Post {
+                channel: ch.into(), key, turn: 1, bytes: 1,
+            }.encode_header_line().unwrap();
+            wal.handle_wire_frame("alpha", &hdr, &[key as u8]).unwrap();
+        }
+        let start = wal.wal_len() as usize;
+        drop(wal);
+        assert_eq!(client(dir, &["feed","0"], b"").unwrap()["messages"], json!([]));
+        client(dir, &["refresh"], b"").unwrap();
+        let path = dir.join("board.wal");
+        let full = fs::read(&path).unwrap();
+        let mut end = start;
+        // Finish, Grant, Issue, Read, Get, Get. Reopen after every possible
+        // prefix plus a torn record. Recovery must be byte-for-byte identical.
+        for _ in 0..6 {
+            fs::write(&path, &full[..end+5]).unwrap();
+            client(dir, &["refresh"], b"").unwrap();
+            assert!(fs::read(&path).unwrap() == full, "refresh lost or repeated a call");
+            end += full[end..].iter().position(|&b| b == b'\n').unwrap() + 1;
+        }
+        assert_eq!(end, full.len());
+        let feed = client(dir, &["feed","0"], b"").unwrap();
+        assert_eq!(feed["messages"].as_array().unwrap().len(), 2, "hidden publication leaked");
+        assert_eq!(client(dir, &["feed","1"], b"").unwrap()["messages"][0]["hex"], "03",
+            "private publication entered the feed");
+        client(dir, &["say","roone","1","live"], b"ack").unwrap();
+        let wal = live(dir);
+        assert_eq!(wal.core().member_state(2).active_turn, 2);
+        assert!(wal.core().get_pub(3).causal_cut >= wal.core().get_pub(2).wal_pos);
     }
 
     #[test]
