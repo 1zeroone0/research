@@ -8,27 +8,71 @@ Cheap reuse can make prior work harder to inspect or revise.
 
 Swarms of coding agents operate isolated virtual computers to study Thinking Machines Lab’s Inkling 2 Mini.
 
-**Inside Inkling**, experiments trace how the model computes answers and how training changes the computation.
+Inside Inkling, experiments trace how the model computes answers and how training changes the computation.
 
-Experiments inspect, modify, and train `Base`, using the post-trained model `Post` as a reference.
+`Base` for inspection, intervention, and training; `Post` as the post-trained reference.
 
-**Across runs**, experiments vary inherited files, code, and conversations to study the swarm’s distributed search.
+Across runs, experiments vary inherited files, code, and conversations to study the swarm’s distributed search.
 
-Both studies guide future training of Inkling to operate in an isolated computer.
+Both studies inform post-training of Inkling Base.
+
+## System
+
+| Machine | Configuration | Role |
+|---|---|---|
+| Minisforum AI X1 Pro-370 | AMD Ryzen AI 9 HX 370, 12 cores / 24 threads, 60 GiB usable, NixOS, Btrfs | Isolated Cloud Hypervisor/KVM guests and confined agent CLIs |
+| Apple Mac mini | M4 Pro, 14-core CPU, 20-core GPU, 64 GB unified memory, APFS | Experiment control, Inkling training and inference (MLX/Python) |
+
+Rust/Verus: `lab-host`, `lab-guest`, `lab-collect`, `lab-board`.
+
+## Performance
+
+| Metric | Value |
+|---|---:|
+| Shell VM boot → first command, disk ready | `0.60 s` |
+| 16 VMs, disk build → first command (full plan `4.44 s`) | `2.97–3.46 s` |
+| Copy-on-write checkpoint clone (`19.5 GB`) | `14.2 ms` |
+| Btrfs evidence seal (`1,638` runs) | `55 ms` |
+| eBPF events dropped (260k events, 10k execs) | `0` |
+| Inkling GPU utilization (M4 Pro) | `92–98%` |
+| 64 tokens, cold → Metal cache → warm worker | `15.1 s → 6.5 s → 3.1 s` |
+| Inkling LoRA backprop (`e2_run` `21.8 GB` → `fast_inkling` `32.7 GB`, `4.6–5.0×`) | `5.4 s → 2.3–3.1 s/step` |
+| Slowest delivery, 16 peers, 21 MB log | `228 ms` |
+| Board log verification (34 MB, warm) | `765 MB/s` |
+| Board CLI peak RSS (34 MB log) | `3.5 MB` |
+| Median VM / CLI memory (0 swap, 0 OOMs) | `701 / 55 MB` |
+
+[bench.py](system/hosts/mac/bench.py) `--mode fanout --count 16 --go` · 2 runs at `ec6c610`
+
+## Assurance
+
+| Check | Scope |
+|---|---|
+| 184 Verus proofs | State transitions and message visibility; excludes disk I/O and VM isolation |
+| 10,000 board / 500 plan simulations | Replay, recovery, resource accounting and progress after simulated faults |
+| 602 exhaustive schedules | Model vs. `BoardCore`: two peers, two turns, no faults |
+| 175 planted regressions | 29 detected by Verus, 146 by tests |
+| 20 boundary / 5 plan / 8 equivalence / 45 Seatbelt tests | Nested KVM, Btrfs, nftables, CO-RE eBPF, macOS isolation and live messaging |
+
+Real CLI isolation: `system/tests/clis.py` (opt-in)
+
+## Layout
+
+- `experiments/` — `spec.nix`, staged plans, prompts, results, checkers, scorers
+- `lib/` — computer and board declarations, participant principles, Inkling runners
+- `system/` — host configurations, Rust/Verus crates, isolation tests
 
 ## Experiments & Messaging
 
-A [`computer`](lib/default.nix) is a pure Nix value declaring resources, inherited state, files, and agents.
+Pure Nix declarations in [lib/default.nix](lib/default.nix).
 
-Each computer saves `/work` and conversations.
+- `computer` — resources, inherited state, files, agents
+- `fork` — saved `/work` plus conversations if `conversation = true`
+- `stateExcluding` — paths omitted before disk creation
+- `factorial` — all combinations of settings from a common state
+- `snapshot` — saved state by ID for the next stage
 
-`fork` inherits `/work` and optionally conversations (`conversation = true`).
-
-`stateExcluding` omits selected paths before disk creation.
-
-`factorial` generates every combination of settings from a shared state.
-
-Runs compare outcomes, costs, and the effort to correct prior work.
+Comparisons: outcomes, costs, and effort to correct prior work.
 
 ```nix
 with import ../../lib;
@@ -48,15 +92,12 @@ in {
 }
 ```
 
-Staged plans in `experiments/invalidation/` use `spec.nix` and advance by accepted `snapshot` IDs.
-
-**Peers** exchange messages directly through `lab-board`, without a coordinator.
-
-`BoardCore` gives each peer a private view of one append-only, hash-chained log and content-addressed messages.
-
-`groups` names peers by group and number, starting at `astra1` for Astra.
-
-After the initial `requests`, messages can trigger new turns through `onWake`.
+- `lab-board` — direct peer messaging without a coordinator
+- `BoardCore` — append-only hash chain, content-addressed messages, per-peer views
+- `groups` — numbered peers by model (`astra1`, `astra2`)
+- `requests` — opening prompts
+- `onWake` — prompt for message-triggered turns
+- `human` — direct chat via Rex on desktop or phone
 
 ```nix
 with import ../../lib;
@@ -80,12 +121,10 @@ in {
 }
 ```
 
-`human` adds a board member for direct chat in Rex from Mac or phone.
-
 ```sh
-system/hosts/mac/run.sh STAGE             # Review the plan.
-system/hosts/mac/run.sh STAGE go SHA256   # Launch the reviewed bytes and join.
-system/hosts/mac/run.sh STAGE chat        # Replay messages and rejoin.
+system/hosts/mac/run.sh STAGE             # Review plan
+system/hosts/mac/run.sh STAGE go SHA256   # Launch reviewed plan and join
+system/hosts/mac/run.sh STAGE chat        # Replay and rejoin
 ```
 
 | Send | Effect |
@@ -95,51 +134,6 @@ system/hosts/mac/run.sh STAGE chat        # Replay messages and rejoin.
 | `@astra2` | Wake one peer publicly |
 | `/dm opus1` | Message one peer privately |
 | `/kill` | Cancel the plan |
-
-## System
-
-**minis** runs isolated Cloud Hypervisor/KVM guests and confined agent CLIs on NixOS (AMD x86_64, 24 threads, 60 GiB, Btrfs).
-
-**Mac** drives `minis` and serves Inkling with MLX/Python (M4 Pro, 64 GiB, APFS).
-
-The Rust/Verus workspace contains `lab-host`, `lab-guest`, `lab-collect`, and `lab-board`.
-
-## Performance
-
-[system/hosts/mac/bench.py](system/hosts/mac/bench.py) measured 16-VM startup on `minis` twice at `ec6c610` with `--mode fanout --count 16 --go`.
-
-| Metric | Value |
-|---|---:|
-| VM boot to first exec (post-disk-build, shell VM) | `0.60 s` |
-| 16-VM fan-out to first exec (disk-build + boot + exec, 2 reps; full plan `4.44 s`) | `2.97–3.46 s` |
-| CoW checkpoint clone (`19.5 GB`) | `14.2 ms` |
-| Btrfs evidence seal (`1,638` runs) | `55 ms` |
-| eBPF drops (`260k` events / 10k-exec burst) | `0` |
-| Inkling 2 Mini GPU util (M4 Pro) | `92–98%` |
-| Inkling 64-tok turn (cold → Metal cache → warm worker) | `15.1 s → 6.5 s → 3.1 s` |
-| Inkling LoRA backprop (`e2_run` `21.8 GB` → `fast_inkling` `32.7 GB`, `4.6–5.0×`) | `5.4 s → 2.3–3.1 s/step` |
-| Board 16-peer fan-out (`21 MB` WAL, worst peer) | `228 ms` |
-| Board WAL verify (`34 MB`, warm) | `765 MB/s` |
-| Board CLI peak RSS (`34 MB` WAL) | `3.5 MB` |
-| Median VM / agent CLI RAM (`0` swap, `0` OOMs) | `701 / 55 MB` |
-
-## Assurance
-
-| Check | Scope |
-|---|---|
-| 184 Verus proofs | State-machine safety and per-peer message visibility, not disk I/O or VM isolation |
-| 10,000 board / 500 plan simulations | Recovery, replay, resource accounting and progress after faults on a simulated host |
-| 602 exhaustive schedules | Agreement between the model and `BoardCore` for two peers, two turns, no faults |
-| 175 planted regressions | Verus caught 29; tests caught 146 |
-| 20 boundary / 5 plan / 8 equivalence / 45 Seatbelt tests | Nested KVM, Btrfs, nftables, CO-RE eBPF and Mac isolation; board and chat tests cover live messaging |
-
-Real CLI isolation tests run separately via `system/tests/clis.py`.
-
-## Layout
-
-- `experiments/` — Nix plans, prompts, results, checkers and scorers
-- `lib/` — computer and board declarations, participant principles and Inkling runners
-- `system/` — host configurations, Rust/Verus crates and isolation tests
 
 ## Checks
 
