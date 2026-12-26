@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -242,7 +243,8 @@ def active_experiments(repo: pathlib.Path = REPO) -> list[dict[str, Any]]:
                 continue
             txt = nix_file.read_text(encoding="utf-8", errors="ignore")
             gated = bool(re.search(r"=\s*null\s*;", txt) and "throw " in txt)
-            stages.append(f"{nix_file.stem}({'awaiting snapshot' if gated else 'ready'})")
+            # Listing a file doesn't establish that it evaluates or is ready to run.
+            stages.append(nix_file.stem + ("(awaiting snapshot)" if gated else ""))
         specs.sort(key=lambda n: (0 if n == "spec.nix" else 1, n))
         plans_saved = (
             [p.name for p in sorted(plans_dir.glob(f"{exp_dir.name}-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:4]]
@@ -364,6 +366,8 @@ def _agy_user_prompt(row: dict[str, Any]) -> str | None:
         return None
     for key in ("content", "text", "user_input", "response", "message"):
         if row.get(key) and (txt := _extract_text(row[key]).strip()):
+            if txt.startswith("<USER_REQUEST>") and "</USER_REQUEST>" in txt:
+                return txt.removeprefix("<USER_REQUEST>").split("</USER_REQUEST>", 1)[0].strip() or None
             return txt
     return None
 
@@ -608,7 +612,9 @@ def build_context(repo: pathlib.Path = REPO, home: pathlib.Path | None = None) -
     runs = recent_runs(repo)
     sessions = recent_collaborator_sessions(repo, home=home)
 
-    lines = ["[rsc live state — derived at SessionStart]"]
+    # Codex treats a leading '[' or '{' as JSON, even on exit 0. Keep the
+    # shared Claude/Codex payload unambiguously plain text.
+    lines = ["rsc live state — derived at SessionStart"]
     lines.append(f"Git: branch={git['branch']} HEAD={git['commits'][0] if git['commits'] else 'none'}")
     if len(git["commits"]) > 1:
         lines.append("Recent commits: " + " | ".join(git["commits"][1:4]))
@@ -619,7 +625,7 @@ def build_context(repo: pathlib.Path = REPO, home: pathlib.Path | None = None) -
     plan_ids_on_minis: dict[str, dict[str, Any]] = {}
     if minis.get("reachable"):
         slice_val = minis.get("slice", "unknown")
-        slice_note = "36G (current)" if slice_val == "38654705664" else f"{slice_val} (pre-deploy; run system/hosts/minis/deploy.sh)"
+        slice_note = "36G" if slice_val == "38654705664" else slice_val
         plans = minis.get("plans", [])
         for p in plans:
             if isinstance(p.get("id"), str):
@@ -660,11 +666,13 @@ def build_context(repo: pathlib.Path = REPO, home: pathlib.Path | None = None) -
         for s in sessions:
             lines.append(f"  {s['ts']} | {s['cli']:<6} | {s['id']} | {s['path']} | {json.dumps(s['prompt'], ensure_ascii=False)}")
 
-    lines.append(
-        "Session guidance: if the user opens without a specific directive, state the live frontier "
-        "in 2-3 lines and offer 2-4 concrete next-step options to choose from instead of summarizing the repo."
-    )
     return "\n".join(lines)
+
+
+def hook_output(text: str, fmt: str) -> str:
+    if fmt == "agy":
+        return json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]})
+    return text
 
 
 def _find_forbidden_principles_tokens(text: str) -> list[str]:
@@ -747,8 +755,8 @@ def _selftest() -> int:
             p.write_text(body, encoding="utf-8")
         exps = active_experiments(repo)
         assert [e["name"] for e in exps] == ["both", "only_e"], exps
-        assert exps[0]["specs"] == ["spec.nix", "e1_spec.nix"] and exps[0]["stages"] == ["gated(awaiting snapshot)", "ready(ready)"]
-        assert exps[1]["specs"] == ["e1_spec.nix", "e2_spec.nix"] and exps[1]["stages"] == ["e1_audit(ready)"]
+        assert exps[0]["specs"] == ["spec.nix", "e1_spec.nix"] and exps[0]["stages"] == ["gated(awaiting snapshot)", "ready"]
+        assert exps[1]["specs"] == ["e1_spec.nix", "e2_spec.nix"] and exps[1]["stages"] == ["e1_audit"]
 
         # 2. mac_inkling_job() (active + torn tail, idle) + quota_summary().
         now = 1_800_000_000.0
@@ -816,7 +824,7 @@ def _selftest() -> int:
         brain = home / ".gemini/antigravity-cli/brain"
         _write_jsonl(brain / "agy-1/.system_generated/logs/transcript.jsonl", [
             {"step_index": 0, "type": "SYSTEM_MESSAGE", "content": "[rsc live state]"},
-            {"step_index": 1, "type": "USER_INPUT", "content": "Split AGENTS.md and lib/principles.md"},
+            {"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>\nSplit AGENTS.md and lib/principles.md\n</USER_REQUEST>\n<ADDITIONAL_METADATA>"},
         ], now - 15)
         _write_jsonl(brain / "agy-2/.system_generated/logs/transcript_full.jsonl", [{"step_index": 0, "type": "USER_INPUT", "content": "Fallback transcript_full prompt"}], now - 40)
         _write_jsonl(brain / "agy-3/.system_generated/logs/transcript.jsonl", [{"step_index": 0, "type": "USER_INPUT", "content": "Older 7th session"}], now - 120)
@@ -854,17 +862,34 @@ def _selftest() -> int:
         codex_db.write_bytes(b"not a sqlite database")
         assert {s["cli"] for s in recent_collaborator_sessions(repo, home=home, limit=6, budget_s=1.0)} == {"claude", "agy"}
 
-    # 5. All 3 repo-local CLI SessionStart hooks are present and invoke hydrate.py.
-    for rel, needle in (
-        (".claude/settings.json", "hydrate.py --format plain"),
-        (".codex/hooks.json", "hydrate.py --format plain"),
-        (".agents/hooks.json", "hydrate.py --format agy"),
-    ):
-        hp = REPO / rel
-        assert hp.is_file(), f"missing CLI hook config: {rel}"
-        raw = hp.read_text(encoding="utf-8")
-        json.loads(raw)
-        assert needle in raw, f"{rel} does not invoke {needle!r}"
+        # 5. Check the actual event, working directory and wire format. No
+        # SSH, launchctl, or model calls during the fixture test.
+        from unittest.mock import patch
+        with patch(__name__ + ".run_cmd", return_value=(1, "")):
+            context = build_context(repo, home)
+        assert "Recent collaborator sessions" in context
+        for rel in (".claude/settings.json", ".codex/hooks.json", ".agents/hooks.json"):
+            path = REPO / rel
+            config = json.loads(path.read_text(encoding="utf-8"))
+            agy = rel.startswith(".agents/")
+            if agy:
+                handler, = config["rsc-hydrate"]["SessionStart"]
+            else:
+                event, = config["hooks"]["SessionStart"]
+                handler, = event["hooks"]
+                assert not event.get("matcher")
+            assert handler["type"] == "command"
+            python, isolate, script, flag, fmt = shlex.split(handler["command"])
+            assert (python, isolate, flag) == ("/usr/bin/python3", "-I", "--format")
+            assert ((path.parent if agy else REPO) / script).resolve() == pathlib.Path(__file__).resolve()
+            assert fmt == ("agy" if agy else "plain")
+            out = hook_output(context, fmt)
+            if agy:
+                step, = json.loads(out)["injectSteps"]
+                out = step["systemMessage"]["systemMessage"]
+            else:
+                assert not out.lstrip().startswith(("[", "{")), "invalid JSON-looking hook text"
+            assert out == context, rel
 
     print("OK: principles parity/leak check + active_experiments + inkling/quota + 3-CLI session hydration + hook wiring passed")
     return 0
@@ -885,7 +910,7 @@ def main() -> int:
             pass
 
     text = build_context()
-    print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": text}}]}) if args.format == "agy" else text)
+    print(hook_output(text, args.format))
     return 0
 
 
