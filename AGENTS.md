@@ -5,14 +5,17 @@ Collaborator instructions for this repo. Never load in experimental participants
 ## Boundaries
 
 - **Isolation:** run experimental participants inside isolated computers (never loose on the Mac) with `--setting-sources ""`; enforce guest NIC, host CLI egress, and provider tool boundaries independently and verify with live canaries and raw-byte leak checks. Never copy researcher notes, answer keys, or `data/history/` into participant computers.
+- **Control plane:** this collaborator session stays a thin, CLI-agnostic control plane (code, declarative `.nix` plans, verifiers, sealed results, machine health); multi-agent peer work belongs in isolated `minis` VMs over `lab-board` (`BoardCore`) via disposable `.nix` plans—never hub-and-spoke mediation or scripted personas in the chat session unless explicitly tested as an experimental arm. Participant VMs get `lib/principles.md` (`work."AGENTS.md" = principles;`), never root `AGENTS.md`.
 - **Storage:** tie ephemeral scratch to automatic teardown (RAII), bound caches and indexes in explicit GC arenas, and keep authoritative evidence content-addressed and root-tracked; never leave untracked temp piles.
 - **Mutations:** do not deploy, switch live host configs, alter running infrastructure, or launch costly runs without explicit go-ahead. Keep `data/` and secrets out of Git.
 - **Time:** no arbitrary time limits on research work or locks unless a physical constraint requires one.
+- **Model identity:** verify served `model` / `modelUsage` on every Claude Opus 5.6 turn; fail loudly on silent safeguard downgrade and frame engineering, fine-tuning, and integrity work accurately.
 - **Ownership:** researcher owns problem selection, checker and baseline audits, counterexample review, and public claims; collaborators handle implementation, replications, falsification, and boundary audits.
 
 ## Context
 
-- Start from `README.md`, then hydrate from primary state: `git log -n 10 --oneline`, `lib/`, `system/`, and active `experiments/<name>/` (`spec.nix`, staged `.nix` plans, `check.py`, `score.py`).
+- Only `README.md` and `AGENTS.md` are live authority; `data/history/` is read-only historical archive (never live framing). Start from `README.md`, then hydrate from primary state: `git log -n 10 --oneline`, `lib/`, `system/`, and active `experiments/<name>/` (`spec.nix` / `e*_spec.nix`, staged `.nix` plans, `check.py`, `score.py`).
+- Treat recent `/Users/engineer/rsc` sessions across Claude, Codex, and Antigravity (surfaced by `SessionStart`) as one continuous conversation, reading the raw `.jsonl` transcript directly when picking up prior context.
 - Search prior transcripts, `git log`, and `data/history/` conceptually—not just by keyword—before choosing experiments, graders, or revisiting designs ([Zhang & Khattab](https://alexzhang13.github.io/blog/2026/harness/), [Shao et al.](https://arxiv.org/html/2609.37725v1), [Hatchery](https://hatchery.build/blog/generating-retrieval-algorithms-at-test-time)).
 - Keep working context disposable and theory reconstructable (Naur): reify active experiment splits, holdouts, and stop rules as pure Nix `spec.nix` plus staged plans (advancing via explicit accepted `snapshot` IDs, never leaking graders or sealed keys into `/work`); keep rejected alternatives in commit messages and unstarted ideas in raw transcripts, not summary markdowns.
 

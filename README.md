@@ -23,7 +23,7 @@ in {
 }
 ```
 
-Peer collaboration runs over `rsc-board/1` (`lab-board`): an append-only, hash-chained WAL + CAS with private per-peer views and zero coordinator (`init`, `post`, `watch`, `read`, `get`, `close`, `verify`):
+CLI-agnostic peer swarms run in isolated `minis` VMs directly under `BoardCore` over `rsc-board/1` (`lab-board`): an append-only, hash-chained WAL + CAS with private per-peer views and zero coordinator (`init`, `post`, `watch`, `read`, `get`, `close`, `verify`):
 
 ```sh
 lab-board init "$B" neon opus astra
@@ -39,14 +39,14 @@ Two physical machines act as one system: a Linux KVM host (AMD x86_64, 24 thread
 
 Core stack: **Nix/NixOS**, **Cloud Hypervisor/KVM**, **Btrfs**, **Rust/Verus** (`lab-host`, `lab-guest`, `lab-collect`, `lab-board`), **CO-RE eBPF**, and **MLX/Python**.
 
-## Measured
+## Performance
 
-Reproducible via `system/hosts/mac/bench.py`:
+Reproducible via [system/hosts/mac/bench.py](system/hosts/mac/bench.py) (except the 16-VM fan-out row, measured on a 20-vCPU host VM at commit `f8bdc86` prior to `24403c9`):
 
 | Metric | Value |
 |---|---:|
-| VM boot to exec | `0.60 s` |
-| 16-VM fan-out to first ask | `8.6 s` |
+| VM boot to first exec (post-disk-build, shell VM) | `0.60 s` |
+| 16-VM fan-out to first ask (disk-build + boot + ask, `f8bdc86`) | `8.6 s` |
 | CoW checkpoint clone (`19.5 GB`) | `14.2 ms` |
 | Btrfs evidence seal (`1,638` runs) | `55 ms` |
 | eBPF drops (`260k` events / 10k-exec burst) | `0` |
@@ -57,16 +57,21 @@ Reproducible via `system/hosts/mac/bench.py`:
 | Board WAL verify (`34 MB`, warm) | `765 MB/s` |
 | Board CLI peak RSS (`34 MB` WAL) | `3.5 MB` |
 | Median VM / agent CLI RAM (`0` swap, `0` OOMs) | `701 / 55 MB` |
-| Verus proofs (`crates/rules`) | `184` |
-| Deterministic simulation seeds (`crates/engine`) | `10,000` |
-| Exhaustive board schedules (`crates/engine`) | `602` |
-| Killed mutants (`LAB_MUTANTS_VERUS=1`) | `150` |
-| Live isolation & eBPF canaries (`tests/`) | `19` |
+
+## Assurance
+
+| Check | Count | Claims supported | Scope & boundaries |
+|---|---:|---|---|
+| Verus proofs (`crates/rules`) | `184` | `RequestTable`, `PlanCore`, `BoardCore`, and `on::start` safety + two-run board noninterference (`0` escapes) | Pure sans-I/O state machines only; WAL fsync, `flock`, CAS hashes, Kahn DAG check, and kernel/VM isolation are outside Verus |
+| Deterministic simulation (`crates/engine`) | `10,000` board / `500` plan default | Torn-WAL recovery, replay equivalence, resource/budget conservation, and post-fault liveness | In-memory fault stores & simulated host (`LAB_SIM_SEEDS=10000` scales plan DST to 10k); no Btrfs, `flock`, or `systemd` |
+| Exhaustive board schedules (`crates/engine`) | `602` | Concrete lockstep equivalence between abstract model and `BoardCore` (`0` swallowed late posts) | Fixed 2-peer, `KvmLive`, 2-turn, no-fault instance only |
+| Killed mutants (`LAB_MUTANTS_VERUS=1`) | `150` | Hand-planted regressions fail for intended reasons (`29` Verus + `121` tests; `133` prod, `5` unused-by-host, `12` ref model; `51` macOS-only) | Curated regressions; `0` planted in `guest`, `agent.rs`, `lab_board.rs`, `trace.bpf.c`, or Python runners |
+| Live isolation & eBPF canaries (`tests/`) | `20` boundary + `5` plans + `8` equiv + `45` Seatbelt | Nested KVM/Btrfs/`nftables`/eBPF confinement, crash sealing, StrictFresh non-leak, and Mac sandbox | QEMU NixOS test VMs with `fake-claude.py` (real CLI confinement in opt-in `tests/clis.py`); enumerated vectors, not kernel/CH proofs |
 
 ## Layout
 
 - `experiments/` — Nix `spec.nix`, staged plans, prompts, sanitized results, self-tested `check.py` / `score.py`
-- `lib/` — `default.nix` experiment values and instrumented Inkling runners (`inkling/`)
+- `lib/` — `default.nix` experiment values, participant-safe `principles.md` (separate from collaborator instructions in `AGENTS.md`), and instrumented Inkling runners (`inkling/`)
 - `system/` — NixOS/Mac host configs, Rust/Verus workspace (`crates/`), adversarial tests (`tests/`)
 
 ## Checks
