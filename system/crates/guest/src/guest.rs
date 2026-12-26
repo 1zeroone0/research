@@ -1933,7 +1933,8 @@ mod tests {
         // Valid board_turn bounds: 1..=100.
         for valid_turn in [1u64, 2, 50, 100] {
             let bt_json = json!({"command": "board read", "name": "a-1", "board_turn": valid_turn});
-            assert_eq!(parse_command_request(&bt_json).unwrap().board_turn, Some(valid_turn));
+            assert_eq!(parse_command_request(&bt_json).unwrap().board_turn, Some(valid_turn),
+                "guest lost board turn");
         }
 
         // Invalid board_turn values are rejected before execution.

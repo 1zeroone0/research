@@ -31,6 +31,24 @@ fn child() {
             run.carry_out()?;
             Ok(format!("{} finished", run.count_finished().1))
         }
+        ["bind", plan] => {
+            let mut run = PlanRun::open(&format!("{LAB_STATE_ROOT}/plans/{plan}.json"))?;
+            run.engine.tick(unix_timestamp_ms())?;
+            while !run.engine.launching().is_empty() {
+                run.engine.host_mut().wait_for_launch(POLL);
+                run.engine.tick(unix_timestamp_ms())?;
+            }
+            assert_eq!(run.active_attempts().len(), 1);
+            Ok("bound".into()) // crash after BindRun, before Open
+        }
+        ["recover", plan] => {
+            let run = PlanRun::open(&format!("{LAB_STATE_ROOT}/plans/{plan}.json"))?;
+            Ok(format!("active={} retries={:?}", run.active_attempts().len(), run.engine.retry_counts()))
+        }
+        ["dispatch", run] => {
+            lab::launch_agent_request_indexed(run, "a", 1, Some(PLAN), None, Some(1))?;
+            Ok("sent".into())
+        }
         ["claim-on-a-full-disk", run, plan] => {
             // SAFETY: plain values. From here on this process can't add a byte to any file.
             unsafe {
@@ -504,11 +522,16 @@ fn write_two_member_board_plan(
     turns: usize,
     with_downstream_child: bool,
 ) -> (String, String, String, String) {
+    write_board_with_alice(m, plan_id, tag, turns, with_downstream_child, definition(1, turns))
+}
+
+fn write_board_with_alice(
+    m: &Machine, plan_id: &str, tag: &str, turns: usize, with_downstream_child: bool, mut alice: Value,
+) -> (String, String, String, String) {
     let group = sha256(format!("board-group-{tag}").as_bytes());
     let group_hex = encode_hex(&group);
     let group16 = group_hex[..16].to_owned();
 
-    let mut alice = definition(1, turns);
     alice["board"] = json!({"group": group_hex, "member": "alice", "mode": "live"});
     let mut bob = definition(2, turns);
     bob["board"] = json!({"group": group_hex, "member": "bob", "mode": "live"});
@@ -768,6 +791,12 @@ fn lab_discard_refuses_board_member_and_discard_board_discards_atomically() {
         m.path(&format!("srv/lab/boards/{}/board.wal", board_entries[0])).exists(),
         "board.wal must be preserved inside renamed .discarded dir"
     );
+    let name = &board_entries[0];
+    let root = verify_board_dir(&m.path(&format!("srv/lab/boards/{name}")), None).unwrap().root.unwrap();
+    let root = encode_hex(&root);
+    assert!(m.lab_host("lab board-changes").text.contains(&format!("{name} {root} off")));
+    does(&m, &format!("lab board-archive {name} --root {root}"));
+    assert!(!m.lab_host(&format!("lab board-archive {name} --root {}", "0".repeat(64))).ok);
 }
 
 #[test]
@@ -809,6 +838,194 @@ fn board_member_failure_drains_inflight_and_closes_failure_without_granting_more
     let wal_text = m.read(&format!("srv/lab/boards/{group16}/board.wal"));
     assert!(wal_text.contains("\"evidence\":\"a-1.exit:7\""), "{wal_text}");
     assert!(wal_text.contains("\"evidence\":\"a-1.exit:0\""), "{wal_text}");
+}
+
+#[test]
+fn board_recovery_requires_exact_owner_and_binding() {
+    let m = Machine::new(module_path!());
+    let (group, _, _, _) = write_two_member_board_plan(&m, PLAN, "foreign", 2, false);
+    m.write("rules", r#"after() { case "$line" in "systemd-run "*) die;; esac; }"#);
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    m.write("rules", "");
+    let wal = format!("srv/lab/boards/{group}/board.wal");
+    let before = m.read(&wal);
+    assert!(before.contains("\"op\":\"issue\""));
+    let plan_wal = format!("srv/lab/plans/{PLAN}.wal");
+    let bound = m.read(&plan_wal);
+    let owner = "srv/lab/runs/r0002/plan.owner";
+    let original = m.read(owner);
+    for foreign in [original.replace(PLAN, OTHER_PLAN), original.replace("\"node\":0", "\"node\":1"),
+                    original.replace("\"attempt\":1", "\"attempt\":2")] {
+        assert_ne!(foreign, original);
+        m.write(owner, &foreign);
+        m.write(&plan_wal, &bound);
+        let got = m.lab_host(&format!("recover {PLAN}"));
+        assert!(got.ok && got.text.contains("active=0"), "adopted foreign live board: {got:?}");
+        assert_eq!(m.read(&wal), before);
+    }
+    m.write(owner, &original);
+    // Remove only the last (BindRun) record. Even exact ownership is not a binding.
+    let (_, bind) = bound.trim_end().rsplit_once('\n').unwrap();
+    assert!(bind.contains(&group));
+    m.write(&plan_wal, &bound[..bound.len() - bind.len() - 1]);
+    let got = m.lab_host(&format!("recover {PLAN}"));
+    assert!(got.ok && got.text.contains("active=0"), "manufactured BindRun: {got:?}");
+}
+
+#[test]
+fn inspect_io_failure_can_retry_but_corruption_is_terminal() {
+    for corrupt in [false, true] {
+        let m = Machine::new(module_path!());
+        let (group, _, _, _) = write_two_member_board_plan(&m, PLAN, "inspect", 1, false);
+        m.write("rules", r#"after() { case "$line" in "systemd-run "*) die;; esac; }"#);
+        assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+        m.write("rules", "");
+        let root = m.path(&format!("srv/lab/boards/{group}"));
+        let plan = format!("srv/lab/plans/{PLAN}.wal");
+        let before = m.read(&plan);
+        if corrupt {
+            fs::write(root.join("board.wal"), b"not a WAL record\n").unwrap();
+            does(&m, &format!("recover {PLAN}"));
+            assert!(m.read(&plan).contains("board_corrupt"));
+        } else {
+            fs::rename(root.join("objects"), root.join("offline")).unwrap();
+            assert!(!m.lab_host(&format!("recover {PLAN}")).ok);
+            assert_eq!(m.read(&plan), before, "I/O failure changed the plan");
+            fs::rename(root.join("offline"), root.join("objects")).unwrap();
+            finishes_in_time(&m, PLAN, 1);
+        }
+        is_at_rest(&m);
+    }
+}
+
+#[test]
+fn recovered_opus_zero_exit_without_model_evidence_fails() {
+    let m = Machine::new(module_path!());
+    let mut alice = definition(1, 1);
+    alice["agents"]["a"] = json!({
+        "cli":"claude", "model":"claude-opus-5-6", "effort":"high", "requests":["go"],
+    });
+    let (group, _, _, _) = write_board_with_alice(&m, PLAN, "opus", 1, false, alice);
+    m.write("rules", r#"after() { case "$line" in "systemd-run "*) die;; esac; }"#);
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    assert_eq!(m.read("asked").lines().count(), 1);
+    m.write("rules", "");
+    finishes_in_time(&m, PLAN, 0);
+    let wal = m.read(&format!("srv/lab/boards/{group}/board.wal"));
+    assert!(wal.contains("claude_model_unverified") && wal.contains("\"reason\":\"failure\""), "{wal}");
+}
+
+#[test]
+fn idle_death_survives_final_finish_crash() {
+    let m = Machine::new(module_path!());
+    let (group, _, _, _) = write_two_member_board_plan(&m, PLAN, "idle", 2, false);
+    m.write("rules", r#"
+        after() { case "$line" in "systemd-run "*)
+            if [ "$(wc -l < asked)" -eq 2 ]; then
+                rm "srv/lab/runs/$run/trace/a/a-1.exit"
+                touch "on/agent-$request"
+            fi ;;
+        esac; }
+        before() { case "$line" in
+            "systemctl list-units"*)
+                if [ ! -f lost ] && grep -q '"op":"finish"' srv/lab/boards/*/board.wal 2>/dev/null; then
+                    touch lost
+                    first=$(head -1 asked | cut -d- -f1)
+                    second=$(tail -1 asked | cut -d- -f1)
+                    rm "on/computer@$first" "on/agent-$second-a-1"
+                    echo 0 > "srv/lab/runs/$second/trace/a/a-1.exit"
+                fi ;;
+            "systemctl stop computer@"*) die ;;
+        esac; }"#);
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    let dir = m.path(&format!("srv/lab/boards/{group}"));
+    let mid = verify_board_dir(&dir, None).unwrap();
+    assert!(!mid.had_failure && !mid.closed && m.path("lost").exists());
+    assert_eq!(m.read(&format!("srv/lab/boards/{group}/board.wal")).matches("\"op\":\"finish\"").count(), 2);
+    m.write("rules", "");
+    let got = m.lab_host(&format!("run {PLAN}"));
+    assert!(got.ok, "{got:?}");
+    assert_eq!(verify_board_dir(&dir, None).unwrap().close_reason, Some(CloseReason::Failure),
+        "idle death forgotten after final Finish");
+}
+
+#[test]
+fn bound_pre_open_loss_is_not_a_retry() {
+    let m = Machine::new(module_path!());
+    let (group, _, _, _) = write_two_member_board_plan(&m, PLAN, "w2b", 2, false);
+    for _ in 0..2 {
+        does(&m, &format!("bind {PLAN}"));
+        assert!(!m.path(&format!("srv/lab/boards/{group}/board.wal")).exists());
+        does(&m, "lab stop r0001");
+        let got = m.lab_host(&format!("recover {PLAN}"));
+        assert!(got.ok && got.text.contains("active=0 retries=[0]"), "W2b charged a retry: {got:?}");
+        is_at_rest(&m);
+    }
+    finishes_in_time(&m, PLAN, 1);
+}
+
+#[test]
+fn ambiguous_dispatch_is_not_reissued() {
+    let m = Machine::new(module_path!());
+    write_two_member_board_plan(&m, PLAN, "ambiguous", 1, false);
+    m.write("rules", r#"before() { case "$line" in "systemd-run "*)
+        for arg; do case "$arg" in --unit=agent-*) req="${arg#--unit=agent-}" ;; esac; done
+        run="${req%%-*}"
+        echo "$run" > pending
+        rm "srv/lab/runs/$run/conversations/a/1-prompt.txt" "srv/lab/runs/$run/conversations/a/1.jsonl"
+        die ;;
+    esac; }"#);
+    assert!(!m.lab_host(&format!("run {PLAN}")).ok);
+    let run = m.read("pending");
+    let run = run.trim();
+    // Recovered Issue. systemd accepted the unit but the response was lost.
+    m.write("rules", r#"after() { case "$line" in "systemd-run "*) exit 1;; esac; }"#);
+    assert!(!m.lab_host(&format!("dispatch {run}")).ok);
+    assert_eq!(m.read("asked").lines().count(), 1);
+    m.write("rules", "");
+    finishes_in_time(&m, PLAN, 1);
+    assert_eq!(m.read("asked").lines().filter(|s| s.starts_with(run)).count(), 1,
+        "ambiguous dispatch launched twice");
+}
+
+#[test]
+fn normal_close_requires_every_prompt_before_seal() {
+    let m = Machine::new(module_path!());
+    write_two_member_board_plan(&m, PLAN, "missing", 3, false);
+    m.write("rules", r#"after() { case "$line" in "systemctl stop computer@r0001")
+        rm srv/lab/runs/r0001/conversations/a/1-prompt.txt ;; esac; }"#);
+    let got = m.lab_host(&format!("run {PLAN}"));
+    assert!(got.ok && got.text.contains("0 finished"), "published incomplete member evidence: {got:?}");
+    assert!(!m.path(&format!("srv/lab/runs/r0001/{}", evidence::SEAL)).exists());
+    assert!(m.lab_host("status-json").text.contains("\"asked\":1"));
+}
+
+#[test]
+fn failed_dispatch_stops_same_member_issuance() {
+    let m = Machine::new(module_path!());
+    let mut alice = definition(1, 1);
+    alice["agents"]["b"] = alice["agents"]["a"].clone();
+    let (group, _, _, _) = write_board_with_alice(&m, PLAN, "drain", 1, false, alice);
+    m.write("rules", r#"before() { case "$line" in "systemd-run "*) exit 1;; esac; }"#);
+    finishes_in_time(&m, PLAN, 0);
+    let wal = m.read(&format!("srv/lab/boards/{group}/board.wal"));
+    assert_eq!(wal.matches("\"op\":\"issue\"").count(), 1, "issued another agent during drain");
+    assert!(wal.contains("\"agent\":\"b\",\"status\":\"not_issued\""), "{wal}");
+}
+
+#[test]
+fn lifecycle_lock_covers_stop_through_publish() {
+    let m = Machine::new(module_path!());
+    let (group, _, _, _) = write_two_member_board_plan(&m, PLAN, "lock", 1, false);
+    m.write("rules", &format!(r#"before() {{ case "$line" in "systemctl stop computer@"*)
+        perl -e 'use Fcntl ":flock"; open(F, "+<", "srv/lab/.board-{group}.lock") or die; exit(flock(F, LOCK_EX | LOCK_NB) ? 0 : 1)' &&
+            touch discard_won
+        touch checked ;;
+    esac; }}"#));
+    finishes_in_time(&m, PLAN, 1);
+    assert!(m.path("checked").exists());
+    assert!(!m.path("discard_won").exists(), "discard overlapped board finalization");
+    does(&m, &format!("lab discard-board {group}"));
 }
 
 #[test]

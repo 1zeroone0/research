@@ -49,7 +49,7 @@ use std::{
 /// Why an attempt was reaped although nothing went wrong with it: the host was full, or the
 /// coordinator ended while it was being launched. Neither uses up a retry.
 const NO_ROOM: &str = "no_room";
-const LAUNCH_CUT_OFF: &str = "launch_cut_off";
+pub const LAUNCH_CUT_OFF: &str = "launch_cut_off";
 /// Someone else has the computer on.
 pub const BUSY: &str = "busy";
 
@@ -457,14 +457,14 @@ impl PlanIndex {
                 let bo = board_val
                     .as_object()
                     .ok_or_else(|| io_error(format!("board '{group16}' must be a JSON object")))?;
-                if bo.len() != 4
+                if bo.len() != 4 + usize::from(bo.contains_key("sample"))
                     || !bo.contains_key("group")
                     || !bo.contains_key("members")
                     || !bo.contains_key("channels")
                     || !bo.contains_key("limits")
                 {
                     return Err(io_error(format!(
-                        "board '{group16}' must have exact fields group, members, channels, limits"
+                        "board '{group16}' must have fields group, members, channels, limits and optional sample"
                     )));
                 }
                 let group_hex = bo["group"]
@@ -539,6 +539,25 @@ impl PlanIndex {
                         name: m_name.to_owned(),
                         agents,
                     });
+                }
+
+                // New Nix plans retain the sample. Older plans lack it; for both formats
+                // the host also compares the complete recorded Open on every reuse.
+                if let Some(sample) = bo.get("sample") {
+                    if !sample.as_u64().is_some_and(|s| (1..=1000).contains(&s)) {
+                        return Err(io_error("invalid board sample"));
+                    }
+                    let mut unbound = member_definitions.clone();
+                    for def in unbound.values_mut() {
+                        def.as_object_mut().unwrap().remove("board");
+                    }
+                    let canonical = json!({
+                        "mode": "live", "members": unbound, "sample": sample,
+                        "channels": bo["channels"], "limits": bo["limits"],
+                    });
+                    if encode_hex(&Sha256::digest(canonical.to_string().as_bytes())) != group_hex {
+                        return Err(io_error(format!("board '{group16}' group digest mismatch")));
+                    }
                 }
 
                 let channels = parse_board_channels(&bo["channels"])?;
@@ -1829,6 +1848,9 @@ impl<S: WalStore> PlanWal<S> {
             Some(out) => {
                 if out.truncated_bytes > 0 {
                     store.truncate_and_sync(out.good_offset)?;
+                } else {
+                    // A complete BindRun may have reached the page cache but not disk.
+                    store.sync_only()?;
                 }
                 let poisoned = store.is_poisoned();
                 let wal = PlanWal {
@@ -2002,6 +2024,8 @@ pub struct HostSnapshot {
     pub completed_artifacts: BTreeMap<(usize, u64), ExitManifestDigest>,
     /// Attempts whose computer went off, and that someone else has turned on since.
     pub taken: BTreeSet<(usize, u64)>,
+    /// Verified interruption before the first board Open, possibly after BindRun.
+    pub pre_open: BTreeSet<(usize, u64)>,
 }
 
 /// One admitted attempt for the host to launch.
@@ -2392,6 +2416,11 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 .live_units
                 .iter()
                 .filter(|u| u.node == node && u.attempt == attempt)
+                .filter(|u| match &self.plan.node_kinds[node] {
+                    NodeKind::Computer => true,
+                    NodeKind::Board(b) => u.run_name == b.group16
+                        && self.active_meta.get(&node).and_then(|m| m.run_name.as_ref()) == Some(&b.group16),
+                })
                 .collect();
 
             let meta_epoch_ok = !self.plan.uses_mac_worker[node]
@@ -2443,7 +2472,9 @@ impl<S: WalStore, H: HostAdapter, M: MetricsSink> Engine<S, H, M> {
                 "reconcile_stale_epoch"
             } else if snap.taken.contains(&(node, attempt)) {
                 BUSY
-            } else if self.active_meta.get(&node).is_none_or(|m| m.run_name.is_none()) {
+            } else if snap.pre_open.contains(&(node, attempt))
+                || self.active_meta.get(&node).is_none_or(|m| m.run_name.is_none())
+            {
                 LAUNCH_CUT_OFF
             } else {
                 "reconcile_missing_unit"
@@ -3830,6 +3861,18 @@ mod tests {
           "names":{"after":{"synth":"28fa66e6d53c98c6"},"debate":{"neon":"4a9b7cf81f1c5028","opus":"d258bfde2e3ee4e2"},"setup":{"root":"b2f16465601b23ec"}}
         }"#).unwrap();
 
+        // Preserve old plans, and independently rederive the same group with sample retained.
+        let mut sampled = nix_plan_2.clone();
+        let key = "4f818437f4167946";
+        sampled["boards"][key]["sample"] = json!(1);
+        PlanIndex::from_plan_value(&sampled, &cost_model).unwrap();
+        for pointer in ["/sample", "/limits/max_body_bytes", "/channels/0/wake"] {
+            let mut changed = sampled.clone();
+            *changed["boards"][key].pointer_mut(pointer).unwrap() =
+                if pointer.ends_with("wake") { json!([]) } else { json!(2) };
+            let err = PlanIndex::from_plan_value(&changed, &cost_model).unwrap_err();
+            assert!(err.to_string().contains("group digest mismatch"), "{err}");
+        }
         let idx2 = PlanIndex::from_plan_value(&nix_plan_2, &cost_model).unwrap();
         assert_eq!(idx2.computer_ids.len(), 3);
         let root_i = idx2.id_to_node["b2f16465601b23ec"];

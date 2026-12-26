@@ -18,13 +18,14 @@ done <data/copied/.changes
 # Sealed boards (fails open if minis is still running pre-deploy lab without board-changes/board-archive).
 if lab board-changes >data/copied/.board-changes.part 2>/dev/null; then
   mv data/copied/.board-changes.part data/copied/.board-changes
-  while read -r board stamp on; do
-    case "$board" in ""|*/*|.|..) continue ;; esac
-    to=data/boards/$board.tar.zst; mark=data/copied/board-$board
-    [ "$(cat "$mark" 2>/dev/null)" != "$stamp $on" ] || continue
-    if [ "$on" = on ] && [ "$(age "$to")" -lt 3600 ]; then continue; fi
-    lab board-archive "$board" >"$to.part" && [ -s "$to.part" ] || { echo "board $board was not copied" >&2; rm -f "$to.part"; continue; }
-    mv "$to.part" "$to"; echo "$stamp $on" >"$mark"; echo "$(date '+%F %T') copied board $board"
+  while read -r board root state; do
+    [ "$state" = off ] && [ "${#root}" = 64 ] || continue
+    case "$root" in *[!0-9a-f]*) continue ;; esac
+    case "$board" in ""|*[!0-9a-z.-]*) continue ;; esac
+    to=data/boards/$root.tar.zst
+    [ ! -s "$to" ] || continue
+    lab board-archive "$board" --root "$root" >"$to.part" && [ -s "$to.part" ] || { echo "board $board was not copied" >&2; rm -f "$to.part"; continue; }
+    mv "$to.part" "$to"; echo "$(date '+%F %T') copied board $board at $root"
   done <data/copied/.board-changes
 else
   rm -f data/copied/.board-changes.part

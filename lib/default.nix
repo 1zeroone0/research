@@ -203,7 +203,7 @@ in rec {
         else acc // { ${g16} = b; }
       ) { } allBoardValues;
       boardsMap = mapAttrs (_: b: {
-        inherit (b) group channels limits;
+        inherit (b) group sample channels limits;
         members = mapAttrs (_: id) b.members;
       }) uniqueBoardsMap;
       baseGroups = mapAttrs (_: v: if isBoard v then v.members else v) rawComputers;

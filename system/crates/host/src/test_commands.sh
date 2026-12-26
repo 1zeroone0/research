@@ -5,6 +5,8 @@
 # with its arguments.
 me="${0##*/}"
 line="$me $*"
+# board-archive runs tar inside the pinned board, not at the machine root.
+if [ "$line" = "tar --zstd -cf - ." ]; then [ -f board.wal ] && echo ARCHIVE_OK; exit $?; fi
 echo "$line" >> log
 nth=0; while read -r _; do nth=$((nth + 1)); done < log # which command this is
 

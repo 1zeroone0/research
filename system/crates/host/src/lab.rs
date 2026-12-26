@@ -54,7 +54,7 @@ const JOB_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const USAGE: &str = "usage: lab run | resume | cancel PLAN | status | plans | machine | stop RUN | record-used RUN | discard RUN | snapshot RUN | changes | archive RUN | board-verify GROUP [--root HASH] | board-changes | board-archive GROUP | discard-board GROUP | login CLI | create | start RUN | ask RUN AGENT N | job-list [wait] | job-get RUN JOB | job-put RUN JOB | job-fence WORKER_ID | id | net up|down RUN";
+const USAGE: &str = "usage: lab run | resume | cancel PLAN | status | plans | machine | stop RUN | record-used RUN | discard RUN | snapshot RUN | changes | archive RUN | board-verify GROUP [--root HASH] | board-changes | board-archive NAME [--root HASH] | discard-board GROUP | login CLI | create | start RUN | ask RUN AGENT N | job-list [wait] | job-get RUN JOB | job-put RUN JOB | job-fence WORKER_ID | id | net up|down RUN";
 
 /// Per-provider Linux user and home directory for agent isolation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -915,6 +915,12 @@ pub fn stop_run(run: &str, only_for: Option<&str>) -> io::Result<()> {
             return Ok(());
         }
     }
+    stop_locked(run)
+}
+
+/// Also used by start rollback, which already holds the run lock. The runtime
+/// marker is the retry handle: never remove it on a failed stop.
+pub(crate) fn stop_locked(run: &str) -> io::Result<()> {
     let _ = record_cgroup_usage(run);
     exec_checked("systemctl", ["stop", &format!("computer@{run}")])?;
     let _ = record_cgroup_usage(run);
@@ -1288,7 +1294,19 @@ pub fn cmd_board_verify(group16: &str, root_opt: Option<&str>) -> io::Result<()>
     Ok(())
 }
 
-/// Prints `<group16> <stamp> <on|off>` for every non-discarded board under `/srv/lab/boards/`.
+/// Accept only names created by the board driver and discard-board.
+fn archive_group(name: &str) -> Option<&str> {
+    if is_valid_hex16(name) {
+        return Some(name);
+    }
+    let (group, suffix) = name.strip_prefix(".discarded-")?.split_once('-')?;
+    let mut parts = suffix.split('-');
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (is_valid_hex16(group) && number(parts.next()?) && parts.next().is_none_or(number)
+        && parts.next().is_none()).then_some(group)
+}
+
+/// Prints `<directory> <root|-> <off|on>`, including discarded closed histories.
 pub fn cmd_board_changes() -> io::Result<()> {
     let boards_dir = Path::new(LAB_STATE_ROOT).join("boards");
     let entries = match fs::read_dir(&boards_dir) {
@@ -1305,7 +1323,7 @@ pub fn cmd_board_changes() -> io::Result<()> {
         };
         let fname = entry.file_name();
         let Some(name) = fname.to_str() else { continue };
-        if !is_valid_hex16(name) {
+        if archive_group(name).is_none() {
             continue;
         }
         let is_dir = match entry.file_type() {
@@ -1319,58 +1337,54 @@ pub fn cmd_board_changes() -> io::Result<()> {
     }
     boards.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (group16, board_dir) in boards {
-        let stamp = newest_mtime_secs(&board_dir)?;
-        let is_closed_and_idle = if board_dir.join("board.wal").exists() {
-            let dir_str = path_to_str(&board_dir)?;
-            match exec_board_op(&["verify", dir_str], None) {
-                Ok(v)
-                    if v["ok"] == Value::Bool(true)
-                        && v["status"].as_str() == Some("closed") =>
-                {
-                    match exec_board_op(&["inspect", dir_str], None) {
-                        Ok(insp) => !insp["members"]
-                            .as_object()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|(_, mv)| mv["run"].as_str())
-                            .any(has_runtime_dir),
-                        Err(_) => false,
-                    }
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
-        let state = if is_closed_and_idle { "off" } else { "on" };
-        println!("{group16} {stamp} {state}");
+    for (name, board_dir) in boards {
+        let dir = path_to_str(&board_dir)?;
+        let snapshot = exec_board_op(&["inspect", dir], None).ok();
+        let root = snapshot.as_ref().filter(|v| {
+            v["status"] == "closed" && v["members"].as_object().is_some_and(|members| {
+                members.values().all(|mv| mv["run"].as_str().is_some_and(|r| !has_runtime_dir(r)))
+            })
+        }).and_then(|v| v["root"].as_str());
+        match root {
+            Some(hash) => println!("{name} {hash} off"),
+            None => println!("{name} - on"),
+        }
     }
     Ok(())
 }
 
-/// Verifies a cleanly closed board before streaming its `.tar.zst` archive to stdout.
-pub fn cmd_board_archive(group16: &str) -> io::Result<()> {
-    if !is_valid_hex16(group16) {
-        return Err(io_error(format!("not a board: {group16}")));
-    }
-    let board_dir = Path::new(LAB_STATE_ROOT).join("boards").join(group16);
-    require_real_dir(&board_dir)?;
-    let dir_str = path_to_str(&board_dir)?;
+/// Pin the directory through tar, and check the caller's enumerated root under the
+/// same lock. Recreating a group cannot substitute a different board for that root.
+fn cmd_board_archive(name: &str, root: Option<&str>) -> io::Result<()> {
+    let group = archive_group(name).ok_or_else(|| io_error("invalid board archive name"))?;
+    let _group = computer::board_lifecycle_lock(group)?;
+    let board_dir = Path::new(LAB_STATE_ROOT).join("boards").join(name);
+    let dir = OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&board_dir)?;
+    let path = path_to_str(&board_dir)?;
+    let insp = exec_board_op(&["inspect", path], None)?;
+    if insp["status"] != "closed" || insp["root"].as_str().is_none()
+        || root.is_some_and(|r| insp["root"] != r)
     {
-        let _lock = computer::acquire_lab_lock()?;
-        let verified = exec_board_op(&["verify", dir_str], None)?;
-        if verified["ok"] != Value::Bool(true)
-            || verified["status"].as_str() != Some("closed")
-            || verified["root"].as_str().is_none()
-        {
-            return Err(io_error(format!("board {group16} is not cleanly closed")));
-        }
+        return Err(io_error(format!("board {name} is not cleanly closed at the requested root")));
     }
-    let status = Command::new("tar")
-        .args(["-C", dir_str, "--zstd", "-cf", "-", "."])
-        .stdout(Stdio::inherit())
-        .status()?;
+    crate::board_host::sync_board(path, &insp)?;
+    let expected = insp["root"].as_str().unwrap();
+    let verified = exec_board_op(&["verify", path, "--root", expected], None)?;
+    if verified["ok"] != true || verified["root"] != expected {
+        return Err(io_error("board archive verification failed"));
+    }
+    let mut tar = Command::new("tar");
+    // SAFETY: fchdir is async-signal-safe. The captured descriptor is live until exec.
+    unsafe {
+        tar.pre_exec(move || {
+            if libc::fchdir(dir.as_raw_fd()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let status = tar.args(["--zstd", "-cf", "-", "."]).stdout(Stdio::inherit()).status()?;
     if !status.success() {
         return Err(io_error("tar board archive failed"));
     }
@@ -1385,6 +1399,7 @@ pub fn cmd_discard_board(group16: &str) -> io::Result<()> {
     if !is_valid_hex16(group16) {
         return Err(io_error(format!("not a board: {group16}")));
     }
+    let _group = computer::board_lifecycle_lock(group16)?;
     let _lock = computer::acquire_lab_lock()?;
     let boards_dir = Path::new(LAB_STATE_ROOT).join("boards");
     let board_dir = boards_dir.join(group16);
@@ -1463,6 +1478,7 @@ pub fn cmd_discard_board(group16: &str) -> io::Result<()> {
 
     // Refuse with ResourceBusy BEFORE mutating anything if any member is active for a plan
     // or currently locked by stop/seal.
+    let mut guards = Vec::new();
     for run in &member_runs {
         let r_dir = runs_dir.join(run);
         if has_runtime_dir(run) {
@@ -1476,16 +1492,16 @@ pub fn cmd_discard_board(group16: &str) -> io::Result<()> {
                 ));
             }
         }
-        if computer::try_acquire_run_lock(run)?.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::ResourceBusy,
-                format!("board {group16} ({run}) is being stopped or sealed"),
-            ));
-        }
+        guards.push(computer::try_acquire_run_lock(run)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::ResourceBusy,
+                format!("board {group16} ({run}) is being stopped or sealed"))
+        })?);
     }
 
     for run in &member_runs {
-        stop_run(run, None)?;
+        if has_runtime_dir(run) {
+            stop_locked(run)?;
+        }
         let r_dir = runs_dir.join(run);
         let marker = r_dir.join("discarded");
         let f = OpenOptions::new()
@@ -2241,7 +2257,8 @@ pub fn dispatch_lab_cli(args: &[String]) -> io::Result<()> {
         ["board-verify", group16] => cmd_board_verify(group16, None),
         ["board-verify", group16, "--root", root] => cmd_board_verify(group16, Some(root)),
         ["board-changes"] => cmd_board_changes(),
-        ["board-archive", group16] => cmd_board_archive(group16),
+        ["board-archive", name] => cmd_board_archive(name, None),
+        ["board-archive", name, "--root", root] => cmd_board_archive(name, Some(root)),
         ["discard-board", group16] => cmd_discard_board(group16),
         ["login", cli] => cmd_login(cli),
         ["job-list"] => cmd_job_list(false),

@@ -144,9 +144,9 @@ pub struct BoardFold {
     next_seq: u64,
     last_hash: [u8; 32],
     good_offset: u64,
-    /// The exact bytes of the last record folded. It holds the hash of the chain up to here, so no
-    /// other history can have these bytes at this place. (Damage to older bytes since they were
-    /// folded is not looked for: the next process to open the board, or `verify`, finds it.)
+    /// Pin both the authority-bearing Open and the chain tip. Interior records and
+    /// verified CAS objects are assumed immutable; a cold verify checks those again.
+    open_line: Vec<u8>,
     last_line: Vec<u8>,
     /// Objects already checked against their digest and size: each is read once per fold.
     verified_objects: BTreeSet<([u8; 32], u64)>,
@@ -437,6 +437,7 @@ impl Default for BoardFold {
             next_seq: 0,
             last_hash: BOARD_GENESIS_PREV_HASH,
             good_offset: 0,
+            open_line: Vec::new(),
             last_line: Vec::new(),
             verified_objects: BTreeSet::new(),
             raw_hash: None,
@@ -485,6 +486,9 @@ impl BoardFold {
             let mut last = 0..0;
             while let Some(len) = line_len(&buf[used..held]) {
                 last = used..used + len;
+                if self.next_seq == 0 {
+                    self.open_line.extend_from_slice(&buf[last.clone()]);
+                }
                 self.fold_line(&buf[last.clone()], objects)?;
                 used = last.end;
             }
@@ -531,7 +535,11 @@ impl BoardFold {
         &self,
         read_at: impl Fn(u64, &mut [u8]) -> io::Result<usize>,
     ) -> io::Result<bool> {
-        let mut there = vec![0u8; self.last_line.len()];
+        let mut there = vec![0u8; self.open_line.len()];
+        if read_at(0, &mut there)? != there.len() || there != self.open_line {
+            return Ok(false);
+        }
+        there.resize(self.last_line.len(), 0);
         let start = self.good_offset - self.last_line.len() as u64;
         let got = read_at(start, &mut there)?;
         Ok(got == there.len() && there == self.last_line)
@@ -562,6 +570,9 @@ impl BoardFold {
                 continue;
             }
             objects.verify(&blob.sha256, blob.bytes).map_err(|e| {
+                if !matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound) {
+                    return e; // transient filesystem error, not proof of corrupt evidence
+                }
                 invalid_data_error(format!(
                     "unrooted_evidence: missing or corrupt CAS object {} at seq {seq}: {e}",
                     encode_hex(&blob.sha256)
@@ -1093,6 +1104,9 @@ fn prelock_head_start<O: ObjectStore>(
                 && fold
                     .is_prefix_of_at(|off, buf| wal.read_at(off, buf))
                     .unwrap_or(false);
+            if !fold_ok {
+                *fold = BoardFold::default();
+            }
             fold_ok
                 || peek_open_header_at(|off, buf| wal.read_at(off, buf))
                     .ok()
@@ -1120,6 +1134,7 @@ pub struct BoardWal<S: WalStore, O: ObjectStore> {
     wal_len: u64,
     next_seq: u64,
     last_hash: [u8; 32],
+    open_line: Vec<u8>,
     last_line: Vec<u8>,
     verified_objects: BTreeSet<([u8; 32], u64)>,
     close_reason: Option<CloseReason>,
@@ -1307,6 +1322,9 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
         let mut verified_objects = BTreeSet::new();
         for blob in open_ev.referenced_blobs() {
             objects.verify(&blob.sha256, blob.bytes).map_err(|e| {
+                if !matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound) {
+                    return e; // transient filesystem error, not proof of corrupt evidence
+                }
                 invalid_data_error(format!(
                     "unrooted_evidence: missing replay CAS object {}: {e}",
                     encode_hex(&blob.sha256)
@@ -1360,6 +1378,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             wal_len,
             next_seq: 1,
             last_hash: hash,
+            open_line: last_line.clone(),
             last_line,
             verified_objects,
             close_reason: None,
@@ -1424,6 +1443,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             wal_len: fold.good_offset,
             next_seq: fold.next_seq,
             last_hash: fold.last_hash,
+            open_line: fold.open_line,
             last_line: fold.last_line,
             verified_objects: fold.verified_objects,
             close_reason: out.close_reason,
@@ -1454,6 +1474,7 @@ impl<S: WalStore, O: ObjectStore> BoardWal<S, O> {
             next_seq: self.next_seq,
             last_hash: self.last_hash,
             good_offset: self.wal_len,
+            open_line: self.open_line,
             last_line: self.last_line,
             verified_objects: self.verified_objects,
             raw_hash: None,
@@ -2521,6 +2542,7 @@ mod tests {
         bytes: Vec<u8>,
         synced: Vec<u8>,
         fail_next_append: Option<io::ErrorKind>,
+        fail_sync: bool,
         poisoned: bool,
     }
 
@@ -2529,6 +2551,9 @@ mod tests {
             Ok(self.bytes.clone())
         }
         fn sync_only(&mut self) -> io::Result<()> {
+            if self.fail_sync {
+                return Err(io::Error::other("injected sync failure"));
+            }
             self.synced = self.bytes.clone();
             Ok(())
         }
@@ -2607,6 +2632,18 @@ mod tests {
         }
     }
 
+    fn check_recovery_sync(wal: &BoardWal<MemWalStore, MemObjectStore>) {
+        let mut store = wal.store().clone();
+        store.synced.clear(); // complete bytes in cache only
+        store.fail_sync = true;
+        let result = BoardWal::open_with_stores(store.clone(), wal.objects().clone(), None);
+        assert!(matches!(result, Err(e) if e.to_string() == "injected sync failure"),
+            "recovered Issue or Close escaped failed sync");
+        store.fail_sync = false;
+        let recovered = BoardWal::open_with_stores(store, wal.objects().clone(), None).unwrap();
+        assert_eq!(recovered.store().synced, wal.store().bytes);
+    }
+
     #[test]
     fn board_wal_commit_replay_and_wal_before_core_enforced() {
         let mut wal = BoardWal::create_with_stores(
@@ -2626,6 +2663,7 @@ mod tests {
         wal.issue("a", 1, "main").unwrap();
         wal.issue("b", 1, "main").unwrap();
 
+        check_recovery_sync(&wal);
         // Inject StorageFull on post -> live core MUST NOT mutate (WAL-before-Core)!
         let post_hdr = BoardWireRequest::Post {
             channel: "a".into(),
@@ -2713,6 +2751,7 @@ mod tests {
         .unwrap();
         let (close_seq, root, already) = wal.close(CloseReason::Normal).unwrap();
         assert!(!already);
+        check_recovery_sync(&wal);
         // Idempotent close returns exact same seq + root without appending!
         let (close_seq2, root2, already2) = wal.close(CloseReason::Normal).unwrap();
         assert!(already2);
@@ -3529,13 +3568,19 @@ mod tests {
                 .unwrap_or_else(|e| panic!("stale_prefix: {what}: {e}"));
             assert_fold_matches(&fold, &now, &format!("stale_prefix: {what}"));
         }
+        // An unchanged tip cannot vouch for a replaced Open.
+        let mut replaced = now.store.clone();
+        replaced.bytes[0] ^= 1;
+        let mut old = fold_of(&now, now.store.bytes.len());
+        assert!(old.catch_up(&replaced, &now.objects).is_err());
+        assert!(old.board.is_none());
         // A true prefix is kept.
         let mut fold = fold_of(&now, now.store.bytes.len());
-        assert_reads_only_the_last_record(&mut fold, &now);
+        assert_reads_only_open_and_tip(&mut fold, &now);
     }
 
-    /// `catch_up` on a WAL it has seen reads the last record and nothing before it.
-    fn assert_reads_only_the_last_record(fold: &mut BoardFold, wal: &BoardWal<MemWalStore, MemObjectStore>) {
+    /// `catch_up` on a WAL it has seen reads only Open and the last record.
+    fn assert_reads_only_open_and_tip(fold: &mut BoardFold, wal: &BoardWal<MemWalStore, MemObjectStore>) {
         struct Watched<'a>(&'a [u8], std::cell::Cell<u64>);
         impl WalStore for Watched<'_> {
             fn read_all(&self) -> io::Result<Vec<u8>> {
@@ -3545,7 +3590,7 @@ mod tests {
                 Ok(self.0.len() as u64)
             }
             fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
-                self.1.set(self.1.get().min(offset));
+                if offset != 0 { self.1.set(self.1.get().min(offset)); }
                 read_slice_at(self.0, offset, buf)
             }
             fn truncate_and_sync(&mut self, _: u64) -> io::Result<()> {

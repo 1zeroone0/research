@@ -22,7 +22,7 @@
 //! counts the plan's launches, so several attempts at a node can have one `run_name`.
 
 use crate::{
-    board_host::exec_board_op,
+    board_host::{exec_board_op, sync_board, wal_stamp},
     computer::{self, BoardPortSpec, ComputerRun, RunIndex, Started},
     evidence, lab,
     owner::PlanOwner,
@@ -31,12 +31,12 @@ use crate::{
 use lab_engine::engine::{
     BoardPlanSpec, CostModel, Engine, EngineConfig, ExitManifestDigest, FileMetricsSink,
     FileWalStore, HostAdapter, HostSnapshot, Launch, Launched, LiveUnit, MetricsSink, NodeKind,
-    PlanIndex, PlanWal, TerminalFailure, BUSY,
+    PlanIndex, PlanWal, TerminalFailure, BUSY, LAUNCH_CUT_OFF,
 };
 use lab_primitives::{
     board::{AgentExitObs, AgentExitStatus, AgentSlotConfig, BoardBindings, BoardWalEvent, TrustDomain},
     hash::{encode_hex, sha256_length_prefixed},
-    io::{exec_checked, fsync_dir, io_error, open_regular_nofollow, path_to_str, unix_timestamp_ms},
+    io::{exec_checked, fsync_dir, invalid_data_error, io_error, open_regular_nofollow, path_to_str, unix_timestamp_ms},
     schema::{agent_cli_memory_budget_mb, vm_memory_budget_mb, RequestState},
     validate::is_valid_run_name,
 };
@@ -47,7 +47,7 @@ use std::{
     ffi::CString,
     fs::{self, File},
     io::{self, Cursor, Read},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::DirBuilderExt,
     panic::{self, AssertUnwindSafe},
     path::Path,
     sync::{mpsc, Arc, Mutex, PoisonError},
@@ -207,36 +207,50 @@ pub struct ClaudeModelMismatch {
 pub fn detect_claude_model_mismatches(
     state_root: &Path,
     run_name: &str,
-    c: &ComputerRun,
+    definition: &Value,
+    agents: &BTreeMap<String, Vec<RequestState>>,
 ) -> Vec<ClaudeModelMismatch> {
     let mut mismatches = Vec::new();
     let run_dir = state_root.join("runs").join(run_name);
     let trace_dir = run_dir.join("trace");
-    for (agent, reqs) in &c.agents {
-        if c.definition["agents"][agent]["cli"].as_str() != Some("claude") {
+    for (agent, reqs) in agents {
+        if definition["agents"][agent]["cli"].as_str() != Some("claude") {
             continue;
         }
-        let default_req = c.definition["agents"][agent]["model"]
+        let default_req = definition["agents"][agent]["model"]
             .as_str()
             .unwrap_or("")
             .to_owned();
+        let strict = crate::agent::requires_model_verification(&default_req);
         let own = trace_dir.join(agent);
         let agent_dir = if own.is_dir() { own } else { trace_dir.clone() };
-        for n in 1..=reqs.len() {
+        for (i, state) in reqs.iter().enumerate() {
+            if *state == RequestState::Running {
+                continue; // no final modelUsage yet
+            }
+            let n = i + 1;
             let exit_path = agent_dir.join(format!("{agent}-{n}.exit.json"));
             let mut parsed_exit = None;
             if let Ok(mut f) = open_regular_nofollow(&exit_path) {
                 let mut bytes = Vec::new();
                 if f.read_to_end(&mut bytes).is_ok() {
                     if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                        if v.get("model_downgraded").and_then(Value::as_bool).is_some() {
+                        if v.get("model_downgraded").and_then(Value::as_bool).is_some()
+                            && (!strict || v["model_downgraded"] == true || v["model_verified"].is_boolean())
+                        {
                             parsed_exit = Some(v);
                         }
                     }
                 }
             }
             if let Some(v) = parsed_exit {
-                if v["model_downgraded"] != Value::Bool(true) {
+                if v["model_downgraded"] != true && (!strict || (
+                    v["model_verified"] == true && v["requested_model"] == default_req
+                    && v["mismatched_models"].as_array().is_some_and(Vec::is_empty)
+                    && v["served_models"].as_array().is_some_and(|models| !models.is_empty()
+                        && models.iter().all(|m| m.as_str().is_some_and(|id|
+                            crate::agent::claude_model_matches_requested(&default_req, id))))
+                )) {
                     continue;
                 }
                 let str_vec = |key: &str| -> Vec<String> {
@@ -250,10 +264,7 @@ pub fn detect_claude_model_mismatches(
                         })
                         .unwrap_or_default()
                 };
-                let requested_model = v["requested_model"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| default_req.clone());
+                let requested_model = default_req.clone();
                 mismatches.push(ClaudeModelMismatch {
                     agent: agent.clone(),
                     request_index: n,
@@ -266,16 +277,12 @@ pub fn detect_claude_model_mismatches(
                     .join("conversations")
                     .join(agent)
                     .join(format!("{n}.jsonl"));
-                let Ok(mut f) = open_regular_nofollow(&conv_path) else {
-                    continue;
-                };
-                let mut bytes = Vec::new();
-                if f.read_to_end(&mut bytes).is_err() {
-                    continue;
+                let mut text = String::new();
+                if open_regular_nofollow(&conv_path).and_then(|mut f| f.read_to_string(&mut text)).is_err() {
+                    text.clear();
                 }
-                let text = String::from_utf8_lossy(&bytes);
                 let report = crate::agent::check_claude_served_models(&default_req, &text);
-                if report.downgraded {
+                if report.downgraded || (strict && !report.verified) {
                     mismatches.push(ClaudeModelMismatch {
                         agent: agent.clone(),
                         request_index: n,
@@ -485,56 +492,59 @@ fn try_inspect_board_if_opened(board_dir: &Path) -> io::Result<Option<Value>> {
     let dir_str = path_to_str(board_dir)?;
     match exec_board_op(&["inspect", dir_str], None) {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.to_string().contains("no complete records") => Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("no complete records (missing Open)") => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-fn wal_file_stat(wal_path: &Path) -> io::Result<(u64, i64, i64)> {
-    let meta = fs::symlink_metadata(wal_path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(io_error(format!(
-            "board WAL path is not a regular file: {}",
-            wal_path.display()
-        )));
-    }
-    Ok((meta.len(), meta.mtime(), meta.mtime_nsec()))
-}
-
+/// Caller holds the stable group lock. Repair only the empty pre-Open case:
+/// never chown an existing WAL, object tree, or symlink.
 fn create_board_dir(board_dir: &Path) -> io::Result<()> {
-    let parent = board_dir
-        .parent()
-        .ok_or_else(|| io_error("board dir missing parent"))?;
+    let parent = board_dir.parent().ok_or_else(|| io_error("board dir missing parent"))?;
     fs::create_dir_all(parent)?;
-    match fs::symlink_metadata(board_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(io_error(format!(
-                    "board path is not a directory: {}",
-                    board_dir.display()
-                )));
+    match fs::DirBuilder::new().mode(0o700).create(board_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if !board_dir.symlink_metadata()?.is_dir() {
+                return Err(invalid_data_error("board path is not a real directory"));
             }
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(board_dir)?;
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::fs::{chown, PermissionsExt};
-                // SAFETY: geteuid is always safe.
-                if unsafe { libc::geteuid() } == 0 {
-                    chown(
-                        board_dir,
-                        Some(lab::lookup_uid("boards")?),
-                        Some(lab::lookup_gid("boards")?),
-                    )?;
-                    fs::set_permissions(board_dir, fs::Permissions::from_mode(0o700))?;
-                }
+            if fs::read_dir(board_dir)?.next().transpose()?.is_some() {
+                return Ok(());
             }
-            fsync_dir(parent)
         }
-        Err(e) => Err(e),
+        Err(e) => return Err(e),
     }
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(board_dir, fs::Permissions::from_mode(0o700))?;
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::geteuid() } == 0 {
+        std::os::unix::fs::chown(board_dir, Some(lab::lookup_uid("boards")?), Some(lab::lookup_gid("boards")?))?;
+    }
+    fsync_dir(board_dir)?;
+    fsync_dir(parent)
+}
+
+fn owned_member_runs(
+    runs_dir: &Path,
+    runs: &BTreeMap<String, String>,
+    expected: &PlanOwner,
+) -> io::Result<bool> {
+    for run in runs.values() {
+        if PlanOwner::read(&runs_dir.join(run))?.as_ref() != Some(expected) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Attempts are plan-local. Neither an equal group nor an equal attempt confers authority.
+fn owns_live_board(
+    bound: Option<&str>, spec: &BoardPlanSpec, insp: &Value,
+    runs: &BTreeMap<String, String>, owner: &PlanOwner,
+) -> io::Result<bool> {
+    Ok(bound == Some(&spec.group16)
+        && insp["attempt"].as_u64() == Some(owner.attempt)
+        && owned_member_runs(&Path::new(LAB_STATE_ROOT).join("runs"), runs, owner)?)
 }
 
 fn exits_to_json(exits: &[AgentExitObs]) -> String {
@@ -560,6 +570,7 @@ fn build_member_turn_exits(
     run: Option<&ComputerRun>,
 ) -> Vec<AgentExitObs> {
     let mut exits = Vec::new();
+    let mismatches = run.map(ComputerRun::model_mismatches).unwrap_or_default();
     let req_idx = (turn as usize).saturating_sub(1);
     for (a_idx, a_cfg) in agents.iter().enumerate() {
         if a_cfg.max_requests < turn {
@@ -578,6 +589,14 @@ fn build_member_turn_exits(
             .and_then(|r| r.agents.get(&a_cfg.name))
             .and_then(|reqs| reqs.get(req_idx));
         match state {
+            Some(RequestState::Finished) if mismatches.iter().any(|mm| {
+                mm.agent == a_cfg.name && mm.request_index == req_idx + 1
+                    && crate::agent::requires_model_verification(&mm.requested_model)
+            }) => exits.push(AgentExitObs {
+                agent: a_cfg.name.clone(),
+                status: AgentExitStatus::Failed,
+                evidence: Some("claude_model_unverified".into()),
+            }),
             Some(RequestState::Finished) => exits.push(AgentExitObs {
                 agent: a_cfg.name.clone(),
                 status: AgentExitStatus::Ok,
@@ -600,13 +619,24 @@ fn build_member_turn_exits(
     exits
 }
 
-fn extract_bound_member_runs(
+pub(crate) fn extract_bound_member_runs(
     insp: &Value,
     board_spec: &BoardPlanSpec,
 ) -> io::Result<BTreeMap<String, String>> {
     let members = insp["members"]
         .as_object()
         .ok_or_else(|| io_error("board inspect missing members map"))?;
+    let expected = BoardWalEvent::Open {
+        trust: TrustDomain::KvmComputer,
+        attempt: 1, // only comparing the config
+        config: board_spec.open_config.clone(),
+        bindings: BoardBindings::default(),
+    }.to_value();
+    if insp["group"] != encode_hex(&board_spec.group)
+        || insp["config"] != expected["config"] || members.len() != board_spec.members.len()
+    {
+        return Err(invalid_data_error("board Open does not match plan"));
+    }
     let mut out = BTreeMap::new();
     for m_name in board_spec.members.keys() {
         let run = members
@@ -615,6 +645,9 @@ fn extract_bound_member_runs(
             .filter(|r| is_valid_run_name(r))
             .ok_or_else(|| io_error(format!("board inspect missing run binding for '{m_name}'")))?;
         out.insert(m_name.clone(), run.to_owned());
+    }
+    if out.values().collect::<BTreeSet<_>>().len() != out.len() {
+        return Err(invalid_data_error("duplicate member run"));
     }
     Ok(out)
 }
@@ -691,7 +724,6 @@ pub(crate) fn cancel_active_plan_boards(plan_id: &str) -> io::Result<()> {
     let Some(existing) = PlanWal::inspect_existing_locked(&store, &plan)? else {
         return Ok(());
     };
-    let runs_dir = state_root.join("runs");
     let boards_dir = state_root.join("boards");
     for (node, meta) in existing.active_meta {
         let NodeKind::Board(board_spec) = &plan.node_kinds[node] else {
@@ -700,6 +732,7 @@ pub(crate) fn cancel_active_plan_boards(plan_id: &str) -> io::Result<()> {
         if meta.run_name.as_deref() != Some(board_spec.group16.as_str()) {
             continue;
         }
+        let _group = computer::board_lifecycle_lock(&board_spec.group16)?;
         let board_dir = boards_dir.join(&board_spec.group16);
         let Some(insp) = try_inspect_board_if_opened(&board_dir)? else {
             continue;
@@ -715,20 +748,11 @@ pub(crate) fn cancel_active_plan_boards(plan_id: &str) -> io::Result<()> {
             continue;
         }
         let member_runs = extract_bound_member_runs(&insp, board_spec)?;
-        // Verify ownership of every bound member run so we never cancel another plan's board.
-        let mut all_owned_by_plan = true;
-        for run_name in member_runs.values() {
-            let owner = PlanOwner::read(&runs_dir.join(run_name))?;
-            if owner.as_ref().is_none_or(|o| {
-                o.plan_id != plan_id || o.node != node || o.attempt != meta.attempt
-            }) {
-                all_owned_by_plan = false;
-                break;
-            }
-        }
-        if !all_owned_by_plan {
+        let owner = PlanOwner { plan_id: plan_id.into(), node, attempt: meta.attempt };
+        if !owns_live_board(meta.run_name.as_deref(), board_spec, &insp, &member_runs, &owner)? {
             continue;
         }
+        sync_board(dir_str, &insp)?;
         // Defense in depth: ensure every bound member run is stopped before Finish/Close.
         // Note: any torn tail on our live board is automatically quarantined & repaired by the
         // `boards:boards` `board-op finish` / `board-op close` calls below (never by root).
@@ -802,8 +826,8 @@ impl LaunchJob {
             }
             .inspect_err(|_| {
                 // Here it holds up nobody. If it fails, the engine tries again.
-                let PlanOwner { plan_id, node, .. } = &self.owner;
-                if let Err(e) = stop_computer_of(plan_id, *node) {
+                let PlanOwner { plan_id, node, attempt } = &self.owner;
+                if let Err(e) = stop_computer_of(plan_id, *node, *attempt) {
                     eprintln!("node {node} stop: {e}");
                 }
             })
@@ -845,17 +869,22 @@ impl LaunchJob {
 
     /// Launches a `KvmLive` board node, stopping strictly BEFORE `BoardWal::Open` (so `PlanRun`
     /// commits `PlanWal::BindRun` first and drives `BoardWal` single-threaded):
-    /// (a) Read-only reuse check on `/srv/lab/boards/<group16>`:
+    /// (a) Synchronized reuse check on `/srv/lab/boards/<group16>`:
     ///     - `Closed(Normal)` matching `group` with intact off member runs -> `Ok(group16)` without booting VMs.
     ///     - `Closed(Failure|Cancelled)` matching `group` with off member runs -> `Ok(group16)` without booting VMs.
     ///     - Foreign `LiveOpen` (or unclosed `TornTail`) or active member run -> `ResourceBusy`.
     /// (b) Fresh launch: `create_run_indexed` (side by side) -> `start_runs_batch` -> `ensure_share_active` -> `Ok(group16)`.
     fn launch_board(&self, board_spec: &BoardPlanSpec) -> io::Result<String> {
+        let _group = computer::board_lifecycle_lock(&board_spec.group16)?;
         let state_root = Path::new(LAB_STATE_ROOT);
         let board_dir = state_root.join("boards").join(&board_spec.group16);
         let expected_group_hex = encode_hex(&board_spec.group);
 
-        if let Some(insp) = try_inspect_board_if_opened(&board_dir)? {
+        let existing = try_inspect_board_if_opened(&board_dir).map_err(|e| {
+            if e.kind() == io::ErrorKind::InvalidData { e }
+            else { io::Error::new(io::ErrorKind::ResourceBusy, e) }
+        })?;
+        if let Some(insp) = existing {
             let dir_str = path_to_str(&board_dir)?;
             if insp["group"].as_str() != Some(expected_group_hex.as_str()) {
                 return Err(io_error(format!(
@@ -886,6 +915,7 @@ impl LaunchJob {
                     )));
                 }
             }
+            sync_board(dir_str, &insp)?;
             let verified = exec_board_op(&["verify", dir_str], None)?;
             if verified["ok"] == Value::Bool(true)
                 && verified["status"].as_str() == Some("closed")
@@ -894,7 +924,7 @@ impl LaunchJob {
                 // Verify each member run matches its expected computer_id and has no tampered seal.
                 for (member, run_name) in &member_runs {
                     let expected_cid = &board_spec.members[member];
-                    let Some((actual_cid, _)) = self
+                    let Some((actual_cid, c)) = self
                         .index
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -910,6 +940,9 @@ impl LaunchJob {
                             "board {} member {member} ({run_name}) computer_id mismatch",
                             board_spec.group16
                         )));
+                    }
+                    if !c.complete_for_board(&insp["members"][member]) || !c.models_verified() {
+                        return Err(invalid_data_error(format!("incomplete board evidence for {member}")));
                     }
                     let _ = evidence::is_as_sealed(&runs_dir.join(run_name))?;
                 }
@@ -970,9 +1003,9 @@ impl LaunchJob {
 }
 
 /// Turns off the computer that a plan has on for a node, if there is one.
-fn stop_computer_of(plan_id: &str, node: usize) -> io::Result<()> {
+fn stop_computer_of(plan_id: &str, node: usize, attempt: u64) -> io::Result<()> {
     for on in computers_on(Path::new(LAB_RUNTIME_ROOT), Path::new(LAB_STATE_ROOT), plan_id)? {
-        if on.node == node {
+        if on.node == node && on.attempt == attempt {
             lab::stop_run(&on.run_name, Some(plan_id))?;
         }
     }
@@ -1029,16 +1062,13 @@ impl SystemdHost {
     /// yet to stop, the engine stops: its attempt is still active.
     pub fn take_up_starts(&self, plan_id: &str) -> io::Result<()> {
         let mut ours = computers_on(Path::new(LAB_RUNTIME_ROOT), Path::new(LAB_STATE_ROOT), plan_id)?;
-        ours.retain(|on| self.known_attempts.contains_key(&on.node));
-        let node_kinds = &self.plan.node_kinds;
+        // Board starts resume only after the binding and all owners have been checked.
+        ours.retain(|on| matches!(self.plan.node_kinds.get(on.node), Some(NodeKind::Computer))
+            && self.known_attempts.get(&on.node).is_some_and(|&(a, _)| a == on.attempt));
         side_by_side(&ours, |on| {
             let run = &on.run_name;
-            let is_board = matches!(node_kinds.get(on.node), Some(NodeKind::Board(_)));
             let ready = lab::is_systemd_unit_active(&format!("computer@{run}")).and_then(|is_on| {
                 if is_on {
-                    if is_board {
-                        ensure_board_port_socket_active(run)?;
-                    }
                     ensure_share_active(run)
                 } else {
                     Ok(())
@@ -1082,152 +1112,47 @@ impl SystemdHost {
         let board_dir = state_root.join("boards").join(&board_spec.group16);
         let expected_group_hex = encode_hex(&board_spec.group);
 
-        let inspect_res = match try_inspect_board_if_opened(&board_dir) {
-            Ok(Some(v)) => Some(Ok(v)),
-            Ok(None) => None,
-            Err(e) => Some(Err(e)),
-        };
-        if let Some(insp_result) = inspect_res {
-            let dir_str = path_to_str(&board_dir)?;
-            let insp = match insp_result {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("board {} inspect: {e}", board_spec.group16);
-                    self.last_terminal_failures.insert(
-                        (node, attempt),
-                        TerminalFailure {
-                            reason: "board_corrupt".to_owned(),
-                            cost_micros: 0,
-                        },
-                    );
-                    return Ok(());
-                }
-            };
-            if insp["group"].as_str() != Some(expected_group_hex.as_str()) {
-                self.last_terminal_failures.insert(
-                    (node, attempt),
-                    TerminalFailure {
-                        reason: "board_group_mismatch".to_owned(),
-                        cost_micros: 0,
-                    },
-                );
-                return Ok(());
-            }
-            if insp["closed"] != Value::Bool(true) {
-                if insp["attempt"].as_u64() == Some(attempt) {
-                    snap.live_units.push(LiveUnit {
-                        node,
-                        attempt,
-                        worker_epoch,
-                        run_name: board_spec.group16.clone(),
-                    });
-                } else {
-                    snap.taken.insert((node, attempt));
-                }
-                return Ok(());
-            }
-
-            // Board is already closed: ensure all member VMs are stopped, seal members, and report
-            // Completed or TerminalFailure.
-            let member_run_names = extract_bound_member_runs(&insp, board_spec)?;
-            for run_name in member_run_names.values() {
-                if lab::has_runtime_dir(run_name) {
-                    if !is_on_for(run_name, plan_id)? {
-                        snap.taken.insert((node, attempt));
-                        return Ok(());
-                    }
-                    if let Err(e) = lab::stop_run(run_name, Some(plan_id)) {
-                        eprintln!("{run_name} stop: {e}");
-                        snap.live_units.push(LiveUnit {
-                            node,
-                            attempt,
-                            worker_epoch,
-                            run_name: board_spec.group16.clone(),
-                        });
-                        return Ok(());
-                    }
-                }
-            }
-            if member_run_names.values().any(|r| lab::has_runtime_dir(r)) {
-                snap.live_units.push(LiveUnit {
-                    node,
-                    attempt,
-                    worker_epoch,
-                    run_name: board_spec.group16.clone(),
+        let _group = computer::board_lifecycle_lock(&board_spec.group16)?;
+        let bound = self.known_bound_runs.get(&node).map(String::as_str);
+        let owner = PlanOwner { plan_id: plan_id.into(), node, attempt };
+        let inspected = match try_inspect_board_if_opened(&board_dir) {
+            Ok(value) => value,
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                eprintln!("board {} inspect: {e}", board_spec.group16);
+                self.last_terminal_failures.insert((node, attempt), TerminalFailure {
+                    reason: "board_corrupt".into(), cost_micros: 0,
                 });
                 return Ok(());
             }
-
-            let verified_summary = exec_board_op(&["verify", dir_str], None)?;
-            let close_reason = verified_summary["close_reason"].as_str();
-            let closed_normal = verified_summary["ok"] == Value::Bool(true)
-                && verified_summary["status"].as_str() == Some("closed")
-                && close_reason == Some("normal");
-            let mut member_cruns = BTreeMap::new();
-            let mut member_seals = BTreeMap::new();
-            let mut any_tampered = false;
-            for (member, run_name) in &member_run_names {
-                let cid = &board_spec.members[member];
-                if let Some(c) = runs.get(cid).filter(|c| &c.run == run_name) {
-                    for mm in detect_claude_model_mismatches(state_root, &c.run, c) {
-                        eprintln!(
-                            "warning: {} {}-{} claude served model mismatch: requested={} served={:?} mismatched={:?}",
-                            c.run, mm.agent, mm.request_index, mm.requested_model, mm.served_models, mm.mismatched_models
-                        );
-                    }
-                    member_cruns.insert(member.clone(), c.clone());
-                }
-                match seal(run_name) {
-                    Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
-                        snap.taken.insert((node, attempt));
-                        return Ok(());
-                    }
-                    Ok(Some(hash)) => {
-                        member_seals.insert(member.clone(), hash);
-                    }
-                    Ok(None) => {
-                        any_tampered = true;
-                    }
-                    Err(e) => return Err(e),
-                }
+            Err(e) => return Err(e), // retry startup, not a terminal WAL verdict
+        };
+        if let Some(insp) = inspected {
+            if insp["group"] != expected_group_hex {
+                self.last_terminal_failures.insert((node, attempt), TerminalFailure {
+                    reason: "board_group_mismatch".into(), cost_micros: 0,
+                });
+                return Ok(());
             }
-            let cost_micros = estimate_board_attempt_cost_micros(
-                state_root,
-                &member_cruns,
-                &self.plan.specs[node],
-                &self.cost_model,
-                closed_normal,
-            );
-            if closed_normal && !any_tampered {
-                if let Some(root_hex) = verified_summary["root"].as_str() {
-                    let verified = exec_board_op(&["verify", dir_str, "--root", root_hex], None)?;
-                    if verified["ok"] == Value::Bool(true) {
-                        let artifact_hash = compute_board_artifact_hash(root_hex, &member_seals);
-                        snap.completed_artifacts.insert(
-                            (node, attempt),
-                            ExitManifestDigest {
-                                cost_micros,
-                                artifact_hash,
-                            },
-                        );
-                        return Ok(());
-                    }
+            let members = match extract_bound_member_runs(&insp, board_spec) {
+                Ok(names) => names,
+                Err(e) => {
+                    self.last_terminal_failures.insert((node, attempt), TerminalFailure {
+                        reason: e.to_string(), cost_micros: 0,
+                    });
+                    return Ok(());
                 }
-            }
-            let reason = if any_tampered {
-                "evidence_changed"
-            } else if close_reason == Some("cancelled") {
-                "board_cancelled"
-            } else {
-                "board_failed"
             };
-            self.last_terminal_failures.insert(
-                (node, attempt),
-                TerminalFailure {
-                    reason: reason.to_owned(),
-                    cost_micros,
-                },
-            );
+            if bound != Some(&board_spec.group16) || (insp["closed"] != true
+                && !owns_live_board(bound, board_spec, &insp, &members, &owner)?)
+            {
+                snap.taken.insert((node, attempt));
+                return Ok(());
+            }
+            // Re-enter the normal driver even for Close. It syncs, checks evidence,
+            // seals and publishes under one lifecycle lock, never in separate passes.
+            snap.live_units.push(LiveUnit {
+                node, attempt, worker_epoch, run_name: board_spec.group16.clone(),
+            });
             return Ok(());
         }
 
@@ -1241,11 +1166,11 @@ impl SystemdHost {
                 continue;
             };
             let has_rt = lab::has_runtime_dir(&c.run);
-            if has_rt && !is_on_for(&c.run, plan_id)? {
+            if has_rt && PlanOwner::read(&state_root.join("runs").join(&c.run))?.as_ref() != Some(&owner) {
                 snap.taken.insert((node, attempt));
                 return Ok(());
             }
-            if !c.active || !has_rt || !is_on_for(&c.run, plan_id)? {
+            if !c.active || !has_rt {
                 all_active_for_us = false;
             }
         }
@@ -1256,6 +1181,8 @@ impl SystemdHost {
                 worker_epoch,
                 run_name: board_spec.group16.clone(),
             });
+        } else {
+            snap.pre_open.insert((node, attempt));
         }
         // Partial pre-Open (or pre-BindRun) is intentionally omitted from `snap.live_units` so
         // `reconcile_on_startup` stops any surviving member VMs via `stop_computer_of` and reaps cleanly.
@@ -1323,14 +1250,16 @@ impl HostAdapter for SystemdHost {
                 }
                 sealed => sealed?,
             };
-            for mm in detect_claude_model_mismatches(Path::new(LAB_STATE_ROOT), &c.run, c) {
+            let mut model_ok = true;
+            for mm in c.model_mismatches() {
+                model_ok &= !crate::agent::requires_model_verification(&mm.requested_model);
                 eprintln!(
-                    "warning: {} {}-{} claude served model mismatch: requested={} served={:?} mismatched={:?}",
+                    "{} {}-{} claude served model mismatched or unverified: requested={} served={:?} mismatched={:?}",
                     c.run, mm.agent, mm.request_index, mm.requested_model, mm.served_models, mm.mismatched_models
                 );
             }
-            let reason = if sealed.is_none() { "evidence_changed" } else { "agent_failed_or_unknown" };
-            if let (true, Some(artifact_hash)) = (c.is_complete(), sealed) {
+            let reason = if !model_ok { "claude_model_unverified" } else if sealed.is_none() { "evidence_changed" } else { "agent_failed_or_unknown" };
+            if let (true, Some(artifact_hash)) = (model_ok && c.is_complete(), sealed) {
                 snap.completed_artifacts.insert(
                     (node, attempt),
                     ExitManifestDigest {
@@ -1383,8 +1312,8 @@ impl HostAdapter for SystemdHost {
         launched
     }
 
-    fn stop_attempt(&mut self, plan_id: &str, node: usize, _attempt: u64) -> io::Result<()> {
-        stop_computer_of(plan_id, node)
+    fn stop_attempt(&mut self, plan_id: &str, node: usize, attempt: u64) -> io::Result<()> {
+        stop_computer_of(plan_id, node, attempt)
     }
 }
 
@@ -1451,11 +1380,18 @@ pub fn run_plan(plan_path: &str) -> io::Result<()> {
 
 #[derive(Default)]
 struct BoardDriveState {
-    last_wal_stat: Option<(u64, i64, i64)>,
     last_inspect: Option<Value>,
     member_runs: BTreeMap<String, String>,
     draining_failure: bool,
-    launch_failed_agents: BTreeSet<(String, u64, String)>,
+}
+
+impl BoardDriveState {
+    fn unchanged(&self, wal: &Path) -> io::Result<bool> {
+        let Some(snapshot) = &self.last_inspect else { return Ok(false) };
+        // Never tag an old snapshot with a new stat taken after LOCK_SH was released.
+        let stamp = &snapshot["wal_stamp"];
+        Ok(*stamp == json!(wal_stamp(&wal.symlink_metadata()?)))
+    }
 }
 
 /// A plan being carried out: the engine that decides, and what this process learned on the way.
@@ -1685,6 +1621,11 @@ impl PlanRun {
     ) -> io::Result<bool> {
         let state_root = Path::new(LAB_STATE_ROOT);
         let board_dir = state_root.join("boards").join(&board_spec.group16);
+        let _group = computer::board_lifecycle_lock(&board_spec.group16)?;
+        let owner = PlanOwner { plan_id: self.plan_id.clone(), node: at.node, attempt: at.attempt };
+        if at.run_name != board_spec.group16 {
+            return Err(invalid_data_error("BindRun does not match board"));
+        }
         let wal_path = board_dir.join("board.wal");
         let dir_str = path_to_str(&board_dir)?.to_owned();
         let group_hex = encode_hex(&board_spec.group);
@@ -1749,6 +1690,11 @@ impl PlanRun {
                     unix_timestamp_ms(),
                 );
             };
+            if !owned_member_runs(&state_root.join("runs"), &resolved_runs, &owner)? {
+                return self.engine.on_attempt_failed(
+                    at.node, at.attempt, at.worker_epoch, 0, true, BUSY, unix_timestamp_ms(),
+                );
+            }
             let targets: Vec<(&str, &str)> = board_spec
                 .members
                 .iter()
@@ -1758,7 +1704,7 @@ impl PlanRun {
                 .engine
                 .host()
                 .inspect_runs_with_units(&targets, initial_active_units)?;
-            for (member, run_name) in &resolved_runs {
+            for run_name in resolved_runs.values() {
                 let Some(c) = member_cruns.get(run_name) else {
                     return self.engine.on_attempt_failed(
                         at.node,
@@ -1781,8 +1727,8 @@ impl PlanRun {
                         unix_timestamp_ms(),
                     );
                 }
-                if !c.active {
-                    let _ = stop_computer_of(&self.plan_id, at.node);
+                if !c.active || !lab::has_runtime_dir(run_name) {
+                    stop_computer_of(&self.plan_id, at.node, at.attempt)?;
                     if resolved_runs.values().any(|r| lab::has_runtime_dir(r)) {
                         return Ok(false);
                     }
@@ -1792,12 +1738,15 @@ impl PlanRun {
                         at.worker_epoch,
                         0,
                         true,
-                        &format!("board_member_{member}_vm_died_before_open"),
+                        LAUNCH_CUT_OFF,
                         unix_timestamp_ms(),
                     );
                 }
             }
 
+            for run in resolved_runs.values() {
+                ensure_board_port_socket_active(run)?;
+            }
             create_board_dir(&board_dir)?;
             let bindings = BoardBindings {
                 group: Some(board_spec.group),
@@ -1823,12 +1772,10 @@ impl PlanRun {
             )?;
             let st = self.board_states.entry((at.node, at.attempt)).or_default();
             st.member_runs = resolved_runs;
-            st.last_wal_stat = None;
             st.last_inspect = None;
         }
 
         // Phase 2: Stat-gated `board-op inspect`.
-        let cur_stat = wal_file_stat(&wal_path)?;
         let st = self.board_states.entry((at.node, at.attempt)).or_default();
         let mut active_units = initial_active_units.clone();
 
@@ -1858,8 +1805,7 @@ impl PlanRun {
         };
 
         // Decide whether we can skip `board-op inspect` entirely on this idle tick.
-        let needs_inspect = if st.last_inspect.is_none()
-            || st.last_wal_stat != Some(cur_stat)
+        let needs_inspect = if !st.unchanged(&wal_path)?
             || st.draining_failure
             || st.member_runs.len() != board_spec.members.len()
         {
@@ -1928,7 +1874,7 @@ impl PlanRun {
         }
 
         let mut insp = exec_board_op(&["inspect", &dir_str], None)?;
-        let fresh_stat = wal_file_stat(&wal_path)?;
+        let recovering = st.last_inspect.is_none() && !needs_open;
         if insp["group"].as_str() != Some(group_hex.as_str()) {
             return self.engine.on_attempt_failed(
                 at.node,
@@ -1969,9 +1915,10 @@ impl PlanRun {
 
         let member_runs = extract_bound_member_runs(&insp, board_spec)?;
         if insp["closed"] == Value::Bool(true) {
-            return self.finalize_closed_board(at, board_spec, &board_dir, &member_runs);
+            sync_board(&dir_str, &insp)?;
+            return self.finalize_closed_board(at, board_spec, &board_dir, &member_runs, &insp);
         }
-        if insp["attempt"].as_u64() != Some(at.attempt) {
+        if !owns_live_board(Some(&at.run_name), board_spec, &insp, &member_runs, &owner)? {
             return self.engine.on_attempt_failed(
                 at.node,
                 at.attempt,
@@ -1982,6 +1929,17 @@ impl PlanRun {
                 unix_timestamp_ms(),
             );
         }
+
+        if recovering {
+            sync_board(&dir_str, &insp)?;
+            for run in member_runs.values() {
+                if initial_active_units.contains(&format!("computer@{run}")) {
+                    ensure_board_port_socket_active(run)?;
+                }
+            }
+        }
+        let failure_marker = board_dir.join("draining-failure");
+        st.draining_failure |= failure_marker.try_exists()?;
 
         // Recover crash between `open` and `grant-opening`.
         let opening_not_granted = board_spec.open_config.members.iter().all(|m_cfg| {
@@ -1998,7 +1956,6 @@ impl PlanRun {
         {
             let st = self.board_states.entry((at.node, at.attempt)).or_default();
             st.member_runs = member_runs.clone();
-            st.last_wal_stat = Some(fresh_stat);
             st.last_inspect = Some(insp.clone());
         }
 
@@ -2042,9 +1999,12 @@ impl PlanRun {
                     }
                 }
             }
-            if let Some(st) = self.board_states.get_mut(&(at.node, at.attempt)) {
-                st.draining_failure = draining_failure;
+            let st = self.board_states.get_mut(&(at.node, at.attempt)).unwrap();
+            if draining_failure && !st.draining_failure && insp["had_failure"] != true {
+                // Idle death has no agent exit to carry it. Persist before ANY final Finish.
+                lab_primitives::io::write_file_atomic(&failure_marker, b"member unavailable\n")?;
             }
+            st.draining_failure = draining_failure;
 
             let mut wal_mutated = false;
             for m_cfg in &board_spec.open_config.members {
@@ -2068,19 +2028,6 @@ impl PlanRun {
                         if a_cfg.max_requests < active_turn {
                             continue;
                         }
-                        let already_failed = self
-                            .board_states
-                            .get(&(at.node, at.attempt))
-                            .is_some_and(|s| {
-                                s.launch_failed_agents.contains(&(
-                                    m_cfg.name.clone(),
-                                    active_turn,
-                                    a_cfg.name.clone(),
-                                ))
-                            });
-                        if already_failed {
-                            continue;
-                        }
                         let was_issued = a_idx < 32 && ((issued_mask >> (a_idx as u32)) & 1) != 0;
                         let prompt_path = state_root
                             .join("runs")
@@ -2088,7 +2035,7 @@ impl PlanRun {
                             .join("conversations")
                             .join(&a_cfg.name)
                             .join(format!("{active_turn}-prompt.txt"));
-                        if !was_issued || !prompt_path.exists() {
+                        if !was_issued || !prompt_path.try_exists()? {
                             agents_to_launch.push((a_idx, a_cfg.name.clone(), was_issued, prompt_path));
                         }
                     }
@@ -2100,22 +2047,12 @@ impl PlanRun {
                         } else {
                             for (a_idx, agent_name, was_issued, prompt_path) in agents_to_launch {
                                 if !was_issued {
-                                    if prompt_path.exists() {
+                                    if prompt_path.try_exists()? {
                                         eprintln!(
                                             "{run_name} {agent_name} turn {active_turn}: unexpected pre-existing prompt before Issue"
                                         );
-                                        if let Some(st) =
-                                            self.board_states.get_mut(&(at.node, at.attempt))
-                                        {
-                                            st.launch_failed_agents.insert((
-                                                m_cfg.name.clone(),
-                                                active_turn,
-                                                agent_name,
-                                            ));
-                                            st.draining_failure = true;
-                                        }
                                         draining_failure = true;
-                                        continue;
+                                        break;
                                     }
                                     exec_board_op(
                                         &[
@@ -2132,7 +2069,7 @@ impl PlanRun {
                                     issued_mask |= 1u32 << (a_idx as u32);
                                     wal_mutated = true;
                                 }
-                                if !prompt_path.exists() {
+                                if !prompt_path.try_exists()? {
                                     match lab::launch_agent_request_indexed(
                                         run_name,
                                         &agent_name,
@@ -2148,22 +2085,21 @@ impl PlanRun {
                                             eprintln!(
                                                 "{run_name} ask {agent_name} {active_turn} (board): {e}"
                                             );
-                                            if let Some(st) =
-                                                self.board_states.get_mut(&(at.node, at.attempt))
-                                            {
-                                                st.launch_failed_agents.insert((
-                                                    m_cfg.name.clone(),
-                                                    active_turn,
-                                                    agent_name,
-                                                ));
-                                                st.draining_failure = true;
-                                            }
                                             draining_failure = true;
+                                            break;
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                }
+
+                if draining_failure {
+                    let st = self.board_states.get_mut(&(at.node, at.attempt)).unwrap();
+                    if !st.draining_failure {
+                        lab_primitives::io::write_file_atomic(&failure_marker, b"launch failed\n")?;
+                        st.draining_failure = true;
                     }
                 }
 
@@ -2230,9 +2166,7 @@ impl PlanRun {
 
             if wal_mutated {
                 insp = exec_board_op(&["inspect", &dir_str], None)?;
-                let stat_now = wal_file_stat(&wal_path)?;
                 if let Some(st) = self.board_states.get_mut(&(at.node, at.attempt)) {
-                    st.last_wal_stat = Some(stat_now);
                     st.last_inspect = Some(insp.clone());
                 }
                 active_units = computer::list_active_systemd_units()?;
@@ -2264,9 +2198,7 @@ impl PlanRun {
                             exec_board_op(&["grant", &dir_str, &attempt_s, &group_hex, m], None)?;
                         }
                         insp = exec_board_op(&["inspect", &dir_str], None)?;
-                        let stat_now = wal_file_stat(&wal_path)?;
                         if let Some(st) = self.board_states.get_mut(&(at.node, at.attempt)) {
-                            st.last_wal_stat = Some(stat_now);
                             st.last_inspect = Some(insp.clone());
                         }
                         active_units = computer::list_active_systemd_units()?;
@@ -2314,6 +2246,12 @@ impl PlanRun {
             return Ok(false);
         }
 
+        if !owned_member_runs(&state_root.join("runs"), &member_runs, &owner)? {
+            return self.engine.on_attempt_failed(
+                at.node, at.attempt, at.worker_epoch, 0, true, BUSY, unix_timestamp_ms(),
+            );
+        }
+
         // 2. Settle any remaining active turns now that zero guests or `board-port@` daemons are on.
         insp = settle_remaining_active_turns(
             &board_dir,
@@ -2343,7 +2281,7 @@ impl PlanRun {
         }
 
         // 4. Seal members, verify board, and Publish / Fail in PlanWal.
-        self.finalize_closed_board(at, board_spec, &board_dir, &member_runs)
+        self.finalize_closed_board(at, board_spec, &board_dir, &member_runs, &insp)
     }
 
     /// Seals every member run, runs `board-op verify`, emits rate-limit / served-model telemetry,
@@ -2354,6 +2292,7 @@ impl PlanRun {
         board_spec: &BoardPlanSpec,
         board_dir: &Path,
         member_runs: &BTreeMap<String, String>,
+        insp: &Value,
     ) -> io::Result<bool> {
         let state_root = Path::new(LAB_STATE_ROOT);
         let now_ms = unix_timestamp_ms();
@@ -2362,7 +2301,8 @@ impl PlanRun {
         // Ensure every member VM is off (if owned by us, stop; if owned by someone else, yield BUSY).
         for r in &run_names {
             if lab::has_runtime_dir(r) {
-                if !is_on_for(r, &self.plan_id)? {
+                let owner = PlanOwner { plan_id: self.plan_id.clone(), node: at.node, attempt: at.attempt };
+                if PlanOwner::read(&state_root.join("runs").join(r))?.as_ref() != Some(&owner) {
                     return self.engine.on_attempt_failed(
                         at.node,
                         at.attempt,
@@ -2402,10 +2342,12 @@ impl PlanRun {
         for pool in detect_board_rate_limited_pools(state_root, &member_cruns) {
             self.engine.on_provider_rate_limit(pool, 0, now_ms);
         }
+        let mut model_ok = true;
         for c in member_cruns.values() {
-            for mm in detect_claude_model_mismatches(state_root, &c.run, c) {
+            for mm in c.model_mismatches() {
+                model_ok &= !crate::agent::requires_model_verification(&mm.requested_model);
                 eprintln!(
-                    "warning: {} {}-{} claude served model mismatch: requested={} served={:?} mismatched={:?}",
+                    "{} {}-{} claude served model mismatched or unverified: requested={} served={:?} mismatched={:?}",
                     c.run, mm.agent, mm.request_index, mm.requested_model, mm.served_models, mm.mismatched_models
                 );
                 self.engine.metrics_mut().emit(json!({
@@ -2438,6 +2380,18 @@ impl PlanRun {
             &self.cost_model,
             closed_normal,
         );
+
+        // inspect_runs_with_units only returns runs whose current CID matches the plan.
+        // A missing/mismatched run or a short prompt prefix is never sealable as success.
+        if member_cruns.len() != board_spec.members.len()
+            || member_cruns.iter().any(|(m, c)| !c.has_board_requests(&insp["members"][m]))
+            || (closed_normal && (!model_ok || member_cruns.values().any(|c| !c.requests_succeeded())))
+        {
+            let reason = if !model_ok { "claude_model_unverified" } else { "incomplete_board_evidence" };
+            return self.engine.on_attempt_failed(
+                at.node, at.attempt, at.worker_epoch, cost_micros, false, reason, now_ms,
+            );
+        }
 
         let mut member_seals = BTreeMap::new();
         let mut any_tampered = false;
@@ -2504,6 +2458,9 @@ impl PlanRun {
             .into_iter()
             .filter(|(agent, _)| !self.unaskable.contains(&(at.node, at.attempt, agent.clone())))
             .collect();
+        if !next.is_empty() && !c.models_verified() {
+            return Asked::Nothing;
+        }
         // This round began by looking at the computer, which is recent enough to leave a working share
         // alone. Before an ask, systemd is asked again.
         if !next.is_empty() || !c.share_active {
@@ -2573,9 +2530,11 @@ impl PlanRun {
             Err(e) if e.kind() == io::ErrorKind::ResourceBusy => return Ok(false),
             sealed => sealed?,
         };
-        for mm in detect_claude_model_mismatches(Path::new(LAB_STATE_ROOT), run_name, c) {
+        let mut model_ok = true;
+        for mm in c.model_mismatches() {
+            model_ok &= !crate::agent::requires_model_verification(&mm.requested_model);
             eprintln!(
-                "warning: {run_name} {}-{} claude served model mismatch: requested={} served={:?} mismatched={:?}",
+                "{run_name} {}-{} claude served model mismatched or unverified: requested={} served={:?} mismatched={:?}",
                 mm.agent, mm.request_index, mm.requested_model, mm.served_models, mm.mismatched_models
             );
             self.engine.metrics_mut().emit(json!({
@@ -2593,8 +2552,8 @@ impl PlanRun {
                 "mismatched_models": mm.mismatched_models,
             }));
         }
-        let reason = if sealed.is_none() { "evidence_changed" } else { "agent_failed_or_unknown" };
-        if let (true, Some(artifact_hash)) = (c.is_complete(), sealed) {
+        let reason = if !model_ok { "claude_model_unverified" } else if sealed.is_none() { "evidence_changed" } else { "agent_failed_or_unknown" };
+        if let (true, Some(artifact_hash)) = (model_ok && c.is_complete(), sealed) {
             for pool in agent_pools_for(&c.definition) {
                 self.engine.on_provider_success(pool);
             }
@@ -2928,7 +2887,8 @@ mod tests {
                 "requested_model": "claude-opus-5-6",
                 "served_models": ["claude-opus-5-6"],
                 "mismatched_models": [],
-                "model_downgraded": false
+                "model_downgraded": false,
+                "model_verified": true
             })
             .to_string(),
         )
@@ -2990,7 +2950,7 @@ mod tests {
             ]),
         };
 
-        let mismatches = detect_claude_model_mismatches(&dir.0, "r0001", &c);
+        let mismatches = detect_claude_model_mismatches(&dir.0, "r0001", &c.definition, &c.agents);
         assert_eq!(
             mismatches,
             vec![
@@ -3010,6 +2970,36 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn pre_open_dir_repairs_only_empty_real_directories() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = TempDir::new("pre-open");
+        let path = dir.0.join("group");
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        create_board_dir(&path).unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        fs::write(path.join("board.wal"), b"existing").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+        create_board_dir(&path).unwrap();
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o750);
+        symlink(&path, dir.0.join("link")).unwrap();
+        assert!(create_board_dir(&dir.0.join("link")).is_err());
+    }
+
+    #[test]
+    fn cached_inspect_invalidates_on_post_after_unlock() {
+        let dir = TempDir::new("inspect-race");
+        let path = dir.0.join("board.wal");
+        fs::write(&path, b"old").unwrap();
+        let snapshot = json!({"wal_stamp": wal_stamp(&path.metadata().unwrap())});
+        let mut state = BoardDriveState { last_inspect: Some(snapshot.clone()), ..Default::default() };
+        assert!(state.unchanged(&path).unwrap());
+        fs::write(&path, b"old+post").unwrap();
+        state.last_inspect = Some(snapshot);
+        assert!(!state.unchanged(&path).unwrap(), "cached inspect lost a post after unlock");
     }
 
     #[test]

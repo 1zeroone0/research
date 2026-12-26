@@ -44,7 +44,7 @@ def make_board_plan(plan_id, members, channels=None, limits=None, sample=1, extr
         "channels": norm_channels,
         "limits": norm_limits,
     }
-    group = hashlib.sha256(json.dumps(canon_spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    group = hashlib.sha256(json.dumps(canon_spec, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     group16 = group[:16]
     computers = {}
     member_cids = {}
@@ -62,6 +62,7 @@ def make_board_plan(plan_id, members, channels=None, limits=None, sample=1, extr
         "boards": {
             group16: {
                 "group": group,
+                "sample": sample,
                 "members": member_cids,
                 "channels": norm_channels,
                 "limits": norm_limits,
@@ -310,8 +311,8 @@ print("ADV_PROBES_OK")
         "board read > /work/adv_b_t1_read.json; "
         "(until [ -e /work/fire_stale ]; do sleep 0.1; done; "
         "printf 'stale-bg' > /work/stale.txt; "
-        "board post adv_b /work/stale.txt > /work/stale.out 2>&1; "
-        "echo $? > /work/stale.rc) </dev/null >/dev/null 2>&1 & "
+        "rc=0; board post adv_b /work/stale.txt > /work/stale.out 2>&1 || rc=$?; "
+        "echo \"$rc\" > /work/stale.rc) </dev/null >/dev/null 2>&1 & "
         "touch /work/adv_b_ready; "
         "until [ -e /work/go_adv_b_t1 ]; do sleep 0.1; done"
     )

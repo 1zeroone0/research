@@ -414,6 +414,7 @@ impl AgentExitGuard {
                 json!(report.mismatched_models.iter().collect::<Vec<_>>()),
             );
             map.insert("model_downgraded".to_owned(), json!(report.downgraded));
+            map.insert("model_verified".to_owned(), json!(report.verified));
             map.insert(
                 "assistant_model_counts".to_owned(),
                 json!(report.assistant_model_counts),
@@ -662,6 +663,10 @@ pub fn claude_model_matches_requested(requested_model: &str, served_model: &str)
     false
 }
 
+pub fn requires_model_verification(model: &str) -> bool {
+    claude_model_matches_requested("claude-opus-5-6", model)
+}
+
 fn is_synthetic_claude_model(model: &str) -> bool {
     model.eq_ignore_ascii_case("<synthetic>")
 }
@@ -686,11 +691,15 @@ pub struct ClaudeServedModelReport {
     pub malformed_lines: usize,
     /// True iff `mismatched_models` is non-empty (at least one served model differed from `requested_model`).
     pub downgraded: bool,
+    /// Positive assistant AND result evidence for this request, not just absence of mismatch.
+    pub verified: bool,
 }
 
 /// Streaming tracker shared by `run_streaming_cli` and `check_claude_served_models`.
 #[derive(Clone, Debug, Default)]
 pub struct ClaudeServedModelTracker {
+    has_usage: bool,
+    missing_assistant_model: bool,
     observed_models: BTreeSet<String>,
     assistant_model_counts: BTreeMap<String, usize>,
     synthetic_assistant_events: usize,
@@ -709,6 +718,11 @@ impl ClaudeServedModelTracker {
 
     fn record_model_usage_map(&mut self, map: &serde_json::Map<String, Value>) {
         for (model_key, entry) in map {
+            if !model_key.trim().is_empty() && !is_synthetic_claude_model(model_key.trim()) && entry.is_object() {
+                self.has_usage = true;
+            } else {
+                self.malformed_lines += 1;
+            }
             self.record_served_model(model_key);
             if let Some(canonical) = entry
                 .as_object()
@@ -736,6 +750,7 @@ impl ClaudeServedModelTracker {
                 {
                     let trimmed = model.trim();
                     if trimmed.is_empty() {
+                        self.missing_assistant_model = true;
                         return;
                     }
                     if is_synthetic_claude_model(trimmed) {
@@ -747,6 +762,8 @@ impl ClaudeServedModelTracker {
                             .entry(trimmed.to_owned())
                             .or_insert(0) += 1;
                     }
+                } else {
+                    self.missing_assistant_model = true;
                 }
             }
             "result" => {
@@ -793,6 +810,9 @@ impl ClaudeServedModelTracker {
         let downgraded = !mismatched_models.is_empty();
         debug_assert_eq!(downgraded, !mismatched_models.is_empty());
         ClaudeServedModelReport {
+            verified: !downgraded && self.has_usage && !self.missing_assistant_model
+                && !self.assistant_model_counts.is_empty()
+                && self.refusal_fallback_events == 0 && self.malformed_lines == 0,
             requested_model: requested_model.to_owned(),
             observed_models: self.observed_models,
             mismatched_models,
@@ -1076,7 +1096,13 @@ fn stream_cli_stdout<R: BufRead, W: Write>(
         writer.flush()?;
 
         let trimmed = buf.trim_ascii();
-        if trimmed.is_empty() || buf.len() > MAX_CLASSIFY_LINE_BYTES {
+        if buf.len() > MAX_CLASSIFY_LINE_BYTES {
+            if let Some(tracker) = model_tracker.as_mut() {
+                tracker.observe_malformed_line();
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
             continue;
         }
         match serde_json::from_slice::<Value>(trimmed) {
@@ -1280,6 +1306,12 @@ fn run_claude(
                 report.malformed_lines, cfg.run, cfg.agent_name, cfg.request_index,
             );
         }
+    }
+    if requires_model_verification(&cfg.model) && !served.as_ref().is_some_and(|r| r.verified) {
+        let why = format!("unverified Claude served model for {}/{}-{}: expected {} in assistant and modelUsage",
+            cfg.run, cfg.agent_name, cfg.request_index, cfg.model);
+        eprintln!("lab-host: {why}");
+        return Ok((if code == 0 { 1 } else { code }, rate_limited, Some(why), served));
     }
     Ok((code, rate_limited, provider_error, served))
 }
@@ -2589,6 +2621,11 @@ mod tests {
             BTreeSet::from(["claude-opus-5-6".to_owned()])
         );
         assert!(report.mismatched_models.is_empty());
+        assert!(report.verified);
+        for partial in ["", r#"{"type":"assistant","message":{"model":"claude-opus-5-6"}}"#,
+                        r#"{"type":"result","modelUsage":{"claude-opus-5-6":{}}}"#] {
+            assert!(!check_claude_served_models("claude-opus-5-6", partial).verified);
+        }
         assert_eq!(
             report.assistant_model_counts,
             BTreeMap::from([("claude-opus-5-6".to_owned(), 2)])
@@ -3026,7 +3063,7 @@ mod tests {
 
         let sh_args = board_cfg.shell_execute_args();
         assert_eq!(sh_args[1], "--unbounded");
-        assert_eq!(&sh_args[sh_args.len() - 2..], &["--board-turn", "3"]);
+        assert_eq!(&sh_args[sh_args.len() - 2..], &["--board-turn", "3"], "shell lost board turn");
         let sh_refs: Vec<&str> = sh_args.iter().skip(1).map(String::as_str).collect();
         let parsed_sh = crate::daemons::parse_execute_cli_args(&sh_refs).unwrap();
         assert_eq!(parsed_sh.board_turn, Some(3));
@@ -3036,20 +3073,20 @@ mod tests {
         let claude_args = claude_mcp["mcpServers"]["computer"]["args"]
             .as_array()
             .unwrap();
-        assert_eq!(claude_args[claude_args.len() - 2], json!("--board-turn"));
+        assert_eq!(claude_args[claude_args.len() - 2], json!("--board-turn"), "claude lost board turn");
         assert_eq!(claude_args[claude_args.len() - 1], json!("3"));
 
         let agy_mcp = build_agy_mcp_json(&board_cfg);
         let agy_args = agy_mcp["mcpServers"]["computer"]["args"]
             .as_array()
             .unwrap();
-        assert_eq!(agy_args[agy_args.len() - 2], json!("--board-turn"));
+        assert_eq!(agy_args[agy_args.len() - 2], json!("--board-turn"), "agy lost board turn");
         assert_eq!(agy_args[agy_args.len() - 1], json!("3"));
 
         let codex_args = build_codex_args(&board_cfg).unwrap();
         assert!(codex_args
             .iter()
-            .any(|a| a.starts_with("mcp_servers.computer.args=") && a.contains("\"--board-turn\",\"3\"")));
+            .any(|a| a.starts_with("mcp_servers.computer.args=") && a.contains("\"--board-turn\",\"3\"")), "codex lost board turn");
     }
 
     #[test]

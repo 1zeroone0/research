@@ -94,6 +94,7 @@ impl Mutant {
             _ if package("crates/primitives/") => "lab-primitives",
             _ if package("crates/engine/") => "lab-engine",
             _ if package("crates/host/") => "lab-host",
+            _ if package("crates/guest/") => "lab-guest",
             _ if package("crates/collector/") => "lab-collect",
             _ => panic!("{}: no package for {}", self.id, self.file),
         }
@@ -105,6 +106,7 @@ impl Mutant {
             "rules" if self.test_filter.starts_with("journal::") => "lab-primitives",
             "rules" if self.test_filter.starts_with("tests::") => "rules",
             "rules" => "lab-engine",
+            "lab-engine" if self.test_filter.starts_with("run_plan::") => "lab-host",
             package => package,
         }
     }
@@ -646,7 +648,7 @@ const RECOVERY_MUTANTS: &[Mutant] = &[
         file: ENGINE,
         test_filter: "sim::wal_torn_cut_every_byte",
         expected_reason: "torn tail must be cleanly truncated",
-        real: "                if out.truncated_bytes > 0 {\n                    store.truncate_and_sync(out.good_offset)?;\n                }\n",
+        real: "                    store.truncate_and_sync(out.good_offset)?;",
         wrong: "",
         ..PLAIN
     },
@@ -1190,8 +1192,8 @@ const HOST_MUTANTS: &[Mutant] = &[
         file: RUN_PLAN,
         test_filter: "run_plan::machine_tests::a_failed_launch",
         expected_reason: "the plan ended and left on",
-        real: "        if on.node == node {\n            lab::stop_run(&on.run_name, Some(plan_id))?;\n        }",
-        wrong: "        if on.node == node {\n            let _ = lab::stop_run(&on.run_name, Some(plan_id));\n        }",
+        real: "        if on.node == node && on.attempt == attempt {\n            lab::stop_run(&on.run_name, Some(plan_id))?;\n        }",
+        wrong: "        if on.node == node && on.attempt == attempt {\n            let _ = lab::stop_run(&on.run_name, Some(plan_id));\n        }",
         ..PLAIN
     },
     Mutant {
@@ -1809,7 +1811,7 @@ fn sim_seeds() -> String {
 /// Mutants are built once and run briefly, so optimizing them costs more than it saves. This leaves
 /// the release profile's overflow and debug assertion settings alone, and its compiled dependencies
 /// reusable. `cargo test --release` itself covers the optimized build.
-const UNOPTIMIZED_WORKSPACE_CRATES: [&str; 10] = [
+const UNOPTIMIZED_WORKSPACE_CRATES: [&str; 12] = [
     "--config",
     "profile.release.package.lab-engine.opt-level=0",
     "--config",
@@ -1820,6 +1822,8 @@ const UNOPTIMIZED_WORKSPACE_CRATES: [&str; 10] = [
     "profile.release.package.lab-collect.opt-level=0",
     "--config",
     "profile.release.package.lab-host.opt-level=0",
+    "--config",
+    "profile.release.package.lab-guest.opt-level=0",
 ];
 
 /// A mutant whose tests take longer than this is stuck in a loop. Building and testing one takes seconds.
@@ -1848,7 +1852,7 @@ fn run_cargo_test(
     seeds: &str,
     limit: Duration,
 ) -> io::Result<(Option<bool>, String)> {
-    let target = if ["lab-collect", "lab-host"].contains(&package) { "--bins" } else { "--lib" };
+    let target = if ["lab-collect", "lab-host", "lab-guest"].contains(&package) { "--bins" } else { "--lib" };
     let tmp = target_dir.join("tmp"); // a test that fails may leave files, which go with the suite's own
     fs::create_dir_all(&tmp)?;
     let mut cmd = Command::new("cargo");
@@ -2230,6 +2234,10 @@ fn self_checks() -> [(Mutant, &'static str); 3] {
 const BOARD_RULES: &str = "crates/rules/src/board.rs";
 const BOARD_PRIM: &str = "crates/primitives/src/board.rs";
 const BOARD_ENG: &str = "crates/engine/src/board.rs";
+
+const BOARD_HOST: &str = "crates/host/src/board_host.rs";
+const AGENT: &str = "crates/host/src/agent.rs";
+const GUEST: &str = "crates/guest/src/guest.rs";
 
 const BOARD_MUTANTS: &[Mutant] = &[
     Mutant {
@@ -2631,6 +2639,186 @@ const BOARD_MUTANTS: &[Mutant] = &[
         wrong: "    if true || already_ok {\n        if let Ok(objects) = open_objects() {",
         ..PLAIN
     },
+    Mutant {
+        id: "B37",
+        desc: "accept a foreign owner at equal group and attempt",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::board_recovery_requires_exact_owner",
+        expected_reason: "adopted foreign live board",
+        real: "&& owned_member_runs(&Path::new(LAB_STATE_ROOT).join(\"runs\"), runs, owner)?",
+        wrong: "&& true",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B38",
+        desc: "recover idle VM death as normal convergence",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::idle_death_survives",
+        expected_reason: "idle death forgotten after final Finish",
+        real: "st.draining_failure |= failure_marker.try_exists()?;",
+        wrong: "st.draining_failure |= false;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B39",
+        desc: "remove the runtime marker when rollback stop fails",
+        file: LAB,
+        test_filter: "computer::machine_tests::failed_rollback_keeps",
+        expected_reason: "failed rollback lost runtime marker",
+        real: "    exec_checked(\"systemctl\", [\"stop\", &format!(\"computer@{run}\")])?;\n    let _ = record_cgroup_usage(run);",
+        wrong: "    exec_checked(\"systemctl\", [\"stop\", &format!(\"computer@{run}\")]).inspect_err(|_| {\n        let _ = fs::remove_dir_all(Path::new(LAB_RUNTIME_ROOT).join(run));\n    })?;\n    let _ = record_cgroup_usage(run);",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B40",
+        desc: "continue recovered Issue or Close after sync error",
+        file: BOARD_ENG,
+        test_filter: "board::tests::board_wal_commit_replay_and",
+        expected_reason: "recovered Issue or Close escaped failed sync",
+        real: "            store.sync_only()?;\n        }\n        let poisoned",
+        wrong: "            let _ = store.sync_only();\n        }\n        let poisoned",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B41",
+        desc: "charge a retry for an interrupted bound pre-Open launch",
+        file: ENGINE,
+        test_filter: "run_plan::machine_tests::bound_pre_open_loss",
+        expected_reason: "W2b charged a retry",
+        real: "} else if snap.pre_open.contains(&(node, attempt))",
+        wrong: "} else if false",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B42",
+        desc: "tag a stale snapshot with a post-unlock WAL stat",
+        file: RUN_PLAN,
+        test_filter: "run_plan::tests::cached_inspect_invalidates",
+        expected_reason: "cached inspect lost a post after unlock",
+        real: "let stamp = &snapshot[\"wal_stamp\"];",
+        wrong: "let stamp = &json!(wal_stamp(&wal.symlink_metadata()?));",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B43",
+        desc: "unlink an already dispatched prompt on ambiguous failure, permitting reissue",
+        file: LAB,
+        test_filter: "run_plan::machine_tests::ambiguous_dispatch",
+        expected_reason: "ambiguous dispatch launched twice",
+        real: "    prompt_guard.disarm();\n    jsonl_guard.disarm();\n    exec_checked(\"systemd-run\", &args)",
+        wrong: "    exec_checked(\"systemd-run\", &args)?;\n    prompt_guard.disarm();\n    jsonl_guard.disarm();\n    Ok(())",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B44",
+        desc: "drop the turn while decoding guest commands",
+        file: GUEST,
+        test_filter: "guest::tests::parse_command_request_validates",
+        expected_reason: "guest lost board turn",
+        real: "        timeout,\n        board_turn,\n    })",
+        wrong: "        timeout,\n        board_turn: None,\n    })",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B44claude",
+        desc: "drop the turn from Claude MCP",
+        file: AGENT,
+        test_filter: "agent::tests::board_turn_env_and_execute_args_round_trip_for_all_clis",
+        expected_reason: "claude lost board turn",
+        real: "\"args\": cfg.execute_args(),\n            }",
+        wrong: "\"args\": AgentConfig { board_turn: None, ..cfg.clone() }.execute_args(),\n            }",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B44agy",
+        desc: "drop the turn from agy MCP",
+        file: AGENT,
+        test_filter: "agent::tests::board_turn_env_and_execute_args_round_trip_for_all_clis",
+        expected_reason: "agy lost board turn",
+        real: "\"args\": cfg.execute_args(),\n                \"tools\":",
+        wrong: "\"args\": AgentConfig { board_turn: None, ..cfg.clone() }.execute_args(),\n                \"tools\":",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B44codex",
+        desc: "drop the turn from Codex MCP",
+        file: AGENT,
+        test_filter: "agent::tests::board_turn_env_and_execute_args_round_trip_for_all_clis",
+        expected_reason: "codex lost board turn",
+        real: "serde_json::to_string(&cfg.execute_args())?",
+        wrong: "serde_json::to_string(&AgentConfig { board_turn: None, ..cfg.clone() }.execute_args())?",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B44inkling",
+        desc: "drop the turn from Inkling execution",
+        file: AGENT,
+        test_filter: "agent::tests::inkling_agent_loop_forwards",
+        expected_reason: "run_inkling_agent_loop must forward cfg.board_turn",
+        real: "agent, vsock, args, false, cfg.board_turn)",
+        wrong: "agent, vsock, args, false, None)",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B44shell",
+        desc: "drop the turn from shell execution",
+        file: AGENT,
+        test_filter: "agent::tests::board_turn_env_and_execute_args_round_trip_for_all_clis",
+        expected_reason: "shell lost board turn",
+        real: "let mut args = self.execute_args();",
+        wrong: "let mut args = Self { board_turn: None, ..self.clone() }.execute_args();",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B45",
+        desc: "treat a truncated body as a complete frame",
+        file: BOARD_HOST,
+        test_filter: "board_host::tests::board_serve_truncated",
+        expected_reason: "truncated frame received a reply",
+        real: "body.truncate(MAX_BODY_BYTES as usize);\n            WireReadOutcome::Disconnected { header, body }",
+        wrong: "body.truncate(MAX_BODY_BYTES as usize);\n            WireReadOutcome::Frame { header, body }",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B46",
+        desc: "hold the WAL lock while writing a reply",
+        file: BOARD_HOST,
+        test_filter: "board_host::tests::board_serve_drops_flock",
+        expected_reason: "flock on board.wal must be dropped BEFORE writing reply bytes",
+        real: "let res = wal.handle_wire_frame(&cfg.member, &header, &body);",
+        wrong: "let res = wal.handle_wire_frame(&cfg.member, &header, &body);\n                    if let Ok(d) = &res {\n                        before_reply();\n                        return write_reply_bytes(&mut stream, &d.reply_header, &d.reply_body);\n                    }",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B47",
+        desc: "accept a shorter observed prefix as complete",
+        file: COMPUTER,
+        test_filter: "run_plan::machine_tests::normal_close_requires_every_prompt",
+        expected_reason: "published incomplete member evidence",
+        real: "expected.get(a).and_then(Value::as_u64) == Some(reqs.len() as u64)",
+        wrong: "true",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B48",
+        desc: "continue launching agents on the same member after dispatch failure",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::failed_dispatch_stops",
+        expected_reason: "issued another agent during drain",
+        real: "                                            draining_failure = true;\n                                            break;",
+        wrong: "                                            draining_failure = true;\n                                            continue;",
+        ..PLAIN
+    },
+    Mutant {
+        id: "B49",
+        desc: "release the lifecycle lock before teardown and publication",
+        file: RUN_PLAN,
+        test_filter: "run_plan::machine_tests::lifecycle_lock_covers",
+        expected_reason: "discard overlapped board finalization",
+        real: "let _group = computer::board_lifecycle_lock(&board_spec.group16)?;\n        let owner = PlanOwner",
+        wrong: "drop(computer::board_lifecycle_lock(&board_spec.group16)?);\n        let owner = PlanOwner",
+        ..PLAIN
+    },
 ];
 
 #[test]
@@ -2638,7 +2826,10 @@ fn all_mutants_killed() {
     let t_suite = Instant::now();
     let check_verus = env::var("LAB_MUTANTS_VERUS").as_deref() == Ok("1");
     let only = env::var("LAB_MUTANTS_ONLY").unwrap_or_default();
-    let chosen = |m: &&Mutant| only.is_empty() || only.split(',').any(|id| id == m.id);
+    // B44 selects the guest plus five independently compiled CLI regressions.
+    let chosen = |m: &&Mutant| only.is_empty() || only.split(',').any(|id| {
+        id == m.id || (id == "B44" && m.id.starts_with("B44"))
+    });
     let every = [
         CORE_AND_ENGINE_MUTANTS,
         RECOVERY_MUTANTS,

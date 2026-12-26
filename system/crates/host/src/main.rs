@@ -114,6 +114,10 @@ fn main() {
         eprintln!("{who}: {e}");
         let code = if !is_lab && run_plan::is_config_error(&e) {
             run_plan::EX_CONFIG
+        } else if !is_lab && args.first().is_some_and(|a| a == "board-op")
+            && e.kind() == io::ErrorKind::InvalidData
+        {
+            65 // EX_DATAERR: distinguish bad input from helper/I/O failures
         } else {
             1
         };

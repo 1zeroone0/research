@@ -158,12 +158,12 @@ enum WireReadOutcome {
 /// Header (`<= 1024 B`) is parsed via `parse_wire_request_header` BEFORE reading any body bytes
 /// (`<= 65536 B`), guaranteeing `TooLarge`, spoofed `from`, duplicate keys, or invalid JSON never
 /// read past the header buffer.
-fn read_wire_request(stream: impl Read) -> WireReadOutcome {
-    let mut reader = BufReader::with_capacity(MAX_BOARD_HEADER_BYTES, stream);
+fn read_wire_request(mut stream: impl Read) -> WireReadOutcome {
+    // Limit the underlying read, not just the bytes returned by BufRead. Even a
+    // short rejected header can be followed immediately by queued body bytes.
     let mut header = Vec::with_capacity(256);
-    if reader
-        .by_ref()
-        .take(MAX_BOARD_HEADER_BYTES as u64)
+    let bounded = stream.by_ref().take(MAX_BOARD_HEADER_BYTES as u64);
+    if BufReader::with_capacity(1, bounded)
         .read_until(b'\n', &mut header)
         .is_err()
     {
@@ -208,7 +208,7 @@ fn read_wire_request(stream: impl Read) -> WireReadOutcome {
 
     debug_assert!(expected_body_bytes <= MAX_BODY_BYTES);
     let mut body = Vec::with_capacity(expected_body_bytes as usize);
-    match reader
+    match stream
         .by_ref()
         .take(expected_body_bytes)
         .read_to_end(&mut body)
@@ -485,6 +485,19 @@ impl WalStore for ReadOnlyFileWalStore {
 // ============================================================================
 // Unprivileged `lab-host board-op ...` subcommands & `exec_board_op` wrapper
 // ============================================================================
+
+pub(crate) fn wal_stamp(meta: &fs::Metadata) -> (u64, u64, u64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec())
+}
+
+/// Recovery barrier for a previously inspected, authorized board.
+pub(crate) fn sync_board(dir: &str, insp: &Value) -> io::Result<()> {
+    let attempt = insp["attempt"].as_u64().ok_or_else(|| invalid_data_error("missing attempt"))?;
+    let group = insp["group"].as_str().ok_or_else(|| invalid_data_error("missing group"))?;
+    exec_board_op(&["sync", dir, &attempt.to_string(), group], None)?;
+    Ok(())
+}
 
 fn parse_attempt(s: &str) -> io::Result<u64> {
     let n = s
@@ -845,6 +858,17 @@ fn run_board_op_io(args: &[&str], stdin: impl Read, stdout: impl Write) -> io::R
                 }),
             )
         }
+        ["sync", dir, attempt_s, group_hex] => {
+            // Unlike inspect, open_kvm_with_fold takes LOCK_EX, checks Open, repairs
+            // an interrupted live tail and syncs even a complete, clean prefix.
+            let wal = BoardWal::open_kvm_with_fold(
+                Path::new(dir), BoardMode::KvmLive, parse_attempt(attempt_s)?,
+                &parse_group_hex(group_hex)?, &mut BoardFold::default(),
+            )?;
+            lab_primitives::io::fsync_dir(Path::new(dir))?;
+            drop(wal);
+            emit_json_line(stdout, &json!({"ok": true}))
+        }
         ["inspect", dir] => {
             let dir_path = Path::new(dir);
             let meta = fs::symlink_metadata(dir_path)?;
@@ -872,15 +896,24 @@ fn run_board_op_io(args: &[&str], stdin: impl Read, stdout: impl Write) -> io::R
             };
             let wal_seq = wal.next_seq();
             let ready_members = wal.ready_members();
+            let open = BoardWalEvent::Open {
+                trust: wal.trust(), attempt, config: wal.config().clone(),
+                bindings: wal.bindings().clone(),
+            }.to_value();
+            let stamp = wal_stamp(&wal.store().file.metadata()?);
             let mut members_map = Map::new();
             for (idx, name) in wal.spec().member_names.iter().enumerate() {
                 let st = wal.core().member_state(idx);
                 let run = wal.bindings().runs.get(name).cloned();
+                let expected: Map<String, Value> = wal.config().members[idx].agents.iter()
+                    .map(|a| (a.name.clone(), json!(a.max_requests.min(st.completed_turns))))
+                    .collect();
                 members_map.insert(
                     name.clone(),
                     json!({
                         "active_turn": st.active_turn,
                         "granted_turn": st.completed_turns,
+                        "expected": expected,
                         "issued_mask": st.issued_mask as u64,
                         "retired": st.retired,
                         "run": run,
@@ -900,6 +933,8 @@ fn run_board_op_io(args: &[&str], stdin: impl Read, stdout: impl Write) -> io::R
                     "root": root,
                     "wal_seq": wal_seq,
                     "ready_members": ready_members,
+                    "config": open["config"],
+                    "wal_stamp": stamp,
                     "members": Value::Object(members_map),
                 }),
             )
@@ -937,7 +972,7 @@ fn run_board_op_io(args: &[&str], stdin: impl Read, stdout: impl Write) -> io::R
             )
         }
         _ => Err(io_error(
-            "usage: lab-host board-op open|grant-opening|grant|issue|finish|close|inspect|verify ...",
+            "usage: lab-host board-op open|grant-opening|grant|issue|finish|close|inspect|sync|verify ...",
         )),
     }
 }
@@ -1019,15 +1054,17 @@ fn exec_board_op_with_bin(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let op = args.first().copied().unwrap_or("");
-        return Err(io_error(format!(
-            "board-op {op} failed ({}): {}",
-            output.status,
-            stderr.trim()
-        )));
+        let why = format!("board-op {op} failed ({}): {}", output.status, stderr.trim());
+        return Err(if output.status.code() == Some(65) {
+            invalid_data_error(why)
+        } else {
+            io_error(why)
+        });
     }
     let stdout = std::str::from_utf8(&output.stdout)
-        .map_err(|e| invalid_data_error(format!("board-op stdout not UTF-8: {e}")))?;
-    parse_strict_json(stdout.trim())
+        .map_err(|e| io_error(format!("board-op stdout not UTF-8: {e}")))?;
+    // A broken helper reply is not proof of corrupt storage.
+    parse_strict_json(stdout.trim()).map_err(|e| io_error(format!("bad board-op response: {e}")))
 }
 
 /// Runs a `board-op` subcommand via the current `lab-host` executable, dropping root privileges
@@ -1379,7 +1416,7 @@ mod tests {
         };
         handle_board_stream_with_hook(&mut cs, &cfg, &fold, || {}).unwrap();
         assert!(
-            read_count.load(Ordering::SeqCst) <= MAX_BOARD_HEADER_BYTES,
+            read_count.load(Ordering::SeqCst) == spoof_hdr.len(),
             "spoofed `from` must never read body (read {} bytes)",
             read_count.load(Ordering::SeqCst)
         );
@@ -1400,7 +1437,7 @@ mod tests {
         };
         handle_board_stream_with_hook(&mut cs2, &cfg, &fold, || {}).unwrap();
         assert!(
-            read_count2.load(Ordering::SeqCst) <= MAX_BOARD_HEADER_BYTES,
+            read_count2.load(Ordering::SeqCst) == big_hdr.len(),
             "oversize body must never be read (read {} bytes)",
             read_count2.load(Ordering::SeqCst)
         );
@@ -1433,6 +1470,17 @@ mod tests {
         assert_eq!(dup_reply["error"], "invalid");
 
         assert!(verify_board_dir(&dir, None).unwrap().ok);
+    }
+
+    #[test]
+    fn fragmented_header_cannot_consume_queued_body() {
+        let mut input = io::Cursor::new(b"bad json\nbody".to_vec());
+        let mut fragmented = (&b"{"[..]).chain(&mut input);
+        assert!(matches!(read_wire_request(&mut fragmented), WireReadOutcome::Frame { .. }));
+        assert_eq!(input.position(), 9);
+        let mut truncated = io::Cursor::new(vec![b'x'; MAX_BOARD_HEADER_BYTES + 5]);
+        read_wire_request((&b"{"[..]).chain(&mut truncated));
+        assert_eq!(truncated.position() as usize, MAX_BOARD_HEADER_BYTES - 1);
     }
 
     #[test]
@@ -1479,8 +1527,10 @@ mod tests {
         .unwrap();
         c2.write_all(&hdr).unwrap();
         c2.write_all(b"0123456789").unwrap();
-        drop(c2);
+        c2.shutdown(std::net::Shutdown::Write).unwrap();
         handle_board_connection(&s2, &cfg, &fold).unwrap();
+        drop(s2);
+        assert_eq!(c2.read(&mut [0]).unwrap(), 0, "truncated frame received a reply");
 
         // 3. Immediate 0-byte EOF.
         let (c3, s3) = UnixStream::pair().unwrap();
@@ -1495,7 +1545,7 @@ mod tests {
         // WAL lines record `reply: null` and `result: {"error":"invalid","kind":"refused"}`,
         // and full offline verification succeeds cleanly (including the 10-byte partial body CAS).
         let wal_txt = fs::read_to_string(dir.join("board.wal")).unwrap();
-        assert_eq!(wal_txt.matches("\"reply\":null").count(), 3);
+        assert_eq!(wal_txt.matches("\"reply\":null").count(), 3, "truncated frame received a reply");
         let v = verify_board_dir(&dir, None).unwrap();
         assert!(v.ok);
         assert_eq!(v.publications, 0);
@@ -1903,6 +1953,14 @@ mod tests {
         assert_eq!(ver_torn["ok"], false);
         assert_eq!(ver_torn["status"], "torn_tail");
         assert_eq!(ver_torn["truncated_tail_bytes"], 9);
+        let mut foreign = insp_torn.clone();
+        foreign["attempt"] = json!(3);
+        assert!(sync_board(torn_s, &foreign).is_err());
+        assert_eq!(fs::read(&torn_wal).unwrap(), torn_bytes);
+        sync_board(torn_s, &insp_torn).unwrap();
+        assert_eq!(fs::metadata(&torn_wal).unwrap().len(), torn_bytes.len() as u64 - 9);
+        sync_board(dir_s, &insp_closed).unwrap();
+        assert_eq!(insp_closed["wal_stamp"], json!(wal_stamp(&dir.join("board.wal").metadata().unwrap())));
 
         // 6. Subprocess wrapper `exec_board_op_with_bin` pipes stdin, parses JSON stdout,
         //    and propagates non-zero stderr cleanly.

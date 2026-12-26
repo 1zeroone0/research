@@ -324,6 +324,31 @@ fn start_runs_batch_rolls_back_all_members_atomically_on_second_start_failure() 
 }
 
 #[test]
+fn failed_rollback_keeps_retry_handle() {
+    for batch in [true, false] {
+        let m = Machine::new(module_path!());
+        does(&m, "create 1", "r0001");
+        does(&m, "create 2", "r0002");
+        let fail = if batch { "r0002" } else { "r0001" };
+        m.write("rules", &format!(r#"before() {{ case "$line" in
+            "systemctl start computer@{fail}") touch on/net@{fail}; exit 1 ;;
+            "systemctl stop computer@r0001") exit 1 ;;
+        esac; }}"#));
+        let command = if batch { "start-batch aaaa1111bbbb2222 r0001,r0002" } else { "start r0001" };
+        let result = m.lab_host(command);
+        assert!(!result.ok && result.text.contains("rollback of r0001 failed"), "{result:?}");
+        assert!(m.path("on/net@r0001").exists());
+        assert!(m.path("run/lab/r0001").exists(), "failed rollback lost runtime marker");
+        if batch {
+            assert!(m.path("run/systemd/system/board-port@r0001.service.d/board.conf").exists());
+        }
+        m.write("rules", "");
+        does(&m, "stop r0001", "stopped");
+        assert!(m.list("on").is_empty() && m.list("run/lab").is_empty());
+    }
+}
+
+#[test]
 fn board_port_dropin_is_written_coalesced_and_removed_on_stop_run() {
     let m = Machine::new(module_path!());
     does(&m, "create 1", "r0001");

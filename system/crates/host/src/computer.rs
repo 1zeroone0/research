@@ -155,6 +155,15 @@ fn lock_op(file: File, op: libc::c_int) -> io::Result<Option<Flock>> {
     }
 }
 
+/// Stable across board directory creation and discard/rename. Take before the lab lock.
+pub(crate) fn board_lifecycle_lock(group16: &str) -> io::Result<impl Drop> {
+    if !is_valid_hex16(group16) {
+        return Err(invalid_data_error("invalid board lock key"));
+    }
+    lock_file(&state_path(&format!(".board-{group16}.lock")), 0)?
+        .ok_or_else(|| io_error("a blocking lock was refused"))
+}
+
 /// Acquires the global `/srv/lab/.lock` exclusive flock. Every launch needs it, so hold it briefly;
 /// `lab snapshot` and `lab archive` can't, and hold it for as long as they copy.
 pub fn acquire_lab_lock() -> io::Result<impl Drop> {
@@ -285,6 +294,35 @@ pub struct ComputerRun {
 }
 
 impl ComputerRun {
+    pub(crate) fn model_mismatches(&self) -> Vec<crate::run_plan::ClaudeModelMismatch> {
+        crate::run_plan::detect_claude_model_mismatches(
+            Path::new(LAB_STATE_ROOT), &self.run, &self.definition, &self.agents,
+        )
+    }
+
+    pub(crate) fn models_verified(&self) -> bool {
+        self.model_mismatches().iter()
+            .all(|m| !crate::agent::requires_model_verification(&m.requested_model))
+    }
+
+    /// On Normal Close, every eligible agent had exactly one successful Issue
+    /// per grant through its declared limit. A contiguous prompt prefix is not proof.
+    pub(crate) fn complete_for_board(&self, member: &Value) -> bool {
+        self.has_board_requests(member) && self.requests_succeeded()
+    }
+
+    pub(crate) fn requests_succeeded(&self) -> bool {
+        self.agents.values().flatten().all(|r| *r == RequestState::Finished)
+    }
+
+    pub(crate) fn has_board_requests(&self, member: &Value) -> bool {
+        let Some(expected) = member["expected"].as_object() else { return false };
+        member["run"] == self.run && !self.active && expected.len() == self.agents.len()
+            && self.agents.iter().all(|(a, reqs)| {
+                expected.get(a).and_then(Value::as_u64) == Some(reqs.len() as u64)
+            })
+    }
+
     /// Returns true iff every declared agent received all of its requests and every request exited 0.
     pub fn is_complete(&self) -> bool {
         self.agents.iter().all(|(a, reqs)| {
@@ -991,85 +1029,73 @@ pub(crate) fn board_member_binding(definition: &Value) -> Option<(String, String
     Some((group_hex[..16].to_owned(), group_hex.to_owned(), member.to_owned()))
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct VerifiedClosedBoard {
-    pub group_hex: String,
-    pub runs: BTreeMap<String, String>,
+/// Read-only status snapshot. Inheritance additionally syncs and checks every bound run.
+fn verify_closed_normal_board(group16: &str) -> io::Result<Option<Value>> {
+    let board_dir = state_path("boards").join(group16);
+    if !board_dir.join("board.wal").try_exists()? {
+        return Ok(None);
+    }
+    let dir = path_to_str(&board_dir)?;
+    let insp = exec_board_op(&["inspect", dir], None)?;
+    if insp["closed"] != true || insp["had_failure"] != false {
+        return Ok(None);
+    }
+    let verified = exec_board_op(&["verify", dir], None)?;
+    Ok((verified["ok"] == true && verified["status"] == "closed"
+        && verified["close_reason"] == "normal" && verified["root"] == insp["root"])
+        .then_some(insp))
 }
 
-/// Strictly verifies via privilege-separated `board-op verify` + `board-op inspect` that
-/// `/srv/lab/boards/<group16>` is a clean `Closed(Normal)` board and returns its verified full
-/// group digest and bound `member -> run` table. Root never parses WAL/CAS bytes in-process.
-pub(crate) fn verify_closed_normal_board(group16: &str) -> io::Result<Option<VerifiedClosedBoard>> {
-    if !is_valid_hex16(group16) {
-        return Ok(None);
+/// The caller holds the lab lock. Resolve the original member CIDs from the
+/// owning plan, not from possibly replaced manifests or observed prompt counts.
+fn board_parent_complete(run: &str, group16: &str, member: &str) -> io::Result<bool> {
+    use lab_engine::engine::{CostModel, NodeKind, PlanIndex};
+    let Some(insp) = verify_closed_normal_board(group16)? else { return Ok(false) };
+    if insp["members"][member]["run"] != run {
+        return Ok(false);
     }
-    let board_dir = state_path("boards").join(group16);
-    if !board_dir.join("board.wal").exists() {
-        return Ok(None);
+    let runs = state_path("runs");
+    let Some(owner) = PlanOwner::read(&runs.join(run))? else { return Ok(false) };
+    if !is_valid_hex16(&owner.plan_id) || insp["attempt"] != owner.attempt {
+        return Ok(false);
     }
-    let dir_str = path_to_str(&board_dir)?;
-    let verified = match exec_board_op(&["verify", dir_str], None) {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
-    if verified["ok"] != Value::Bool(true)
-        || verified["status"].as_str() != Some("closed")
-        || verified["close_reason"].as_str() != Some("normal")
-    {
-        return Ok(None);
-    }
-    let insp = match exec_board_op(&["inspect", dir_str], None) {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
-    if insp["closed"] != Value::Bool(true) || insp["had_failure"] == Value::Bool(true) {
-        return Ok(None);
-    }
-    let Some(group_hex) = insp["group"].as_str().filter(|g| {
-        decode_hex_32(g).is_some() && g.starts_with(group16)
-    }) else {
-        return Ok(None);
-    };
-    let mut runs = BTreeMap::new();
-    if let Some(members) = insp["members"].as_object() {
-        for (m, mv) in members {
-            if let Some(run_name) = mv["run"].as_str().filter(|r| is_valid_run_name(r)) {
-                runs.insert(m.clone(), run_name.to_owned());
-            }
+    let path = state_path("plans").join(format!("{}.json", owner.plan_id));
+    let plan = PlanIndex::from_plan_value(&serde_json::from_reader(open_regular_nofollow(&path)?)?, &CostModel::default())?;
+    let Some(NodeKind::Board(spec)) = plan.node_kinds.get(owner.node) else { return Ok(false) };
+    let names = crate::run_plan::extract_bound_member_runs(&insp, spec)?;
+    crate::board_host::sync_board(path_to_str(&state_path("boards").join(group16))?, &insp)?;
+    for (m, r) in names {
+        let dir = runs.join(&r);
+        if lab::has_runtime_dir(&r) || dir.join("discarded").try_exists()? {
+            return Ok(false);
+        }
+        let c = inspect_run_with_units(&r, &BTreeSet::new())?;
+        if computer_id(&c.definition) != spec.members[&m] || !c.complete_for_board(&insp["members"][&m])
+            || !c.models_verified() || !evidence::is_as_sealed(&dir)?
+        {
+            return Ok(false);
         }
     }
-    Ok(Some(VerifiedClosedBoard {
-        group_hex: group_hex.to_owned(),
-        runs,
-    }))
+    Ok(true)
 }
 
 /// Returns structured status for every non-discarded computer run. One is "active" once it can be
 /// used: it has started, and agents may connect to it.
 pub fn collect_runs_status() -> io::Result<Value> {
     let _lock = acquire_lab_lock()?;
-    let mut verified_boards: BTreeMap<String, Option<VerifiedClosedBoard>> = BTreeMap::new();
+    let mut verified_boards: BTreeMap<String, Option<Value>> = BTreeMap::new();
     Ok(list_runs()?
         .into_iter()
         .map(|(id, c)| {
             let dir = state_path("runs").join(&c.run);
-            let board_closed_normal =
-                if let Some((group16, group_hex, member)) = board_member_binding(&c.definition) {
-                    let cached = if let Some(found) = verified_boards.get(&group16) {
-                        found.as_ref()
-                    } else {
-                        let verified = verify_closed_normal_board(&group16).ok().flatten();
-                        verified_boards.insert(group16.clone(), verified);
-                        verified_boards.get(&group16).and_then(Option::as_ref)
-                    };
-                    cached.is_some_and(|b| {
-                        b.group_hex == group_hex
-                            && b.runs.get(&member).map(String::as_str) == Some(c.run.as_str())
-                    })
-                } else {
-                    false
-                };
+            let board_expected = board_member_binding(&c.definition)
+                .and_then(|(group16, group, member)| {
+                    let insp = verified_boards.entry(group16.clone())
+                        .or_insert_with(|| verify_closed_normal_board(&group16).ok().flatten())
+                        .as_ref()?;
+                    let mv = &insp["members"][&member];
+                    (insp["group"] == group && mv["run"] == c.run).then(|| mv["expected"].clone())
+                });
             let agents: Map<String, Value> = c
                 .agents
                 .iter()
@@ -1083,8 +1109,8 @@ pub fn collect_runs_status() -> io::Result<Value> {
                             &dir.join(format!("conversations/{a}/{}.jsonl", reqs.len())),
                         )
                     };
-                    let asked = if board_closed_normal {
-                        reqs.len()
+                    let asked = if let Some(n) = board_expected.as_ref().and_then(|v| v[a].as_u64()) {
+                        n as usize
                     } else {
                         c.definition["agents"][a]["requests"]
                             .as_array()
@@ -1348,15 +1374,8 @@ fn find_parent(
             let run = find(p)?
                 .ok_or_else(|| io_error("the computer it inherits from does not exist"))?;
             let p = inspect_run(&run)?;
-            if let Some((group16, group_hex, member)) = board_member_binding(&p.definition) {
-                let complete = verify_closed_normal_board(&group16)?.is_some_and(|b| {
-                    b.group_hex == group_hex
-                        && b.runs.get(&member).map(String::as_str) == Some(p.run.as_str())
-                }) && p
-                    .agents
-                    .values()
-                    .flatten()
-                    .all(|r| *r == RequestState::Finished);
+            if let Some((group16, _, member)) = board_member_binding(&p.definition) {
+                let complete = board_parent_complete(&p.run, &group16, &member)?;
                 if p.active && complete {
                     let why = format!("{} is on, and is to be inherited from", p.run);
                     return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
@@ -1375,7 +1394,7 @@ fn find_parent(
                 let why = format!("{} is on, and is to be inherited from", p.run);
                 return Err(io::Error::new(io::ErrorKind::ResourceBusy, why));
             }
-            if p.active || !is_run_complete(&p) {
+            if p.active || !is_run_complete(&p) || !p.models_verified() {
                 return Err(io_error(format!(
                     "{} has not ended. Inherit from a snapshot of it instead",
                     p.run
@@ -1619,13 +1638,12 @@ pub enum Started {
 }
 
 /// Per-run start prerequisites prepared safely outside `/srv/lab/.lock`.
-/// Binds preparation to the exact `jobs/{run}/limit`, `limits.conf`, and optional `board.conf`
+/// Binds preparation to the exact `jobs/{run}/limit` and `limits.conf`
 /// payload bytes so `start_within_memory` / `start_runs_batch` never trust stale pre-lock prep.
 #[derive(Clone, Debug, Default)]
 struct PreStart {
     jobs_limit_bytes: Option<Vec<u8>>,
     limits_conf_bytes: Option<Vec<u8>>,
-    board_conf_bytes: Option<Vec<u8>>,
 }
 
 fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
@@ -1636,7 +1654,7 @@ fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// Removes a freshly created `/run/lab/{run}` directory if `start_within_memory` fails before
-/// `systemctl start computer@{run}` succeeds.
+/// any start is attempted. Once a unit might be running only stop_locked can remove it.
 struct RuntimeDirGuard {
     dir: Option<PathBuf>,
 }
@@ -1708,7 +1726,6 @@ fn prepare_start_outside_lock(
     Ok(PreStart {
         jobs_limit_bytes: Some(jobs_bytes),
         limits_conf_bytes: Some(limits_bytes),
-        board_conf_bytes: None,
     })
 }
 
@@ -1773,7 +1790,9 @@ impl BoardConfCleanupGuard {
 impl Drop for BoardConfCleanupGuard {
     fn drop(&mut self) {
         for run in &self.runs {
-            let _ = remove_board_port_dropin(run);
+            if !lab::has_runtime_dir(run) {
+                let _ = remove_board_port_dropin(run);
+            }
         }
     }
 }
@@ -1890,15 +1909,12 @@ fn write_limits_dropin_file(run_name: &str, d: &Value) -> io::Result<Vec<u8>> {
     Ok(conf_bytes)
 }
 
-fn write_board_port_dropin_file(run_name: &str, spec: &BoardPortSpec) -> io::Result<Vec<u8>> {
+/// Caller has established the run is off and holds both locks. Replace even an
+/// identical stale file, so this start owns precisely what its guard cleans up.
+fn write_board_port_dropin_file(run_name: &str, spec: &BoardPortSpec) -> io::Result<()> {
     let unit = Path::new(SYSTEMD_RUNTIME_UNITS).join(format!("board-port@{run_name}.service.d"));
     fs::create_dir_all(&unit)?;
-    let conf_path = unit.join("board.conf");
-    let conf_bytes = format_board_port_conf(spec)?.into_bytes();
-    if read_regular_nofollow(&conf_path).ok().as_deref() != Some(conf_bytes.as_slice()) {
-        write_file_atomic(&conf_path, &conf_bytes)?;
-    }
-    Ok(conf_bytes)
+    write_file_atomic(&unit.join("board.conf"), format_board_port_conf(spec)?.as_bytes())
 }
 
 /// Verifies every `(run_name, definition, optional board spec)` drop-in via `busctl`, coalescing
@@ -1946,23 +1962,10 @@ fn ensure_batch_dropins_loaded(checks: &[(&str, &Value, Option<&BoardPortSpec>)]
     Ok(())
 }
 
-fn rollback_started_unit(run_name: &str, has_board_port: bool) {
-    let unit = format!("computer@{run_name}");
-    let _ = Command::new("systemctl")
-        .args([
-            "stop",
-            &unit,
-            &format!("board-port@{run_name}.socket"),
-            &format!("board-port@{run_name}.service"),
-            &format!("queue@{run_name}.socket"),
-            &format!("queue@{run_name}"),
-            &format!("trace@{run_name}.socket"),
-            &format!("trace@{run_name}"),
-            &format!("net@{run_name}"),
-        ])
-        .status();
-    if has_board_port {
-        let _ = remove_board_port_dropin(run_name);
+fn rollback_error(start: io::Error, run: &str, stopped: io::Result<()>) -> io::Error {
+    match stopped {
+        Ok(()) => start,
+        Err(e) => io_error(format!("{start}; rollback of {run} failed: {e}")),
     }
 }
 
@@ -1994,11 +1997,9 @@ pub fn start_runs_batch(
     }
 
     let runs_dir = state_path("runs");
-    let mut board_conf_guard = BoardConfCleanupGuard::new();
 
-    // 1. Prepare jobs limits and systemd drop-ins OUTSIDE `/srv/lab/.lock`, coalescing reload.
+    // 1. Prepare only definition-derived jobs and limits outside the lab lock.
     let mut pre_map: BTreeMap<String, PreStart> = BTreeMap::new();
-    let mut pre_defs: Vec<(String, Arc<Value>, Option<&BoardPortSpec>)> = Vec::new();
     for &(run_name, board_spec) in runs {
         let run_dir = runs_dir.join(run_name);
         if run_dir.join("discarded").exists() || lab::has_runtime_dir(run_name) {
@@ -2020,29 +2021,13 @@ pub fn start_runs_batch(
         }
         let jobs_bytes = prepare_jobs_limit(run_name, &def)?;
         let limits_bytes = write_limits_dropin_file(run_name, &def)?;
-        let board_bytes = match board_spec {
-            Some(spec) => {
-                board_conf_guard.track(run_name);
-                Some(write_board_port_dropin_file(run_name, spec)?)
-            }
-            None => None,
-        };
         pre_map.insert(
             run_name.to_owned(),
             PreStart {
                 jobs_limit_bytes: Some(jobs_bytes),
                 limits_conf_bytes: Some(limits_bytes),
-                board_conf_bytes: board_bytes,
             },
         );
-        pre_defs.push((run_name.to_owned(), def, board_spec));
-    }
-    if !pre_defs.is_empty() {
-        let checks: Vec<(&str, &Value, Option<&BoardPortSpec>)> = pre_defs
-            .iter()
-            .map(|(r, d, b)| (r.as_str(), d.as_ref(), *b))
-            .collect();
-        ensure_batch_dropins_loaded(&checks)?;
     }
 
     // 2. Acquire `/srv/lab/.lock` ONCE for the whole batch: verify budgets, ownership, IPv4
@@ -2081,7 +2066,7 @@ pub fn start_runs_batch(
             let on = lab::has_runtime_dir(run_name);
             let owner = PlanOwner::read(&run_dir)?;
             let owned_by_caller =
-                by.is_none_or(|caller| owner.as_ref().is_some_and(|o| o.plan_id == caller.plan_id));
+                by.is_none_or(|caller| owner.as_ref() == Some(caller));
             if on && !owned_by_caller {
                 let whom = owner.map_or_else(|| "a person".to_owned(), |o| format!("plan {}", o.plan_id));
                 return Err(io::Error::new(
@@ -2105,7 +2090,6 @@ pub fn start_runs_batch(
         }
 
         if entries.iter().all(|e| e.on) {
-            board_conf_guard.disarm();
             started_by_us = Vec::new();
         } else {
             let any_on = entries.iter().any(|e| e.on);
@@ -2175,6 +2159,9 @@ pub fn start_runs_batch(
                 run_locks.push(l);
             }
 
+            // Only this lock holder owns drop-ins for these off runs. Drop the
+            // cleanup guard BEFORE releasing any of the sorted run locks.
+            let mut board_conf_guard = BoardConfCleanupGuard::new();
             // Revalidate jobs limits, limits.conf, and board.conf BEFORE removing any seal,
             // writing PlanOwner, sizing scratch.img, or creating /run/lab/{run}.
             let mut need_dropin_check: Vec<(&str, &Value, Option<&BoardPortSpec>)> = Vec::new();
@@ -2203,40 +2190,25 @@ pub fn start_runs_batch(
                     write_limits_dropin_file(e.run_name, &e.def)?;
                 }
 
-                let mut board_ok = true;
                 if let Some(spec) = e.board_spec {
-                    let board_path = Path::new(SYSTEMD_RUNTIME_UNITS)
-                        .join(format!("board-port@{}.service.d", e.run_name))
-                        .join("board.conf");
-                    let want_board = format_board_port_conf(spec)?.into_bytes();
-                    board_ok = !e.stopped_stale
-                        && pre.and_then(|p| p.board_conf_bytes.as_deref())
-                            == Some(want_board.as_slice())
-                        && read_regular_nofollow(&board_path).ok().as_deref()
-                            == Some(want_board.as_slice());
-                    if !board_ok {
-                        board_conf_guard.track(e.run_name);
-                        write_board_port_dropin_file(e.run_name, spec)?;
-                    }
+                    write_board_port_dropin_file(e.run_name, spec)?;
+                    board_conf_guard.track(e.run_name);
                 }
-                if !limits_ok || !board_ok {
-                    need_dropin_check.push((e.run_name, e.def.as_ref(), e.board_spec));
-                }
+                need_dropin_check.push((e.run_name, e.def.as_ref(), e.board_spec));
             }
             if !need_dropin_check.is_empty() {
                 ensure_batch_dropins_loaded(&need_dropin_check)?;
             }
 
             // Atomically start every member; roll back ALL started members on any error.
-            let mut started_guards: Vec<(&str, bool, RuntimeDirGuard)> =
-                Vec::with_capacity(to_start.len());
+            let mut started = Vec::with_capacity(to_start.len());
             for e in &to_start {
                 let run_name = e.run_name;
                 let run_dir = runs_dir.join(run_name);
                 let n = parse_run_number(run_name)?;
                 let has_board = e.board_spec.is_some();
 
-                let start_one = || -> io::Result<RuntimeDirGuard> {
+                let mut start_one = || -> io::Result<()> {
                     match fs::remove_file(run_dir.join(evidence::SEAL)) {
                         Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
                         _ => {}
@@ -2253,44 +2225,27 @@ pub fn start_runs_batch(
                     give(&scratch, "computers", "computers", 0o600)?;
                     let lines = Path::new(LAB_RUNTIME_ROOT).join(run_name);
                     fs::create_dir(&lines)?;
-                    let runtime_guard = RuntimeDirGuard::new(lines.clone());
+                    let mut runtime_guard = RuntimeDirGuard::new(lines.clone());
                     write_file_atomic(&lines.join("machine"), format_machine_env(&e.def, n).as_bytes())?;
                     give(&lines, "computers", "agents", 0o750)?;
+                    runtime_guard.disarm();
+                    started.push(run_name);
                     if has_board {
-                        if let Err(err) = exec_checked(
-                            "systemctl",
-                            ["start", &format!("board-port@{run_name}.socket")],
-                        ) {
-                            rollback_started_unit(run_name, true);
-                            return Err(err);
-                        }
+                        exec_checked("systemctl", ["start", &format!("board-port@{run_name}.socket")])?;
                     }
-                    if let Err(err) = exec_checked("systemctl", ["start", &format!("computer@{run_name}")]) {
-                        rollback_started_unit(run_name, has_board);
-                        return Err(err);
-                    }
-                    Ok(runtime_guard)
+                    exec_checked("systemctl", ["start", &format!("computer@{run_name}")])?;
+                    Ok(())
                 };
 
-                match start_one() {
-                    Ok(guard) => started_guards.push((run_name, has_board, guard)),
-                    Err(err) => {
-                        for (prev_run, prev_board, prev_guard) in started_guards.drain(..).rev() {
-                            rollback_started_unit(prev_run, prev_board);
-                            drop(prev_guard);
-                        }
-                        return Err(err);
+                if let Err(mut err) = start_one() {
+                    for run in started.into_iter().rev() {
+                        err = rollback_error(err, run, lab::stop_locked(run));
                     }
+                    return Err(err);
                 }
             }
 
-            started_by_us = started_guards
-                .iter()
-                .map(|(r, _, _)| (*r).to_owned())
-                .collect();
-            for (_, _, mut g) in started_guards {
-                g.disarm();
-            }
+            started_by_us = started.into_iter().map(str::to_owned).collect();
             board_conf_guard.disarm();
             drop(run_locks);
         }
@@ -2309,10 +2264,11 @@ pub fn start_runs_batch(
     });
     if let Some(first_err) = results.into_iter().find_map(Result::err) {
         let plan_id = by.map(|o| o.plan_id.as_str());
+        let mut err = first_err;
         for run_name in &started_by_us {
-            let _ = lab::stop_run(run_name, plan_id);
+            err = rollback_error(err, run_name, lab::stop_run(run_name, plan_id));
         }
-        return Err(first_err);
+        return Err(err);
     }
     Ok(Started::On)
 }
@@ -2463,23 +2419,10 @@ fn start_within_memory(
     let mut runtime_guard = RuntimeDirGuard::new(lines.clone());
     write_file_atomic(&lines.join("machine"), format_machine_env(d, n).as_bytes())?;
     give(&lines, "computers", "agents", 0o750)?;
-    if let Err(err) = exec_checked("systemctl", ["start", &unit]) {
-        // Roll back any partially-started Requires= units while holding both the lab lock and
-        // per-run lock; `runtime_guard` removes `/run/lab/{run}` on return.
-        let _ = Command::new("systemctl")
-            .args([
-                "stop",
-                &unit,
-                &format!("queue@{run_name}.socket"),
-                &format!("queue@{run_name}"),
-                &format!("trace@{run_name}.socket"),
-                &format!("trace@{run_name}"),
-                &format!("net@{run_name}"),
-            ])
-            .status();
-        return Err(err);
-    }
     runtime_guard.disarm();
+    if let Err(err) = exec_checked("systemctl", ["start", &unit]) {
+        return Err(rollback_error(err, run_name, lab::stop_locked(run_name)));
+    }
     Ok(Started::On)
 }
 
