@@ -65,8 +65,8 @@ Reproducible via [system/hosts/mac/bench.py](system/hosts/mac/bench.py) (except 
 | Verus proofs (`crates/rules`) | `184` | `RequestTable`, `PlanCore`, `BoardCore`, and `on::start` safety + two-run board noninterference (`0` escapes) | Pure sans-I/O state machines only; WAL fsync, `flock`, CAS hashes, Kahn DAG check, and kernel/VM isolation are outside Verus |
 | Deterministic simulation (`crates/engine`) | `10,000` board / `500` plan default | Torn-WAL recovery, replay equivalence, resource/budget conservation, and post-fault liveness | In-memory fault stores & simulated host (`LAB_SIM_SEEDS=10000` scales plan DST to 10k); no Btrfs, `flock`, or `systemd` |
 | Exhaustive board schedules (`crates/engine`) | `602` | Concrete lockstep equivalence between abstract model and `BoardCore` (`0` swallowed late posts) | Fixed 2-peer, `KvmLive`, 2-turn, no-fault instance only |
-| Killed mutants (`LAB_MUTANTS_VERUS=1`) | `150` | Hand-planted regressions fail for intended reasons (`29` Verus + `121` tests; `133` prod, `5` unused-by-host, `12` ref model; `51` macOS-only) | Curated regressions; `0` planted in `guest`, `agent.rs`, `lab_board.rs`, `trace.bpf.c`, or Python runners |
-| Live isolation & eBPF canaries (`tests/`) | `20` boundary + `5` plans + `8` equiv + `45` Seatbelt | Nested KVM/Btrfs/`nftables`/eBPF confinement, crash sealing, StrictFresh non-leak, and Mac sandbox | QEMU NixOS test VMs with `fake-claude.py` (real CLI confinement in opt-in `tests/clis.py`); enumerated vectors, not kernel/CH proofs |
+| Killed mutants (`LAB_MUTANTS_VERUS=1`) | `175` | Hand-planted regressions fail for intended reasons (`29` Verus + `146` tests; `158` prod, `5` unused-by-host, `12` ref model; includes `guest`, `agent.rs`, `B37–B56`) | Curated regressions; `0` planted in `lab_board.rs`, `trace.bpf.c`, or Python runners |
+| Live isolation & eBPF canaries (`tests/`) | `20` boundary + `boundary-board` + `5` plans + `8` equiv + `45` Seatbelt | Nested KVM/Btrfs/`nftables`/eBPF confinement, `KvmLive` + human-member board lifecycle, crash sealing, StrictFresh non-leak, and Mac sandbox | QEMU NixOS test VMs with `fake-claude.py` (real CLI confinement in opt-in `tests/clis.py`); enumerated vectors, not kernel/CH proofs |
 
 ## Layout
 
@@ -84,6 +84,6 @@ cargo clean -p rules && cargo verus verify -p rules
 ```
 
 ```sh
-system/hosts/mac/run.sh NAME[/STAGE] [go]        # preview or run on the Linux host
+system/hosts/mac/run.sh NAME[/STAGE] [go|chat]   # review immutable plan, submit, or attach to a human-enabled board room
 cd system && tests/run.sh && python3 tests/inkling.py
 ```
