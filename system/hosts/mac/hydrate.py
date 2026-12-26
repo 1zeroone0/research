@@ -173,13 +173,16 @@ def mac_collector_status(repo: pathlib.Path = REPO) -> str:
                 if line.endswith(svc):
                     pid = line.split()[0]
                     running.append(f"{svc}({'pid ' + pid if pid != '-' else 'scheduled'})")
+        svc_str = ", ".join(running) if running else "none"
+    else:
+        svc_str = "unknown (launchctl blocked)"
     sync = "pre-deploy (needs deploy.sh)"
     if installed.is_file() and built.is_file():
         same = installed.stat().st_size == built.stat().st_size and installed.read_bytes() == built.read_bytes()
         sync = "current" if same else "stale (needs deploy/setup.sh)"
     elif installed.is_file():
         sync = "installed"
-    return f"{', '.join(running) if running else 'none'}; binary {sync}"
+    return f"{svc_str}; binary {sync}"
 
 
 def minis_live_state() -> dict[str, Any]:
@@ -643,7 +646,12 @@ def build_context(repo: pathlib.Path = REPO, home: pathlib.Path | None = None) -
         for pname in exp["saved_plans"]:
             pid = pname.removesuffix(".json").rsplit("-", 1)[-1]
             live = plan_ids_on_minis.get(pid)
-            status = f"on minis ({live.get('on', 'recorded')})" if live else "not launched yet"
+            if live:
+                status = f"on minis ({live.get('on', 'recorded')})"
+            elif minis.get("reachable"):
+                status = "not launched yet"
+            else:
+                status = "unknown (minis unreachable)"
             lines.append(f"  plan {pname}: {status}")
     if runs:
         lines.append("Latest Mac data/runs: " + ", ".join(runs))
@@ -846,7 +854,19 @@ def _selftest() -> int:
         codex_db.write_bytes(b"not a sqlite database")
         assert {s["cli"] for s in recent_collaborator_sessions(repo, home=home, limit=6, budget_s=1.0)} == {"claude", "agy"}
 
-    print("OK: principles parity/leak check + active_experiments + inkling/quota + 3-CLI session hydration passed")
+    # 5. All 3 repo-local CLI SessionStart hooks are present and invoke hydrate.py.
+    for rel, needle in (
+        (".claude/settings.json", "hydrate.py --format plain"),
+        (".codex/hooks.json", "hydrate.py --format plain"),
+        (".agents/hooks.json", "hydrate.py --format agy"),
+    ):
+        hp = REPO / rel
+        assert hp.is_file(), f"missing CLI hook config: {rel}"
+        raw = hp.read_text(encoding="utf-8")
+        json.loads(raw)
+        assert needle in raw, f"{rel} does not invoke {needle!r}"
+
+    print("OK: principles parity/leak check + active_experiments + inkling/quota + 3-CLI session hydration + hook wiring passed")
     return 0
 
 
