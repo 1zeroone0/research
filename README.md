@@ -41,12 +41,12 @@ Core stack: **Nix/NixOS**, **Cloud Hypervisor/KVM**, **Btrfs**, **Rust/Verus** (
 
 ## Performance
 
-Reproducible via [system/hosts/mac/bench.py](system/hosts/mac/bench.py) (except the 16-VM fan-out row, measured on a 20-vCPU host VM at commit `f8bdc86` prior to `24403c9`):
+Reproducible via [system/hosts/mac/bench.py](system/hosts/mac/bench.py) (`--mode fanout --count 16 --go` measured on live `minis` at `ec6c610`, 2 replicates):
 
 | Metric | Value |
 |---|---:|
 | VM boot to first exec (post-disk-build, shell VM) | `0.60 s` |
-| 16-VM fan-out to first ask (disk-build + boot + ask, `f8bdc86`) | `8.6 s` |
+| 16-VM fan-out to first exec (disk-build + boot + exec, 2 reps; full plan `4.44 s`) | `2.97–3.46 s` |
 | CoW checkpoint clone (`19.5 GB`) | `14.2 ms` |
 | Btrfs evidence seal (`1,638` runs) | `55 ms` |
 | eBPF drops (`260k` events / 10k-exec burst) | `0` |

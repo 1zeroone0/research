@@ -17,6 +17,7 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
 import hashlib
 import json
@@ -1024,7 +1025,7 @@ def summarize_fanout_observations(raw: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-_REMOTE_FANOUT_SCRIPT = r"""import json, os, subprocess, sys, time
+_REMOTE_FANOUT_SCRIPT = r"""import io, json, os, subprocess, sys, tarfile, time
 from pathlib import Path
 
 payload = json.loads(sys.stdin.read())
@@ -1034,7 +1035,7 @@ plan_id = payload["id"]
 count = len(target_ids)
 keep_runs = bool(payload.get("keep_runs", False))
 timeout_s = float(payload.get("timeout_s", 180.0))
-lab_bin = payload.get("lab_bin", "/run/current-system/sw/bin/lab")
+lab_cmd = ["sudo", "-n", payload.get("lab_bin", "/run/current-system/sw/bin/lab")]
 runs_root = Path("/srv/lab/runs")
 plans_root = Path("/srv/lab/plans")
 
@@ -1057,12 +1058,11 @@ error = None
 plan_complete_s = None
 discarded = False
 try:
-    sub = sh([lab_bin, "run"], inp=plan_json)
+    sub = sh(lab_cmd + ["run"], inp=plan_json)
     if sub.returncode != 0:
         raise RuntimeError(f"lab run failed ({sub.returncode}): {sub.stderr.strip()}")
     deadline = t0 + timeout_s
     while time.monotonic() < deadline:
-        now = time.monotonic() - t0
         for ent in runs_root.iterdir():
             name = ent.name
             if not name.startswith("r") or name in seen_dirs:
@@ -1088,18 +1088,8 @@ try:
                     "finished_s": None,
                     "boot_to_exec_s": None,
                 }
-        for v in vms.values():
-            ent = Path(v["dir"])
-            if v["first_ask_s"] is None:
-                pr = ent / "conversations" / "main" / "1-prompt.txt"
-                if pr.is_file():
-                    v["first_ask_s"] = max(0.0, pr.stat().st_mtime - t0_wall)
-            if v["finished_s"] is None:
-                ex = ent / "trace" / "main" / "main-1.exit"
-                if ex.is_file():
-                    v["finished_s"] = max(0.0, ex.stat().st_mtime - t0_wall)
         plan_on = (plans_root / f"{plan_id}.on").exists()
-        if not plan_on and len(vms) == count and all(v["finished_s"] is not None for v in vms.values()):
+        if not plan_on and len(vms) == count:
             st = sh(["systemctl", "-q", "is-active", f"plan@{plan_id}"])
             if st.returncode != 0:
                 plan_complete_s = time.monotonic() - t0
@@ -1108,25 +1098,55 @@ try:
     else:
         error = f"timeout after {timeout_s}s ({len(vms)}/{count} created)"
 
-    # Parse exact first kernel exec timestamp per VM after completion.
+    # Read exact timestamps from sealed run archives via passwordless `lab archive <run>`
+    # (trace/ and conversations/ are owned by agents:agents, not world-readable by engineer).
     for v in vms.values():
-        kf = Path(v["dir"]) / "trace" / "kernel.txt"
-        if kf.is_file():
-            for line in kf.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line and line[0].isdigit():
-                    tok = line.split(" ", 1)[0]
-                    if tok.isdigit() and len(tok) >= 18:
-                        v["boot_to_exec_s"] = round(int(tok) / 1e9 - v["created_epoch"], 3)
-                        break
+        ar = subprocess.run(lab_cmd + ["archive", v["run"]], capture_output=True)
+        if ar.returncode != 0:
+            continue
+        dec = subprocess.run(["zstd", "-dc"], input=ar.stdout, capture_output=True)
+        if dec.returncode != 0:
+            continue
+        with tarfile.open(fileobj=io.BytesIO(dec.stdout)) as tf:
+            prompt_mtime = None
+            exit_mtime = None
+            first_k_ns = None
+            last_k_ns = None
+            for ti in tf.getmembers():
+                nm = ti.name.lstrip("./")
+                if nm.endswith("conversations/main/1-prompt.txt"):
+                    prompt_mtime = float(ti.mtime)
+                elif nm.endswith("trace/main/main-1.exit"):
+                    exit_mtime = float(ti.mtime)
+                elif nm.endswith("trace/kernel.txt"):
+                    f = tf.extractfile(ti)
+                    if f is not None:
+                        for line in f.read().decode("utf-8", errors="replace").splitlines():
+                            if line and line[0].isdigit():
+                                tok = line.split(" ", 1)[0]
+                                if tok.isdigit() and len(tok) >= 18:
+                                    ns = int(tok)
+                                    if first_k_ns is None:
+                                        first_k_ns = ns
+                                    last_k_ns = ns
+            if first_k_ns is not None:
+                v["first_ask_s"] = max(0.0, first_k_ns / 1e9 - t0_wall)
+                v["boot_to_exec_s"] = round(first_k_ns / 1e9 - v["created_epoch"], 3)
+            elif prompt_mtime is not None:
+                v["first_ask_s"] = max(0.0, prompt_mtime - t0_wall)
+            if last_k_ns is not None:
+                v["finished_s"] = max(0.0, last_k_ns / 1e9 - t0_wall)
+            elif exit_mtime is not None:
+                v["finished_s"] = max(0.0, exit_mtime - t0_wall)
 except Exception as exc:
     error = str(exc)
 finally:
     if not keep_runs:
         if (plans_root / f"{plan_id}.on").exists():
-            sh([lab_bin, "cancel", plan_id])
+            sh(lab_cmd + ["cancel", plan_id])
         all_ok = True
         for v in vms.values():
-            r = sh([lab_bin, "discard", v["run"]])
+            r = sh(lab_cmd + ["discard", v["run"]])
             if r.returncode != 0:
                 all_ok = False
         discarded = all_ok and bool(vms)
@@ -1199,8 +1219,13 @@ def run_mode_fanout(
         keep_runs=keep_runs,
         timeout_s=timeout_s,
     )
+    script_b64 = base64.b64encode(_REMOTE_FANOUT_SCRIPT.encode("utf-8")).decode("ascii")
+    remote_cmd = (
+        'PY=$(command -v python3 || ls -1 /nix/store/*-python3-3.*/bin/python3 2>/dev/null | head -n 1); '
+        f'exec "$PY" -c \'import base64; exec(base64.b64decode("{script_b64}").decode())\''
+    )
     proc = subprocess.run(
-        ["/usr/bin/ssh", "-o", "BatchMode=yes", remote, "sudo", "-n", "python3", "-c", _REMOTE_FANOUT_SCRIPT],
+        ["/usr/bin/ssh", "-o", "BatchMode=yes", remote, remote_cmd],
         input=json.dumps(wire_payload),
         capture_output=True,
         text=True,
