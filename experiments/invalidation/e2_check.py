@@ -2022,19 +2022,21 @@ def format_e2_report(rep: dict[str, Any]) -> str:
             st_ar = ar["wt_stale_minus_ctx_stale_common_native"]
             st_r1 = c0["row1_neither_minus_wt"]["wt_stale_minus_ne_stale_given_wt_native"]
             inter = c0["interaction_2x2_revoke_target"]
+            def _fd(v):
+                return f"{v:+.3f}" if v is not None else "n/a"
             if jr["delta"] is not None:
                 lines.append(
-                    f"  d0 Across-Row (ctx - wt) Joint|CN (n={jr['n']}): {jr['delta']:+.3f} "
-                    f"[{jr['ci'][0]:+.3f},{jr['ci'][1]:+.3f}] W/L={jr['wins']}/{jr['losses']} p={jr['mcnemar_p']:.3g} | "
-                    f"early={e_jr['delta']:+.3f} late={l_jr['delta']:+.3f} | "
-                    f"RevT|CN: {rt['delta']:+.3f} [{rt['ci'][0]:+.3f},{rt['ci'][1]:+.3f}] p={rt['mcnemar_p']:.3g}"
+                    f"  d0 Across-Row (ctx - wt) Joint|CN (n={jr['n']}): {_fd(jr['delta'])} "
+                    f"[{_fd(jr['ci'][0])},{_fd(jr['ci'][1])}] W/L={jr['wins']}/{jr['losses']} p={jr['mcnemar_p']:.3g} | "
+                    f"early={_fd(e_jr['delta'])} late={_fd(l_jr['delta'])} | "
+                    f"RevT|CN: {_fd(rt['delta'])} [{_fd(rt['ci'][0])},{_fd(rt['ci'][1])}] p={rt['mcnemar_p']:.3g}"
                 )
             if r0["delta"] is not None:
                 lines.append(
-                    f"  d0 Row0 (ctx - both) Joint|CN (n={r0['n']}): {r0['delta']:+.3f} "
-                    f"[{r0['ci'][0]:+.3f},{r0['ci'][1]:+.3f}] p={r0['mcnemar_p']:.3g} | "
-                    f"Row1 (ne - wt) RevT: {r1['delta']:+.3f} [{r1['ci'][0]:+.3f},{r1['ci'][1]:+.3f}] p={r1['mcnemar_p']:.3g} | "
-                    f"2x2 Inter: {inter['mean']:+.3f} [{inter['ci'][0]:+.3f},{inter['ci'][1]:+.3f}]"
+                    f"  d0 Row0 (ctx - both) Joint|CN (n={r0['n']}): {_fd(r0['delta'])} "
+                    f"[{_fd(r0['ci'][0])},{_fd(r0['ci'][1])}] p={r0['mcnemar_p']:.3g} | "
+                    f"Row1 (ne - wt) RevT: {_fd(r1['delta'])} [{_fd(r1['ci'][0])},{_fd(r1['ci'][1])}] p={r1['mcnemar_p']:.3g} | "
+                    f"2x2 Inter: {_fd(inter['mean'])} [{_fd(inter['ci'][0])},{_fd(inter['ci'][1])}]"
                 )
             if st_ar["delta"] is not None and st_r1["delta"] is not None:
                 lines.append(
