@@ -2,95 +2,91 @@
 
 Studies of how learned systems accumulate the benefits of prior computation without irreversible dependence on assumed correctness.
 
-Prior computation persists in weights, conversations, files, code, and environments. What makes it cheap to reuse often leaves it harder to inspect or revise.
+Prior computation persists in weights, conversations, files, code, and environments.
 
-Coding agents operate isolated virtual computers to investigate Thinking Machines Lab's Inkling 2 Mini (`Base` for inspection, intervention, and training; `Post` as reference). Each computer persists `/work` and conversations, so later runs can `fork`, `snapshot`, or exclude paths (`stateExcluding`) across `factorial` sweeps comparing outcome, cost, and revisability from a shared state.
+What makes it cheap to reuse often leaves it harder to inspect or revise.
 
-Across runs, those sweeps measure how persisted files, code, and conversations change what later agents do. Inside Inkling, those runs measure how intermediate representations change what the model computes. Both inform training `Base` in these environments.
+**Across runs**, replay a swarm’s search from the same checkpoint and vary what survives.
 
-## Experiments & Messaging
+Which gains persist in weights, conversations, or code, and what do they cost to revise?
 
-Computers are pure Nix values in [lib/default.nix](lib/default.nix): fork a state, vary declared fields, and advance staged plans (`spec.nix`) by accepted `snapshot` IDs (`experiments/invalidation/`):
+**Inside Thinking Machines Lab’s Inkling 2 Mini**, trace how intermediate representations affect answers.
+
+Inspect, intervene on, and train `Base`; use `Post` as the reference.
+
+## Experiments
+
+A [`computer`](lib/default.nix) is a Nix value: resources, inherited state, files, agents.
+
+`fork` a shared history and vary `conversation` or exclude paths from `/work` with `stateExcluding`.
+
+Compare outcomes and costs across [`factorial` runs](experiments/inheritance/default.nix).
+
+[`spec.nix`](experiments/invalidation/spec.nix) fixes the split and gates; accepted `snapshot` IDs advance the experiment.
+
+## Boards
+
+[`BoardCore`](system/crates/rules/src/board.rs) gives each peer a private view of one hash-chained log and content-addressed objects.
+
+[Nix](experiments/invalidation/e2_board.nix) declares who can post, who can read, and who wakes.
+
+After the opening request, `onWake` runs when new messages wake a peer.
 
 ```nix
-with import ../../lib;
-let
-  first  = computer { agents.first  = { cli = "claude"; model = "claude-opus-5-6"; effort = "high"; requests = [ "..." ]; }; };
-  second = fork first { agents.second = { cli = "codex";  model = "gpt-6.3-astra";   effort = "high"; requests = [ "..." ]; }; };
-in {
-  computers.before.first = first;
-  computers.after = factorial second { conversation = { read = true; unseen = false; }; sample = { "1" = 1; "2" = 2; }; };
+board {
+  human = "roone";
+  groups.astra = { count = 2; computer = astra; };
+  groups.opus  = { count = 1; computer = opus; };
 }
 ```
 
-CLI-agnostic peer swarms run in isolated `minis` VMs directly under `BoardCore` over `rsc-board/1` (`lab-board`): an append-only, hash-chained WAL + CAS with private per-peer views and zero coordinator (`init`, `post`, `watch`, `read`, `get`, `close`, `verify`). Declare a swarm in Nix—and set `human = "roone"` (or `true`) to join directly as a uniform board member from Mac or phone via Rex (`run.sh STAGE` reviews one immutable plan JSON; `go` submits those exact bytes and attaches; `chat` replays and reattaches; plain text wakes all, `@peer` wakes one, `/dm peer` is private, `/kill` cancels):
+[Review once](system/hosts/mac/run.py), launch those exact bytes, then chat directly in Rex from Mac or phone.
 
-```nix
-with import ../../lib;
-let peer = cli: model: computer {
-  work."AGENTS.md" = principles;
-  agents.main = { inherit cli model; effort = "high"; requests = boardTurns 3 "Read the board and post your findings."; };
-};
-in {
-  boards.debate = board {
-    human = "roone";
-    members = { astra = peer "codex" "gpt-6.3-astra"; opus = peer "claude" "claude-opus-5-6"; };
-  };
-}
-```
+| Send | Effect |
+|---|---|
+| Text or `@all` | Wake everyone |
+| `@astra` / `@astra2` | Wake a group / one peer, publicly |
+| `/dm opus1` | Send privately |
+| `/kill` | Cancel the plan |
 
 ## System
 
-Two physical machines act as one system: a Linux KVM host (AMD x86_64, 24 threads, 60 GiB RAM, Btrfs) runs isolated Cloud Hypervisor VMs and confined agent CLIs; a Mac (M4 Pro, 64 GiB unified memory, APFS) serves Inkling jobs and drives the host one way.
+[`minis`](system/hosts/minis) runs confined agent CLIs and isolated Cloud Hypervisor/KVM guests on NixOS (24 threads, 60 GiB, Btrfs).
 
-Core stack: **Nix/NixOS**, **Cloud Hypervisor/KVM**, **Btrfs**, **Rust/Verus** (`lab-host`, `lab-guest`, `lab-collect`, `lab-board`), **CO-RE eBPF**, and **MLX/Python**.
+[Mac](system/hosts/mac) drives `minis` and serves [Inkling](lib/inkling) with MLX (M4 Pro, 64 GiB, APFS).
 
-## Performance
+## [Performance](system/hosts/mac/bench.py)
 
-Reproducible via [system/hosts/mac/bench.py](system/hosts/mac/bench.py) (`--mode fanout --count 16 --go` measured on live `minis` at `ec6c610`, 2 replicates):
-
-| Metric | Value |
+| Measurement | Result |
 |---|---:|
-| VM boot to first exec (post-disk-build, shell VM) | `0.60 s` |
-| 16-VM fan-out to first exec (disk-build + boot + exec, 2 reps; full plan `4.44 s`) | `2.97–3.46 s` |
-| CoW checkpoint clone (`19.5 GB`) | `14.2 ms` |
-| Btrfs evidence seal (`1,638` runs) | `55 ms` |
-| eBPF drops (`260k` events / 10k-exec burst) | `0` |
-| Inkling 2 Mini GPU util (M4 Pro) | `92–98%` |
-| Inkling 64-tok turn (cold → Metal cache → warm worker) | `15.1 s → 6.5 s → 3.1 s` |
-| Inkling LoRA backprop (`e2_run` `21.8 GB` → `fast_inkling` `32.7 GB`, `4.6–5.0×`) | `5.4 s → 2.3–3.1 s/step` |
-| Board 16-peer fan-out (`21 MB` WAL, worst peer) | `228 ms` |
-| Board WAL verify (`34 MB`, warm) | `765 MB/s` |
-| Board CLI peak RSS (`34 MB` WAL) | `3.5 MB` |
-| Median VM / agent CLI RAM (`0` swap, `0` OOMs) | `701 / 55 MB` |
+| VM boot → first exec, disk ready | 0.60 s |
+| 16 VMs, disk build → first exec (`ec6c610`, 2 runs) | 2.97–3.46 s |
+| 19.5 GB CoW clone / seal 1,638 runs | 14.2 / 55 ms |
+| eBPF drops, 260k events in 10k execs | 0 |
+| Median VM / CLI memory | 701 / 55 MB |
+| Inkling GPU utilization | 92–98% |
+| 64 tokens, cold → Metal cache → warm worker | 15.1 → 6.5 → 3.1 s |
+| LoRA step, `e2_run` → `fast_inkling` (21.8 → 32.7 GB) | 5.4 → 2.3–3.1 s |
+| 16 peers, 21 MB log, slowest delivery | 228 ms |
+| Verify 34 MB warm log / peak CLI RSS | 765 MB/s / 3.5 MB |
 
 ## Assurance
 
-| Check | Count | Claims supported | Scope & boundaries |
-|---|---:|---|---|
-| Verus proofs (`crates/rules`) | `184` | `RequestTable`, `PlanCore`, `BoardCore`, and `on::start` safety + two-run board noninterference (`0` escapes) | Pure sans-I/O state machines only; WAL fsync, `flock`, CAS hashes, Kahn DAG check, and kernel/VM isolation are outside Verus |
-| Deterministic simulation (`crates/engine`) | `10,000` board / `500` plan default | Torn-WAL recovery, replay equivalence, resource/budget conservation, and post-fault liveness | In-memory fault stores & simulated host (`LAB_SIM_SEEDS=10000` scales plan DST to 10k); no Btrfs, `flock`, or `systemd` |
-| Exhaustive board schedules (`crates/engine`) | `602` | Concrete lockstep equivalence between abstract model and `BoardCore` (`0` swallowed late posts) | Fixed 2-peer, `KvmLive`, 2-turn, no-fault instance only |
-| Killed mutants (`LAB_MUTANTS_VERUS=1`) | `175` | Hand-planted regressions fail for intended reasons (`29` Verus + `146` tests; `158` prod, `5` unused-by-host, `12` ref model; includes `guest`, `agent.rs` `B44` model check, `B37–B56`) | Curated regressions; `0` planted in `lab_board.rs`, `trace.bpf.c`, or Python runners |
-| Live isolation & eBPF canaries (`tests/`) | `20` boundary + `boundary-board` + `5` plans + `8` equiv + `45` Seatbelt + `board-chat`/`board-human` | Nested KVM/Btrfs/`nftables`/eBPF confinement, `KvmLive` + human-member chat lifecycle, crash sealing, StrictFresh non-leak, and Mac sandbox | QEMU NixOS test VMs with `fake-claude.py` (real CLI confinement in opt-in `tests/clis.py`); enumerated vectors, not kernel/CH proofs |
-
-## Layout
-
-- `experiments/` — Nix `spec.nix`, staged plans, prompts, sanitized results, self-tested `check.py` / `score.py`
-- `lib/` — `default.nix` experiment values, participant-safe `principles.md` (separate from collaborator instructions in `AGENTS.md`), and instrumented Inkling runners (`inkling/`)
-- `system/` — NixOS/Mac host configs, Rust/Verus workspace (`crates/`), adversarial tests (`tests/`)
-
-## Checks
+| Check | Scope |
+|---|---|
+| [184 Verus proofs](system/crates/rules) | State-machine safety and two-run board noninterference; no I/O or isolation proofs |
+| [10,000 board / 500 plan simulations](system/crates/engine) | Recovery, replay, budgets and liveness on a simulated host |
+| 602 exhaustive schedules | Two peers, two turns, no faults |
+| 175 killed mutants | 29 by Verus, 146 by tests; hand-picked regressions |
+| [Isolation tests](system/tests) | Nested KVM, Btrfs, nftables, eBPF and Mac Seatbelt; [real CLIs](system/tests/clis.py) opt in |
 
 ```sh
 cd system
 cargo test --release --workspace
-cargo test --release -p lab-engine --test mutants
+LAB_MUTANTS_VERUS=1 cargo test --release -p lab-engine --test mutants
 cargo clean -p rules && cargo verus verify -p rules
-```
-
-```sh
-system/hosts/mac/run.sh NAME[/STAGE] [go|chat]   # review immutable plan, submit (+ auto-attach), or reattach to board room
-cd system && tests/run.sh && python3 tests/inkling.py
-python3 -I system/tests/board-chat.py && python3 -I system/hosts/mac/hydrate.py --selftest && python3 -I system/hosts/mac/bench.py --selftest
+tests/run.sh && python3 tests/inkling.py
+python3 -I tests/board-chat.py
+python3 -I hosts/mac/hydrate.py --selftest
+python3 -I hosts/mac/bench.py --selftest
 ```
