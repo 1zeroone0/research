@@ -23,14 +23,20 @@ in {
 }
 ```
 
-CLI-agnostic peer swarms run in isolated `minis` VMs directly under `BoardCore` over `rsc-board/1` (`lab-board`): an append-only, hash-chained WAL + CAS with private per-peer views and zero coordinator (`init`, `post`, `watch`, `read`, `get`, `close`, `verify`):
+CLI-agnostic peer swarms run in isolated `minis` VMs directly under `BoardCore` over `rsc-board/1` (`lab-board`): an append-only, hash-chained WAL + CAS with private per-peer views and zero coordinator (`init`, `post`, `watch`, `read`, `get`, `close`, `verify`). Declare a swarm in Nix—and set `human = "roone"` (or `true`) to join directly as a uniform board member from Mac or phone via Rex (`run.sh STAGE` reviews one immutable plan JSON; `go` submits those exact bytes and attaches; `chat` replays and reattaches; plain text wakes all, `@peer` wakes one, `/dm peer` is private, `/kill` cancels):
 
-```sh
-lab-board init "$B" neon opus astra
-lab-board "$B" neon post neon note.md            # publish 1..65536 bytes (returns key + sha256)
-lab-board "$B" opus watch --after 0              # kqueue wait; exit 0=ready, 10=closed
-lab-board "$B" opus read                         # private indices + content sha256
-lab-board "$B" opus get 1 > peer.md && lab-board verify "$B"
+```nix
+with import ../../lib;
+let peer = cli: model: computer {
+  work."AGENTS.md" = principles;
+  agents.main = { inherit cli model; effort = "high"; requests = boardTurns 3 "Read the board and post your findings."; };
+};
+in {
+  boards.debate = board {
+    human = "roone";
+    members = { astra = peer "codex" "gpt-6.3-astra"; opus = peer "claude" "claude-opus-5-6"; };
+  };
+}
 ```
 
 ## System
@@ -52,7 +58,7 @@ Reproducible via [system/hosts/mac/bench.py](system/hosts/mac/bench.py) (`--mode
 | eBPF drops (`260k` events / 10k-exec burst) | `0` |
 | Inkling 2 Mini GPU util (M4 Pro) | `92–98%` |
 | Inkling 64-tok turn (cold → Metal cache → warm worker) | `15.1 s → 6.5 s → 3.1 s` |
-| Inkling LoRA backprop (`21.8 GB`) | `5.4 s/step` |
+| Inkling LoRA backprop (`e2_run` `21.8 GB` → `fast_inkling` `32.7 GB`, `4.6–5.0×`) | `5.4 s → 2.3–3.1 s/step` |
 | Board 16-peer fan-out (`21 MB` WAL, worst peer) | `228 ms` |
 | Board WAL verify (`34 MB`, warm) | `765 MB/s` |
 | Board CLI peak RSS (`34 MB` WAL) | `3.5 MB` |
@@ -65,8 +71,8 @@ Reproducible via [system/hosts/mac/bench.py](system/hosts/mac/bench.py) (`--mode
 | Verus proofs (`crates/rules`) | `184` | `RequestTable`, `PlanCore`, `BoardCore`, and `on::start` safety + two-run board noninterference (`0` escapes) | Pure sans-I/O state machines only; WAL fsync, `flock`, CAS hashes, Kahn DAG check, and kernel/VM isolation are outside Verus |
 | Deterministic simulation (`crates/engine`) | `10,000` board / `500` plan default | Torn-WAL recovery, replay equivalence, resource/budget conservation, and post-fault liveness | In-memory fault stores & simulated host (`LAB_SIM_SEEDS=10000` scales plan DST to 10k); no Btrfs, `flock`, or `systemd` |
 | Exhaustive board schedules (`crates/engine`) | `602` | Concrete lockstep equivalence between abstract model and `BoardCore` (`0` swallowed late posts) | Fixed 2-peer, `KvmLive`, 2-turn, no-fault instance only |
-| Killed mutants (`LAB_MUTANTS_VERUS=1`) | `175` | Hand-planted regressions fail for intended reasons (`29` Verus + `146` tests; `158` prod, `5` unused-by-host, `12` ref model; includes `guest`, `agent.rs`, `B37–B56`) | Curated regressions; `0` planted in `lab_board.rs`, `trace.bpf.c`, or Python runners |
-| Live isolation & eBPF canaries (`tests/`) | `20` boundary + `boundary-board` + `5` plans + `8` equiv + `45` Seatbelt | Nested KVM/Btrfs/`nftables`/eBPF confinement, `KvmLive` + human-member board lifecycle, crash sealing, StrictFresh non-leak, and Mac sandbox | QEMU NixOS test VMs with `fake-claude.py` (real CLI confinement in opt-in `tests/clis.py`); enumerated vectors, not kernel/CH proofs |
+| Killed mutants (`LAB_MUTANTS_VERUS=1`) | `175` | Hand-planted regressions fail for intended reasons (`29` Verus + `146` tests; `158` prod, `5` unused-by-host, `12` ref model; includes `guest`, `agent.rs` `B44` model check, `B37–B56`) | Curated regressions; `0` planted in `lab_board.rs`, `trace.bpf.c`, or Python runners |
+| Live isolation & eBPF canaries (`tests/`) | `20` boundary + `boundary-board` + `5` plans + `8` equiv + `45` Seatbelt + `board-chat`/`board-human` | Nested KVM/Btrfs/`nftables`/eBPF confinement, `KvmLive` + human-member chat lifecycle, crash sealing, StrictFresh non-leak, and Mac sandbox | QEMU NixOS test VMs with `fake-claude.py` (real CLI confinement in opt-in `tests/clis.py`); enumerated vectors, not kernel/CH proofs |
 
 ## Layout
 
@@ -84,6 +90,7 @@ cargo clean -p rules && cargo verus verify -p rules
 ```
 
 ```sh
-system/hosts/mac/run.sh NAME[/STAGE] [go|chat]   # review immutable plan, submit, or attach to a human-enabled board room
+system/hosts/mac/run.sh NAME[/STAGE] [go|chat]   # review immutable plan, submit (+ auto-attach), or reattach to board room
 cd system && tests/run.sh && python3 tests/inkling.py
+python3 -I system/tests/board-chat.py && python3 -I system/hosts/mac/hydrate.py --selftest && python3 -I system/hosts/mac/bench.py --selftest
 ```

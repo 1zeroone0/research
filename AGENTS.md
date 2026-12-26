@@ -9,7 +9,7 @@ Collaborator instructions for this repo. Never load in experimental participants
 - **Storage:** tie ephemeral scratch to automatic teardown (RAII), bound caches and indexes in explicit GC arenas, and keep authoritative evidence content-addressed and root-tracked; never leave untracked temp piles.
 - **Mutations:** do not deploy, switch live host configs, alter running infrastructure, or launch costly runs without explicit go-ahead. Keep `data/` and secrets out of Git.
 - **Time:** no arbitrary time limits on research work or locks unless a physical constraint requires one.
-- **Model identity:** verify served `model` / `modelUsage` on every Claude Opus 5.6 turn; fail loudly on silent safeguard downgrade and frame engineering, fine-tuning, and integrity work accurately.
+- **Model identity:** verify served `model` / `modelUsage` on every Claude Opus 5.6 turn (`lab-host` enforces this fail-closed on `minis` VMs; verify raw `stream-json` on local Mac `claude -p` calls too); fail loudly on silent safeguard downgrade and frame engineering, fine-tuning, and integrity work accurately.
 - **Ownership:** researcher owns problem selection, checker and baseline audits, counterexample review, and public claims; collaborators handle implementation, replications, falsification, and boundary audits.
 
 ## Context
